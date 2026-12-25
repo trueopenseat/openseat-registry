@@ -263,7 +263,8 @@ async fn postgres_waits_for_older_nodes() {
         refused.err(),
         Some(StoreError::SchemaTooNew {
             db: NEXT,
-            binary: FLEET
+            binary: FLEET,
+            missing: None,
         })
     );
     old.close().await;
@@ -804,7 +805,27 @@ type Gate = fn();
 
 /// The gate of each feature of [`FEATURES`], by name. Who adds a feature adds
 /// its test here, in the change that brings the gate.
-const GATES: &[(&str, Gate)] = &[];
+const GATES: &[(&str, Gate)] = &[("supersession", superseded_bytes_keep_their_own_gate)];
+
+/// What an older process lacks: a superseded decision is found by its digest,
+/// and held for its own dependency, whatever holds its file name now.
+fn superseded_bytes_keep_their_own_gate() {
+    let run = async {
+        let db = sqlite();
+        let s = open(&db, &node("a")).await;
+        registry_store::conformance::supersede::a_hold_follows_the_bytes(&s).await;
+        registry_store::conformance::supersede::a_superseded_binary_comes_back(
+            &open(&sqlite(), &node("b")).await,
+        )
+        .await;
+        s.close().await;
+    };
+    std::thread::spawn(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(run);
+    })
+    .join()
+    .unwrap();
+}
 
 /// What is wrong with the levels of `features`.
 fn level_faults(features: &[Feature], gates: &[(&str, Gate)]) -> Vec<String> {
@@ -842,21 +863,21 @@ fn every_feature_brings_its_gate() {
     }
     // What the test is for: a level for a gate that is on another branch.
     let elsewhere = Feature {
-        name: "supersession",
+        name: "elsewhere",
         level: FLEET,
         migration: "fleet_nodes",
     };
     assert_eq!(
         level_faults(&[elsewhere], GATES),
-        ["supersession: no gate in this build"]
+        ["elsewhere: no gate in this build"]
     );
     let renumbered = Feature {
         level: FLEET + 1,
         ..elsewhere
     };
     assert_eq!(
-        level_faults(&[renumbered], &[("supersession", || {})]),
-        [format!("supersession: {} is not fleet_nodes", FLEET + 1)]
+        level_faults(&[renumbered], &[("elsewhere", || {})]),
+        [format!("elsewhere: {} is not fleet_nodes", FLEET + 1)]
     );
     let early = Feature {
         level: 26,
@@ -864,8 +885,8 @@ fn every_feature_brings_its_gate() {
         ..elsewhere
     };
     assert_eq!(
-        level_faults(&[early], &[("supersession", || {})]),
-        ["supersession: older nodes record nothing"]
+        level_faults(&[early], &[("elsewhere", || {})]),
+        ["elsewhere: older nodes record nothing"]
     );
 }
 
@@ -924,10 +945,42 @@ async fn a_missing_lower_migration_lowers_the_level() {
         let refused = StoreError::SchemaTooNew {
             db: NEXT - 1,
             binary: FLEET,
+            missing: Some(NEXT - 1),
         };
         assert_eq!(again, Some(refused));
         a.close().await;
         b.close().await;
+    }
+}
+
+/// README.md, "a migration of another branch": a store that ran one below the
+/// floor is refused by name, and starts once the row is gone.
+#[tokio::test]
+async fn the_readme_takes_a_branchs_migration_out() {
+    for db in both().await {
+        let s = open(&db, &node("a")).await;
+        s.record_fake_migration(18, 1, T0).await.unwrap();
+        s.close().await;
+        drop(s);
+        let e = SqlStore::open_as(&db.target, &node("a"), T0).await.err();
+        let e = e.expect("refused");
+        assert!(
+            matches!(
+                e,
+                StoreError::SchemaTooNew {
+                    missing: Some(18),
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("migration 18"), "{e}");
+        assert!(!e.to_string().contains("newer release"), "{e}");
+        let fix = readme("take out").replace("<missing>", "18");
+        assert_eq!(hand(&db, &fix).await, 1);
+        let s = open(&db, &node("a")).await;
+        assert_eq!(s.node_level(), FLEET);
+        s.close().await;
     }
 }
 

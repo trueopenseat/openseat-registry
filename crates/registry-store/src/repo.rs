@@ -40,7 +40,13 @@ pub enum StoreError {
     /// The disk is full.
     NoSpace,
     /// The database holds a migration this binary cannot run on (AD-27).
-    SchemaTooNew { db: i64, binary: i64 },
+    /// `missing`: the database has this migration and newer ones that this
+    /// binary knows, but not this one: a build of another branch ran it.
+    SchemaTooNew {
+        db: i64,
+        binary: i64,
+        missing: Option<i64>,
+    },
     /// The write needs a fleet floor that cannot rise now (E06 story 6.7).
     FleetNotFinalized(NotFinalized),
     /// This process cannot tell whether the floor was raised past it (E06
@@ -71,7 +77,14 @@ impl fmt::Display for StoreError {
             ),
             StoreError::FencedOut => f.write_str("the scheduler lease is held by another process"),
             StoreError::NoSpace => f.write_str("the database disk is full"),
-            StoreError::SchemaTooNew { db, binary } => write!(
+            StoreError::SchemaTooNew {
+                missing: Some(missing),
+                ..
+            } => write!(
+                f,
+                "the database has migration {missing}, which this binary does not know although it knows later ones: a build of another branch wrote it (see README.md, \"The fleet floor\")"
+            ),
+            StoreError::SchemaTooNew { db, binary, .. } => write!(
                 f,
                 "the database needs schema {db}, and this binary knows schema {binary}: it was written by a newer release"
             ),
@@ -127,9 +140,16 @@ impl From<StoreError> for Error {
             StoreError::FencedOut => Error::new(RegistryCode::StoreFencedOut, message)
                 .with_detail(serde_json::json!({ "lease": "scheduler" })),
             StoreError::NoSpace => Error::new(RegistryCode::StoreNoSpace, message),
-            StoreError::SchemaTooNew { db, binary } => {
-                Error::new(RegistryCode::StoreSchemaTooNew, message)
-                    .with_detail(serde_json::json!({ "db": db, "binary": binary }))
+            StoreError::SchemaTooNew {
+                db,
+                binary,
+                missing,
+            } => {
+                let mut detail = serde_json::json!({ "db": db, "binary": binary });
+                if let Some(missing) = missing {
+                    detail["missing"] = missing.into();
+                }
+                Error::new(RegistryCode::StoreSchemaTooNew, message).with_detail(detail)
             }
             StoreError::FleetNotFinalized(w) => {
                 Error::new(RegistryCode::FleetNotFinalized, message).with_detail(
@@ -360,6 +380,13 @@ pub trait LifecycleRepo: Send + Sync {
         after: Option<DecisionId>,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<Decision>>> + Send;
+    /// What `digest` would be judged by in `repo` now, for comparing with
+    /// what it was judged by ([`crate::Judged`]). One statement.
+    fn judged_state(
+        &self,
+        repo: RepoId,
+        digest: Digest,
+    ) -> impl Future<Output = StoreResult<crate::model::Judged>> + Send;
     /// A rebuild takes a built binary's file name over (E06 story 6.7,
     /// owner decision F244; INV-3 as amended for derived binaries only), in
     /// one transaction with `outbox`: the old decision, `published` or
@@ -368,7 +395,9 @@ pub trait LifecycleRepo: Send + Sync {
     /// binary's opens, at one event time and in the old one's place in its
     /// key (`key_seq`, ruling F451). [`StoreError::Conflict`], and nothing
     /// written, when the old decision moved, is not the name's member any
-    /// more, or the returning one changed.
+    /// more, or the returning one changed. The fleet floor is at the level
+    /// of supersession, or rises to it in the same transaction, else
+    /// [`StoreError::FleetNotFinalized`] ([`crate::level`]).
     fn supersede_derived(
         &self,
         write: &SupersedeWrite,
@@ -619,11 +648,13 @@ pub trait BuildRepo: Send + Sync {
     /// result wins), and returns the row as it now is; only while its job
     /// (`key.job_id`) is leased under `fencing` with its lease running at
     /// `now`, checked in the writing transaction, else
-    /// [`StoreError::LeaseLost`] and nothing is written.
+    /// [`StoreError::LeaseLost`] and nothing is written. `outbox` is
+    /// written with it: the plans that a built key brings (E06 story 6.7).
     fn record_build_key(
         &self,
         key: &BuildKey,
         fencing: i64,
+        outbox: Outbox,
         now: Millis,
     ) -> impl Future<Output = StoreResult<BuildKey>> + Send;
     fn build_key(
@@ -653,6 +684,14 @@ pub trait BuildRepo: Send + Sync {
         &self,
         digest: Digest,
     ) -> impl Future<Output = StoreResult<Option<BuildKey>>> + Send;
+    /// The dependencies recorded for the built key `cache_key` whose current
+    /// decision in `repo` is quarantined, sorted: they hold its binary
+    /// there, or would (E06 story 6.7).
+    fn build_holders(
+        &self,
+        repo: RepoId,
+        cache_key: &str,
+    ) -> impl Future<Output = StoreResult<Vec<Digest>>> + Send;
     /// Every key of a source, by cache key.
     fn builds_of_source(
         &self,
@@ -851,6 +890,16 @@ pub trait BuildRepo: Send + Sync {
         &self,
         decision: DecisionId,
     ) -> impl Future<Output = StoreResult<Option<Digest>>> + Send;
+    /// The source decisions whose current binaries in `repo` were built with
+    /// `digest`, by id, after `after` (E06 story 6.7, ruling F785): what its
+    /// quarantine holds there.
+    fn sources_built_with(
+        &self,
+        repo: RepoId,
+        digest: Digest,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<DecisionId>>> + Send;
     /// The packages of `repo` holding a current derived binary built with
     /// the dependency `digest` (their listings follow its quarantine).
     fn derived_packages_built_with(

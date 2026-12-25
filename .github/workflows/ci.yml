@@ -40,7 +40,9 @@ jobs:
         run: cargo xtask check-deps
       # Story 6.7: a node's level is its migrations' highest number. The
       # first parent is the branch a pull request merges into as it was when
-      # this ran, and main before the merge on main itself.
+      # this ran, and main before the merge on main itself. That holds for
+      # merge commits, which this repository uses: of several commits put on
+      # main by a rebase merge, only the last would be compared.
       - name: Migration numbers only grow
         run: cargo xtask migrations --base HEAD^1
       # Story 5.3 review F44: the vendored r-hub rules' commands (run as

@@ -46,9 +46,81 @@ pub fn cache_key(
     )
 }
 
+/// The most rebuilds in a row the planner looks through for one that nothing
+/// holds.
+pub const MAX_REBUILDS: usize = 8;
+
+/// The key of a rebuild of a held binary (E06 story 6.7): `held`'s six parts
+/// and a seventh, which names what is avoided: the binary of `held` and the
+/// quarantined dependencies `holders` that hold it. So every planner names
+/// the same rebuild, a binary held again (by another dependency) gets
+/// another key, and nothing leads back to one that was held.
+pub fn rebuild_key(held: &str, holders: &[Digest]) -> String {
+    let mut sorted: Vec<String> = holders.iter().map(ToString::to_string).collect();
+    sorted.sort();
+    let mut h = Sha256::new();
+    h.update(held.as_bytes());
+    for d in &sorted {
+        h.update(b"\n");
+        h.update(d.as_bytes());
+    }
+    let marker = &hex::encode(h.finalize())[..32];
+    format!("{}:r{marker}", base_of(held))
+}
+
+/// The six parts of a key: itself, unless it is a rebuild's.
+pub fn base_of(key: &str) -> &str {
+    match key.rsplit_once(':') {
+        Some((base, last)) if last.len() == 33 && last.starts_with('r') => base,
+        _ => key,
+    }
+}
+
+/// Whether two keys differ in their image digest (their fifth part after
+/// `build`).
+pub fn other_image(a: &str, b: &str) -> bool {
+    a.split(':').nth(5) != b.split(':').nth(5)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Story 6.7 (K3): a rebuild's key is the same from every planner and
+    /// never one that was held before; the six parts stay what they are.
+    #[test]
+    fn a_rebuild_has_a_seventh_part() {
+        let src = Digest::from_bytes([1; 32]);
+        let key = |image: &str| {
+            cache_key(
+                src,
+                "4.5",
+                "ubuntu-24.04",
+                "x86_64",
+                image,
+                &LinkingTo::new(),
+            )
+        };
+        let base = key("sha256:aa");
+        assert_eq!(base_of(&base), base);
+        let (a, b) = (Digest::from_bytes([2; 32]), Digest::from_bytes([3; 32]));
+        let one = rebuild_key(&base, &[a, b]);
+        assert_eq!(one, rebuild_key(&base, &[b, a]), "in any order");
+        assert_eq!(base_of(&one), base);
+        assert_eq!(one.split(':').count(), 8);
+        let two = rebuild_key(&one, &[a]);
+        assert_eq!(base_of(&two), base, "held again: still one part");
+        let mut all = vec![base.clone(), one.clone(), two, rebuild_key(&base, &[a])];
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 4);
+        // A LinkingTo hash is as long as it is, and never a rebuild's part.
+        let lt: LinkingTo = [("Rcpp".into(), ("1".into(), "aa".repeat(32)))].into();
+        let linked = cache_key(src, "4.5", "ubuntu-24.04", "x86_64", "sha256:aa", &lt);
+        assert_eq!(base_of(&linked), linked);
+        assert!(other_image(&one, &key("sha256:bb")));
+        assert!(!other_image(&one, &linked));
+    }
 
     /// F513: a key's text is stored, and a build found by it. Any change
     /// makes every stored key unreachable (every binary built again, every

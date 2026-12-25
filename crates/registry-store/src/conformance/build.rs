@@ -2,6 +2,7 @@
 //! built key can turn failed, and job outputs belong to their job.
 
 use super::{Dedupe, T0, digest, enqueue, lease_query, new_job};
+use crate::model::Outbox;
 use crate::model::{Blob, BuildKey, BuildState, Job};
 use crate::repo::{Store, StoreError};
 
@@ -37,13 +38,23 @@ pub async fn build_keys_are_written_once<S: Store>(s: &S) {
     let j1 = leased(s, "build:k1").await;
     let (f1, now) = (j1.fencing, T0 + 1);
     let first = s
-        .record_build_key(&key("build:k1", BuildState::Built, Some(2), &j1), f1, now)
+        .record_build_key(
+            &key("build:k1", BuildState::Built, Some(2), &j1),
+            f1,
+            Outbox::new(),
+            now,
+        )
         .await
         .unwrap();
     assert_eq!(first.binary, Some((digest(2), 10)));
     // A late second result for the key changes nothing.
     let again = s
-        .record_build_key(&key("build:k1", BuildState::Built, Some(3), &j1), f1, now)
+        .record_build_key(
+            &key("build:k1", BuildState::Built, Some(3), &j1),
+            f1,
+            Outbox::new(),
+            now,
+        )
         .await
         .unwrap();
     assert_eq!(again, first);
@@ -55,6 +66,7 @@ pub async fn build_keys_are_written_once<S: Store>(s: &S) {
         .record_build_key(
             &key("build:k2", BuildState::Failed, None, &j2),
             j2.fencing,
+            Outbox::new(),
             now,
         )
         .await
@@ -97,7 +109,10 @@ pub async fn build_writes_are_fenced<S: Store>(s: &S) {
     };
     let k = key("build:k3", BuildState::Built, Some(4), &j);
     for (fencing, now) in [(j.fencing + 1, T0 + 1), (j.fencing, T0 + 60_001)] {
-        let e = s.record_build_key(&k, fencing, now).await.unwrap_err();
+        let e = s
+            .record_build_key(&k, fencing, Outbox::new(), now)
+            .await
+            .unwrap_err();
         assert!(matches!(e, StoreError::LeaseLost { .. }), "{e:?}");
         let e = s
             .put_job_output(j.id, fencing, &blob, now)
@@ -107,7 +122,11 @@ pub async fn build_writes_are_fenced<S: Store>(s: &S) {
     }
     assert_eq!(s.build_key("build:k3").await.unwrap(), None);
     assert_eq!(s.job_output(j.id, digest(8)).await.unwrap(), None);
-    assert!(s.record_build_key(&k, j.fencing, T0 + 1).await.is_ok());
+    assert!(
+        s.record_build_key(&k, j.fencing, Outbox::new(), T0 + 1)
+            .await
+            .is_ok()
+    );
 }
 
 fn dep(key: &str) -> crate::model::BuildDep {
@@ -157,6 +176,7 @@ pub async fn build_waits_release_and_block<S: Store>(s: &S) {
                 j,
             ),
             j.fencing,
+            Outbox::new(),
             T0 + 1,
         )
         .await
@@ -192,6 +212,7 @@ pub async fn build_waits_release_and_block<S: Store>(s: &S) {
     s.record_build_key(
         &key("build:d3", BuildState::Failed, None, &d3),
         d3.fencing,
+        Outbox::new(),
         T0 + 4,
     )
     .await
@@ -475,6 +496,7 @@ pub async fn build_waits_end_with_a_dead_dependency<S: Store>(s: &S) {
     s.record_build_key(
         &key("build:x5", BuildState::Built, Some(50), &x5),
         x5.fencing,
+        Outbox::new(),
         T0 + 8,
     )
     .await
@@ -785,7 +807,9 @@ pub async fn build_subjects_triage_and_retry<S: Store>(s: &S) {
     let mut k1 = key("build:s1", BuildState::Failed, None, j1);
     k1.failure = Some(serde_json::json!({ "class": "compile", "message": "x" }));
     k1.updated_at = T0 + 5;
-    s.record_build_key(&k1, j1.fencing, T0 + 5).await.unwrap();
+    s.record_build_key(&k1, j1.fencing, Outbox::new(), T0 + 5)
+        .await
+        .unwrap();
     s.end_build_attempt(j1.id, j1.fencing, "failed", None, T0 + 5)
         .await
         .unwrap();

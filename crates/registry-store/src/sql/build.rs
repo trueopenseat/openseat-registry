@@ -145,6 +145,8 @@ pub(crate) async fn apply(
                 failed_at,
                 stamp: examined,
             } => stamp(tx, cache_key, *failed_at, Some(examined)).await?,
+            // Events: written by `write_outbox`, with their seqs.
+            BuildWrite::Refused(_) => {}
             BuildWrite::Replanned {
                 cache_key,
                 finished_at,
@@ -203,6 +205,45 @@ async fn subject(
     .await
     .map_err(map_error)?;
     Ok(())
+}
+
+/// The refusals among `builds` not told yet ([`BuildWrite::Refused`]). In a
+/// transaction that holds the event counter, so of two plans that refuse one
+/// rebuild the second sees the first's.
+pub(super) async fn untold_refusals(
+    tx: &mut Transaction<'static, Any>,
+    builds: &[BuildWrite],
+) -> StoreResult<Vec<crate::model::NewEvent>> {
+    use registry_types::event::{BINARY_SUPERSEDE_REFUSED, BINARY_SUPERSEDED};
+    let mut out: Vec<crate::model::NewEvent> = Vec::new();
+    for b in builds {
+        let BuildWrite::Refused(e) = b else { continue };
+        let last = sqlx::query(
+            "SELECT type, reason, payload FROM events
+             WHERE digest = $1 AND repo_id = $2 AND type IN ($3, $4)
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(e.digest.map(|d| d.to_string()))
+        .bind(e.repo_id.map(|r| r.to_string()))
+        .bind(BINARY_SUPERSEDED)
+        .bind(BINARY_SUPERSEDE_REFUSED)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_error)?;
+        let told = match last {
+            None => false,
+            Some(r) => {
+                let (ty, reason): (String, Option<String>) = (get(&r, "type")?, get(&r, "reason")?);
+                ty == BINARY_SUPERSEDE_REFUSED
+                    && reason == e.reason
+                    && super::json(&r, "payload")?["served_digest"] == e.payload["served_digest"]
+            }
+        };
+        if !told && !out.contains(e) {
+            out.push((**e).clone());
+        }
+    }
+    Ok(out)
 }
 
 async fn watch(
@@ -1005,6 +1046,7 @@ impl BuildRepo for SqlStore {
         &self,
         key: &BuildKey,
         fencing: i64,
+        outbox: Outbox,
         now: Millis,
     ) -> StoreResult<BuildKey> {
         let job = key.job_id.ok_or(StoreError::NotFound)?;
@@ -1047,6 +1089,7 @@ impl BuildRepo for SqlStore {
             record_deps(&mut tx, &stored).await?;
         }
         resolve(&mut tx, &stored, now).await?;
+        super::write_outbox(self, &mut tx, &outbox, now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(stored)
     }
@@ -1143,6 +1186,24 @@ impl BuildRepo for SqlStore {
             .await?
             .into_iter()
             .next())
+    }
+
+    async fn build_holders(&self, repo: RepoId, cache_key: &str) -> StoreResult<Vec<Digest>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT bd.digest FROM build_deps bd
+             JOIN artifacts da ON da.digest = bd.digest
+             JOIN decisions dd ON dd.artifact_id = da.id AND dd.repo_id = $1
+                AND dd.current = 1 AND dd.state = 'quarantined'
+             WHERE bd.cache_key = $2 ORDER BY bd.digest",
+        )
+        .bind(repo.to_string())
+        .bind(cache_key.to_owned())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|d| d.parse().map_err(|_| super::corrupt("digest", d)))
+            .collect()
     }
 
     async fn builds_of_source(&self, source: Digest) -> StoreResult<Vec<BuildKey>> {
@@ -1864,6 +1925,33 @@ impl BuildRepo for SqlStore {
         digest
             .map(|d| d.parse().map_err(|_| super::corrupt("digest", &d)))
             .transpose()
+    }
+
+    async fn sources_built_with(
+        &self,
+        repo: RepoId,
+        digest: Digest,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> StoreResult<Vec<DecisionId>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT d.derived_from_decision_id AS id FROM build_deps bd
+             JOIN build_keys k ON k.cache_key = bd.cache_key
+             JOIN artifacts a ON a.digest = k.binary_digest
+             JOIN decisions d ON d.artifact_id = a.id AND d.repo_id = $1 AND d.current = 1
+             WHERE bd.digest = $2 AND d.derived_from_decision_id > $3
+             ORDER BY d.derived_from_decision_id LIMIT $4",
+        )
+        .bind(repo.to_string())
+        .bind(digest.to_string())
+        .bind(after.map(|a| a.to_string()).unwrap_or_default())
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|d| d.parse().map_err(|_| super::corrupt("decision", d)))
+            .collect()
     }
 
     async fn derived_packages_built_with(

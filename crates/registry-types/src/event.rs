@@ -157,6 +157,13 @@ pub const BINARY_IMPORT_RESET: &str = "binary.import_reset";
 /// `cause`: `image`, `linking_to`, `dependency_hold` or `returned`). Written
 /// with the two membership events, at their time.
 pub const BINARY_SUPERSEDED: &str = "binary.superseded";
+/// E06 story 6.7 (ruling F786): a rebuild was built and may not replace the
+/// binary there (`subject` = the decision served, `digest` the new bytes,
+/// `reason` the code; payload `package`, `version`, `filename`,
+/// `served_digest`, `served_key`, `new_digest`, `new_key`, `cause`, `code`,
+/// `findings`, `remedy`). Once for each repository, new bytes, binary served
+/// and code.
+pub const BINARY_SUPERSEDE_REFUSED: &str = "binary.supersede_refused";
 
 /// E06 story 6.7 (F536): the fleet floor rose, so no node below it can open
 /// the store any more (`subject` = `installation`; payload `from`, `to`,
@@ -267,6 +274,10 @@ pub mod priority {
     /// demand. Past `build.daily_cpu_hours` no band above
     /// [`BUILD_ON_DEMAND`] is leased: neither this one nor the backlog's.
     pub const BUILD_RANKED: i64 = 66;
+    /// E06 story 6.7: a rebuild whose file name serves a binary now, whatever
+    /// tier wants it: after every build that gives a package its first
+    /// binary, and stopped by `build.daily_cpu_hours`.
+    pub const BUILD_REBUILD: i64 = 67;
     /// A build cancelled because it left the scope (E06 story 6.5, ruling
     /// F482): above every build band, so the plan that queues it again
     /// sets its band (an enqueue only ever raises a job). Never leased at
@@ -286,8 +297,14 @@ pub mod priority {
 
         #[test]
         fn build_bands_are_in_order() {
-            let bands = [BUILD, BUILD_ON_DEMAND, BUILD_BACKLOG, BUILD_RANKED];
-            assert_eq!(bands, [60, 62, 63, 66]);
+            let bands = [
+                BUILD,
+                BUILD_ON_DEMAND,
+                BUILD_BACKLOG,
+                BUILD_RANKED,
+                BUILD_REBUILD,
+            ];
+            assert_eq!(bands, [60, 62, 63, 66, 67]);
             assert!(bands.is_sorted());
             assert!(bands.iter().all(|b| *b < BUILD_CANCELLED));
         }

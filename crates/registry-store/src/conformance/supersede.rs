@@ -603,7 +603,9 @@ pub async fn a_hold_follows_the_bytes<S: Store>(s: &S) {
             created_at: T0,
             updated_at: T0,
         };
-        s.record_build_key(&key, job.fencing, T0 + 1).await.unwrap();
+        s.record_build_key(&key, job.fencing, Outbox::new(), T0 + 1)
+            .await
+            .unwrap();
     }
     let b2 = supersede(s, &by_new(&r, &b1, digest(63)), T0 + 2).await;
     let held = async |d: &Decision| s.derived_dependency_quarantined(d.id).await.unwrap();

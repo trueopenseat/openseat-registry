@@ -34,6 +34,7 @@ pub mod deps;
 pub mod failure;
 pub mod import;
 pub mod key;
+mod rebuild;
 pub mod releases;
 mod requirements;
 pub mod scope;
@@ -41,7 +42,10 @@ pub mod target;
 
 use registry_eco_r::{compare_r_versions, source_filename};
 use registry_repo::Repos;
-use registry_store::kinds::{build_job, build_plan_job, build_replan_job, build_requested_job};
+use registry_store::kinds::{
+    MAX_LATER, build_built_job, build_job, build_later_job, build_plan_job, build_replan_job,
+    build_requested_job,
+};
 use registry_store::{
     Blob, BuildDep, BuildKey, BuildRequest, BuildScope, BuildState, BuildWrite, Decision, Job,
     NewJob, Outbox, Repository, Store,
@@ -429,6 +433,20 @@ const SCOPE_PAGE: i64 = 10;
 /// each (both are planned), and is written once.
 pub const SCOPE_RUN_BUILDS: usize = 200;
 
+/// How a source is planned ([`Builds::plan_keys`]).
+#[derive(Default)]
+struct Planning<'a> {
+    /// No job is asked for at a better band.
+    floor: Option<i64>,
+    /// How many plans in a row could not replace a binary for now
+    /// ([`build_later_job`]).
+    later: i64,
+    /// A comparison ([`Builds::examine`]): each failed key whose list was
+    /// compared with those it failed with ([`Builds::reopens`]) is added,
+    /// and no binary is replaced.
+    compared: Option<&'a mut HashSet<String>>,
+}
+
 /// What to do with a build job after its result was accepted.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Accepted {
@@ -526,6 +544,9 @@ impl<S: Store + Send + Sync> Builds<S> {
             tracing::warn!(job = %job.id, "build.plan without a decision");
             return Ok(ob);
         };
+        if let Some(after) = job.payload["holds_after"].as_str() {
+            return self.held_after(id, after.parse().ok()).await;
+        }
         let replan = job.payload["replan"].as_bool().unwrap_or(false);
         if !replan {
             ob.extend(self.held_listings(id).await?);
@@ -548,8 +569,24 @@ impl<S: Store + Send + Sync> Builds<S> {
                 decisions: watching,
             });
         }
-        let wants = self.wants(&repo, &a).await?;
-        ob.extend(self.plan_wants(&repo, &d, &a, &wants, None).await?);
+        let mut wants = self.wants(&repo, &a).await?;
+        if let (Some(target), Some(minor)) = (
+            job.payload["built"]["target"].as_str(),
+            job.payload["built"]["r_minor"].as_str(),
+        ) {
+            // Story 6.7: a binary of it was built for these, and may have to
+            // replace one. Where only another package's closure wants it, no
+            // tier does: then the last one's.
+            let at = (target.to_owned(), minor.to_owned());
+            let tier = wants.get(&at).or_else(|| self.cfg.policy.iter().max());
+            wants = tier.map(|t| (at, *t)).into_iter().collect();
+        }
+        let how = Planning {
+            floor: job.payload["floor"].as_i64(),
+            later: job.payload["later"].as_i64().unwrap_or(0),
+            ..Planning::default()
+        };
+        ob.extend(self.plan_keys(&repo, &d, &a, &wants, how).await?);
         ob.drop_repeats();
         Ok(ob)
     }
@@ -620,7 +657,25 @@ impl<S: Store + Send + Sync> Builds<S> {
         if !packages.is_empty() {
             ob.job(registry_store::kinds::render_job(d.repo_id, None));
         }
+        if d.state == DecisionState::Quarantined {
+            // Story 6.7 (ruling F785): built again without it, where another
+            // version of it exists.
+            ob.extend(self.plans_of_held(d.repo_id, d.id, a.digest, None).await?);
+        }
         Ok(ob)
+    }
+
+    /// A further page of [`Self::held_listings`]'s re-plans, while the
+    /// dependency `id` is quarantined still.
+    async fn held_after(&self, id: DecisionId, after: Option<DecisionId>) -> Result<Outbox> {
+        let d = self.store.decision(id).await?;
+        let Some(d) = d.filter(|d| d.current && d.state == DecisionState::Quarantined) else {
+            return Ok(Outbox::new());
+        };
+        let Some(a) = self.store.artifact(d.artifact_id).await? else {
+            return Ok(Outbox::new());
+        };
+        self.plans_of_held(d.repo_id, d.id, a.digest, after).await
     }
 
     /// The decision `id` when it is the current, published, non-derived
@@ -713,21 +768,27 @@ impl<S: Store + Send + Sync> Builds<S> {
         wants: &BTreeMap<(String, String), Tier>,
         floor: Option<i64>,
     ) -> Result<Outbox> {
-        self.plan_keys(repo, d, a, wants, floor, &mut HashSet::new())
-            .await
+        let how = Planning {
+            floor,
+            ..Planning::default()
+        };
+        self.plan_keys(repo, d, a, wants, how).await
     }
 
-    /// [`Self::plan_wants`], adding to `compared` each failed key whose list
-    /// was compared with those it failed with ([`Self::reopens`]).
+    /// [`Self::plan_wants`], as `how` says.
     async fn plan_keys(
         &self,
         repo: &Repository,
         d: &Decision,
         a: &registry_store::Artifact,
         wants: &BTreeMap<(String, String), Tier>,
-        floor: Option<i64>,
-        compared: &mut HashSet<String>,
+        how: Planning<'_>,
     ) -> Result<Outbox> {
+        let Planning {
+            floor,
+            later: tries,
+            mut compared,
+        } = how;
         let mut ob = Outbox::new();
         if wants.is_empty() {
             return Ok(ob);
@@ -788,6 +849,15 @@ impl<S: Store + Send + Sync> Builds<S> {
             .map(|n| (*n, deps::reach(n, &g.needs)))
             .collect();
         let mut unions: HashMap<&str, requirements::Union> = HashMap::new();
+        // Whether binaries may be replaced yet, asked when one is to be.
+        let mut held_back: Option<bool> = None;
+        // Planned as of a version older than the newest here: a package that
+        // needs this one in turn is keyed by the newest in its own plans.
+        let mut older: Option<bool> = None;
+        // A replacement to be tried again. Once one spent its tries, no other
+        // is tried in this plan: each may wait, and the job's time is short
+        // (ruling F787).
+        let mut later = false;
         for ((target, minor), tier) in wants {
             let Some(scope::InScope {
                 target: t, image, ..
@@ -826,7 +896,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                 let digest: Digest = n.input.digest.parse().map_err(|_| {
                     Error::new(RegistryCode::StoreUnavailable, "a stored source digest")
                 })?;
-                let key = key::cache_key(
+                let base = key::cache_key(
                     digest,
                     minor,
                     &t.distro,
@@ -834,6 +904,60 @@ impl<S: Store + Send + Sync> Builds<S> {
                     &image.digest,
                     &key_linking_to,
                 );
+                // Story 6.7: what the file name has here, and the key wanted
+                // for it now.
+                let at = (
+                    n.input.package.as_str(),
+                    n.input.version.as_str(),
+                    t.name.as_str(),
+                    minor.as_str(),
+                );
+                let mut place = self.place(repo, at).await?;
+                if let rebuild::Place::Held(old) = &place {
+                    if old.is_wanted(&base) {
+                        keys.insert(name, (base, Some(BuildState::Built)));
+                        continue;
+                    }
+                    if self.serves_imported(repo, at).await? {
+                        tracing::info!(repo = %repo.id, key = %base, package = %n.input.package, event = "build.import_skipped", "not rebuilt: the repository serves an imported binary");
+                        keys.insert(name, (base, Some(BuildState::Built)));
+                        continue;
+                    }
+                    if held_back.is_none() {
+                        let wait = self.replaces_after().await?;
+                        if let Some(w) = &wait {
+                            tracing::info!(repo = %repo.id, why = w.why.as_str(), blocked_by = ?w.blocked_by, event = "build.rebuild_waits", "no binary is replaced yet: {}", registry_store::StoreError::FleetNotFinalized(w.clone()));
+                        }
+                        held_back = Some(wait.is_some());
+                    }
+                    if *name != a.package.as_str() && reach.contains(&a.package) && older.is_none()
+                    {
+                        let newest = self.newest_source(repo, &a.package).await?;
+                        older = Some(newest.is_none_or(|(i, _)| i.version != a.version));
+                    }
+                    let by_older = *name != a.package.as_str()
+                        && reach.contains(&a.package)
+                        && older == Some(true);
+                    if held_back == Some(true) || by_older {
+                        place = rebuild::Place::Taken;
+                    }
+                }
+                let (key, mut stored) = match &place {
+                    rebuild::Place::Taken => {
+                        let stored = self.store.build_key(&base).await?;
+                        (base.clone(), stored)
+                    }
+                    _ => match self.wanted(repo, &base).await? {
+                        Some(found) => found,
+                        None => {
+                            keys.insert(name, (base, Some(BuildState::Built)));
+                            continue;
+                        }
+                    },
+                };
+                // Clients go on with the binary there meanwhile, so nothing
+                // waits for this one (ruling F779), and it comes last.
+                let served = matches!(&place, rebuild::Place::Held(old) if old.serves());
                 // F511: the package's requirements and those of everything
                 // sent with it, whose sources the runner installs first.
                 let installed =
@@ -842,11 +966,12 @@ impl<S: Store + Send + Sync> Builds<S> {
                     .entry(target)
                     .or_insert_with(|| requirements::Union::on(&t.platform))
                     .of(needing.iter().filter(|(p, _)| installed(p)).map(|x| x.1));
-                let mut stored = self.store.build_key(&key).await?;
                 let mut reopening: Option<(BuildKey, Vec<String>)> = None;
                 if let Some(k) = stored.take_if(|k| k.state == BuildState::Failed) {
                     let verdict = self.reopens(&k, &sys.packages).await?;
-                    compared.insert(key.clone());
+                    if let Some(c) = &mut compared {
+                        c.insert(key.clone());
+                    }
                     match verdict {
                         // Planned below as a key never built.
                         Some(tried) => reopening = Some((k, tried)),
@@ -860,10 +985,30 @@ impl<S: Store + Send + Sync> Builds<S> {
                         // once per plan, and not again where this
                         // repository holds it already (story 6.2 review
                         // F204).
-                        if published.insert(key.clone())
-                            && !self
-                                .holds_binary(repo, (&k.package, &k.version, &k.target, &k.r_minor))
-                                .await?
+                        if let rebuild::Place::Held(old) = &place {
+                            if compared.is_none() && !later {
+                                match self.replace(repo, old, &k, &base).await {
+                                    Ok(rebuild::Replaced::Later(refusal)) => {
+                                        later = true;
+                                        // It will not do in time either.
+                                        if tries >= MAX_LATER {
+                                            ob.builds.extend(refusal);
+                                        }
+                                    }
+                                    Ok(rebuild::Replaced::Denied(refusal)) => ob.build(refusal),
+                                    Ok(rebuild::Replaced::Refused) => {
+                                        state = Some(BuildState::Failed);
+                                    }
+                                    Ok(rebuild::Replaced::Done | rebuild::Replaced::Left) => {}
+                                    Err(e) if *name != a.package.as_str() => {
+                                        tracing::warn!(key = %key, code = %e.code, error = %e.message, "replacing a dependency's binary failed; planned without it");
+                                        later = true;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        } else if matches!(place, rebuild::Place::Free)
+                            && published.insert(key.clone())
                         {
                             match self.publish_key(&k).await {
                                 Ok(_) => {}
@@ -905,18 +1050,11 @@ impl<S: Store + Send + Sync> Builds<S> {
                         keys.insert(name, (key, Some(BuildState::Built)));
                         continue;
                     }
-                    None if self
-                        .holds_binary(repo, (&n.input.package, &n.input.version, &t.name, minor))
-                        .await? =>
-                    {
-                        // Story 6.2 review F243 (interim until story 6.7,
-                        // owner decision F244): this repository holds a binary under the
-                        // file name already, which keeps its first binary
-                        // (INV-3), so a new key here (a LinkingTo change, a
-                        // new image) would be built and never served. It
-                        // counts as built for its dependants: their
-                        // dependencies install from source.
-                        tracing::info!(repo = %repo.id, %key, package = %n.input.package, event = "build.rebuild_skipped", "not rebuilt: the file name holds a binary already");
+                    None if matches!(place, rebuild::Place::Taken) => {
+                        // Bytes that no rebuild replaces, or not now: built,
+                        // it would not be served. It counts as built for its
+                        // dependants: their dependencies install from source.
+                        tracing::info!(repo = %repo.id, %key, package = %n.input.package, reason = if held_back == Some(true) { "fleet_not_finalized" } else { "not_replaceable" }, event = "build.rebuild_skipped", "not rebuilt: what holds the file name is not replaced now");
                         keys.insert(name, (key, Some(BuildState::Built)));
                         continue;
                     }
@@ -968,7 +1106,17 @@ impl<S: Store + Send + Sync> Builds<S> {
                             // Planned again with the same failed
                             // dependency (the daily ranking): left dead as
                             // it was (story 6.2 review F241).
-                            keys.insert(name, (key, state));
+                            keys.insert(
+                                name,
+                                (
+                                    key,
+                                    if served {
+                                        Some(BuildState::Built)
+                                    } else {
+                                        state
+                                    },
+                                ),
+                            );
                             continue;
                         }
                         let parked = !waits.is_empty();
@@ -979,7 +1127,13 @@ impl<S: Store + Send + Sync> Builds<S> {
                             &capability(&t.name, minor, &image.digest),
                             payload.clone(),
                             self.cfg.timeout_ms,
-                            tier.priority().max(floor.unwrap_or(i64::MIN)),
+                            tier.priority()
+                                .max(floor.unwrap_or(i64::MIN))
+                                .max(if served {
+                                    priority::BUILD_REBUILD
+                                } else {
+                                    i64::MIN
+                                }),
                             parked,
                         );
                         if let Some((k, tried)) = reopening {
@@ -1004,7 +1158,20 @@ impl<S: Store + Send + Sync> Builds<S> {
                         });
                     }
                 }
+                if served && state.is_none() {
+                    state = Some(BuildState::Built);
+                }
                 keys.insert(name, (key, state));
+            }
+        }
+        if later {
+            match build_later_job(repo.id, d.id, tries + 1, self.clock.now()) {
+                Some(j) => {
+                    ob.job(j);
+                }
+                None => {
+                    tracing::warn!(repo = %repo.id, package = %a.package, version = %a.version, tries, event = "build.rebuild_given_up", "a rebuild could not replace a binary several times in a row; the source's next plan tries again");
+                }
             }
         }
         Ok(ob)
@@ -1043,21 +1210,6 @@ impl<S: Store + Send + Sync> Builds<S> {
         }
         let earlier = self.store.build_reopens(&k.cache_key).await?;
         Ok((!earlier.iter().any(|r| r.fingerprint == now)).then_some(tried))
-    }
-
-    /// Whether `repo` holds `k`'s binary file already (any state: a file
-    /// name keeps its first binary, INV-3).
-    async fn holds_binary(
-        &self,
-        repo: &Repository,
-        (package, version, target, minor): (&str, &str, &str, &str),
-    ) -> Result<bool> {
-        let file = format!("{target}/{minor}/{}", source_filename(package, version));
-        Ok(self
-            .store
-            .current_decision_for_file(repo.id, package, version, &file)
-            .await?
-            .is_some())
     }
 
     /// Whether the build job of `key` is dead, blocked by one of the
@@ -1419,14 +1571,7 @@ impl<S: Store + Send + Sync> Builds<S> {
         // Only where every dependency the binary was built with is
         // published too (story 6.1 review F91): elsewhere the repository
         // serves the source.
-        let deps: Vec<Digest> = k
-            .provenance
-            .as_ref()
-            .and_then(|p| p["deps"].as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|d| d["digest"].as_str().and_then(|d| d.parse().ok()))
-            .collect();
+        let deps = rebuild::built_with(k);
         let (publishable, refused) = self.publishable(k.source_digest, &deps).await?;
         for repo in refused {
             tracing::info!(key = %k.cache_key, %repo, event = "build.reuse_refused", "a dependency the binary was built with is not published in this repository; it serves the source");
@@ -1456,15 +1601,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                         RegistryCode::ArtifactInvalid | RegistryCode::RequestTooLarge
                     ) =>
                 {
-                    tracing::warn!(key = %k.cache_key, code = %e.code, detail = ?e.detail, "a built binary was refused; the key is failed");
-                    let failure = json!({
-                        "class": "compile",
-                        "message": format!("the binary was refused: {}", e.message),
-                        "detail": e.detail,
-                    });
-                    self.store
-                        .fail_build_key(&k.cache_key, &failure, self.clock.now())
-                        .await?;
+                    self.refuse_binary(k, &e).await?;
                     return Ok(held);
                 }
                 // The source left `published` meanwhile, or another file
@@ -1476,7 +1613,9 @@ impl<S: Store + Send + Sync> Builds<S> {
                             | RegistryCode::ArtifactVersionExists
                     ) =>
                 {
-                    tracing::warn!(key = %k.cache_key, repo = %repo.id, code = %e.code, "a built binary was not published here");
+                    // Another binary's: the re-plan replaces it if this one
+                    // is wanted (story 6.7).
+                    tracing::info!(key = %k.cache_key, repo = %repo.id, code = %e.code, "a built binary was not published here");
                 }
                 Err(e) => return Err(e),
             }
@@ -1613,6 +1752,24 @@ impl<S: Store + Send + Sync> Builds<S> {
                 && hosts_builds(&repo)
             {
                 ob.job(build_replan_job(repo.id, d.id));
+            }
+        }
+        Ok(ob)
+    }
+
+    /// The plans that a binary of `source` just built for `target` and
+    /// `minor` brings, for these alone (story 6.7): the key may no longer be
+    /// the wanted one (a dependency published meanwhile), or its file name
+    /// is another binary's, which only a plan replaces.
+    async fn plans_of_built(&self, source: Digest, target: &str, minor: &str) -> Result<Outbox> {
+        let mut ob = Outbox::new();
+        for (d, _) in self.store.current_for_digest(source).await? {
+            if d.state == DecisionState::Published
+                && d.derived_from.is_none()
+                && let Some(repo) = self.store.repository(d.repo_id).await?
+                && hosts_builds(&repo)
+            {
+                ob.job(build_built_job(repo.id, d.id, target, minor));
             }
         }
         Ok(ob)
@@ -1844,7 +2001,17 @@ impl<S: Store + Send + Sync> Builds<S> {
         }
         // Written only while this job's lease is held under `fencing`, in
         // the writing transaction (story 6.1 review F59).
-        let stored = self.store.record_build_key(&key, fencing, now).await?;
+        // With the plans that follow, so none is lost between the two.
+        let plans = if key.state == BuildState::Built {
+            self.plans_of_built(source, &key.target, &key.r_minor)
+                .await?
+        } else {
+            Outbox::new()
+        };
+        let stored = self
+            .store
+            .record_build_key(&key, fencing, plans, now)
+            .await?;
         if stored.state == BuildState::Built {
             self.publish_key(&stored).await?;
         }
@@ -2367,7 +2534,16 @@ impl<S: Store + Send + Sync> Builds<S> {
             wants.retain(|(target, minor), _| *target == k.target && *minor == k.r_minor);
             let mut met = HashSet::new();
             let planned = self
-                .plan_keys(&repo, &d, &a, &wants, None, &mut met)
+                .plan_keys(
+                    &repo,
+                    &d,
+                    &a,
+                    &wants,
+                    Planning {
+                        compared: Some(&mut met),
+                        ..Planning::default()
+                    },
+                )
                 .await?;
             if !met.contains(&k.cache_key) {
                 continue;

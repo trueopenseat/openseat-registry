@@ -845,6 +845,47 @@ impl LifecycleRepo for SqlStore {
         rows.iter().map(decision_from).collect()
     }
 
+    async fn judged_state(&self, repo: RepoId, digest: Digest) -> StoreResult<Judged> {
+        let rows = sqlx::query(
+            "SELECT 'verdict' AS what, id, '' AS a, '' AS b, 0 AS n FROM verdicts
+                WHERE digest = $1
+             UNION ALL
+             SELECT 'exemption', id, '', '', 0 FROM exemptions
+                WHERE digest = $1 AND repo_id = $2 AND state = 'active'
+             UNION ALL
+             SELECT 'policy', p.id, '', '', p.revision FROM policy_sets p
+                JOIN repositories r ON r.org_id = p.org_id
+                WHERE r.id = $2 AND (p.repo_id IS NULL OR p.repo_id = r.id)
+             UNION ALL
+             SELECT 'epoch', name, version, db_epoch, 0 FROM scanner_state",
+        )
+        .bind(digest.to_string())
+        .bind(repo.to_string())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        let mut out = Judged::default();
+        for r in &rows {
+            let what: String = get(r, "what")?;
+            match what.as_str() {
+                "verdict" => {
+                    out.verdicts.insert(super::parsed(r, "id")?);
+                }
+                "exemption" => {
+                    out.exemptions.insert(super::parsed(r, "id")?);
+                }
+                "policy" => {
+                    out.policy.insert((super::parsed(r, "id")?, get(r, "n")?));
+                }
+                _ => {
+                    out.epochs
+                        .insert((get(r, "id")?, get(r, "a")?, get(r, "b")?));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     async fn supersede_derived(
         &self,
         w: &SupersedeWrite,
@@ -1003,6 +1044,9 @@ impl LifecycleRepo for SqlStore {
         let out = Self::decision_in(&mut tx, new.id)
             .await?
             .ok_or(StoreError::NotFound)?;
+        // Last: every process's look at the floor waits from here.
+        self.require_level_tx(&mut tx, crate::level::SUPERSESSION.level, None, now)
+            .await?;
         tx.commit().await.map_err(map_error)?;
         Ok(SupersedeOutcome::Superseded(Box::new(out)))
     }

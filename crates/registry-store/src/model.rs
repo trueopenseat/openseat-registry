@@ -217,7 +217,7 @@ pub struct Event {
 }
 
 /// An event to append; `seq` and `at` are assigned in the transaction.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewEvent {
     pub event_type: String,
     pub principal: Principal,
@@ -591,6 +591,12 @@ pub enum BuildWrite {
         failed_at: Millis,
         stamp: String,
     },
+    /// A rebuild was refused where it would replace a binary (E06 story 6.7,
+    /// ruling F786): `event` (`binary.supersede_refused`, with the
+    /// repository, the new digest, the code as its reason and
+    /// `served_digest` in its payload) is written, unless the newest event
+    /// of that repository and digest about a replacement says the same.
+    Refused(Box<NewEvent>),
     /// The retry sweep queued a re-plan of the build of `cache_key`, blocked
     /// (dead since `finished_at`) by one that goes on: counted in its
     /// job's result (`replans`, `replanned_at`), so that a build nothing

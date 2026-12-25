@@ -164,6 +164,21 @@ UPDATE schema_migrations SET min_compatible = <to> WHERE min_compatible > <to>;
 After a `1` on Postgres, `fleet finalize --all-nodes-upgraded` is needed once,
 as for a store created before this command.
 
+**If the error names a migration that "this binary does not know although it
+knows later ones"**, a build of another branch has run on this database. No
+release has that migration, so every replica refuses to start. Run a build that
+has it, or restore a backup from before that build ran. If you do not need what
+it stored, stop every replica and take its record out, with the number from the
+error in place of `<missing>`:
+
+<!-- recovery: take out -->
+```sql
+DELETE FROM schema_migrations WHERE number = <missing>;
+```
+
+The tables it made stay. A later release that makes a table of the same name
+will then not start until you drop or rename the old one.
+
 A SQLite store has one process, held off by the lock file beside the
 database. Keep it on a local disk: a network file system may not honour the
 lock, and two processes would then share the store.

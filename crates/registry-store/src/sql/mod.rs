@@ -303,6 +303,9 @@ pub(crate) struct Node {
     pub(crate) newest: i64,
     /// [`SqlStore::node_level`].
     level: std::sync::atomic::AtomicI64,
+    /// The lowest migration below `newest` that the store has and this build
+    /// does not; 0: none.
+    missing: std::sync::atomic::AtomicI64,
 }
 
 impl Node {
@@ -327,6 +330,10 @@ impl Node {
     pub(crate) fn see(&self, backend: Backend, applied: &[i64]) -> i64 {
         let missing = applied.iter().filter(|n| !self.knows(backend, **n)).min();
         if let Some(missing) = missing {
+            if *missing < self.newest {
+                self.missing
+                    .store(*missing, std::sync::atomic::Ordering::SeqCst);
+            }
             let below = applied.iter().filter(|n| *n < missing).max();
             let level = below.copied().unwrap_or(0).min(self.newest);
             self.level
@@ -343,6 +350,7 @@ impl Node {
             id: RowId::new(),
             newest,
             level: newest.into(),
+            missing: 0.into(),
             opening: opening.clone(),
         }
     }
@@ -389,11 +397,9 @@ impl SqlStore {
         // served in between.
         let floor = store.beat(now).await?;
         if floor > store.node_level() {
+            let e = store.too_new(floor);
             store.close().await;
-            return Err(StoreError::SchemaTooNew {
-                db: floor,
-                binary: store.node_level(),
-            });
+            return Err(e);
         }
         Ok(store)
     }
@@ -483,6 +489,17 @@ impl SqlStore {
     /// the one before the first that the store has and it does not.
     pub fn node_level(&self) -> i64 {
         self.node.level()
+    }
+
+    /// Why a process of this build may not have this store open, whose floor
+    /// is `floor`.
+    pub fn too_new(&self, floor: i64) -> StoreError {
+        let missing = self.node.missing.load(std::sync::atomic::Ordering::SeqCst);
+        StoreError::SchemaTooNew {
+            db: floor,
+            binary: self.node_level(),
+            missing: (missing > 0 && floor <= self.node.newest).then_some(missing),
+        }
     }
 
     /// The newest migration this binary knows.
@@ -722,6 +739,7 @@ async fn migrate(pool: &AnyPool, backend: Backend, level: i64, now: Millis) -> S
         return Err(StoreError::SchemaTooNew {
             db: floor,
             binary: level,
+            missing: None,
         });
     }
     let done: Vec<i64> = applied.iter().map(|m| m.number).collect();
@@ -857,9 +875,12 @@ pub(crate) async fn write_outbox(
     now: Millis,
 ) -> StoreResult<Vec<i64>> {
     trust::apply(tx, &outbox.trust).await?;
-    let mut seqs = Vec::with_capacity(outbox.events.len());
-    if !outbox.events.is_empty() {
-        let n = i64::try_from(outbox.events.len()).unwrap_or(i64::MAX);
+    // After the caller's own, whose places in the list it knows.
+    let refusals = build::untold_refusals(tx, &outbox.builds).await?;
+    let events: Vec<&NewEvent> = outbox.events.iter().chain(&refusals).collect();
+    let mut seqs = Vec::with_capacity(events.len());
+    if !events.is_empty() {
+        let n = i64::try_from(events.len()).unwrap_or(i64::MAX);
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE event_seq SET value = value + $1, last_at = {}(last_at, $2)
              WHERE id = 1 RETURNING value, last_at",
@@ -872,7 +893,7 @@ pub(crate) async fn write_outbox(
         .map_err(map_error)?;
         let last: i64 = get(&row, "value")?;
         let at: i64 = get(&row, "last_at")?;
-        for (i, e) in outbox.events.iter().enumerate() {
+        for (i, e) in events.into_iter().enumerate() {
             let seq = last - n + 1 + i64::try_from(i).unwrap_or(0);
             insert_event(tx, seq, at, e).await?;
             seqs.push(seq);
@@ -998,7 +1019,7 @@ mod tests {
             }
         }
         let chosen = [
-            ("build.rs", 8),
+            ("build.rs", 10),
             ("imports.rs", 1),
             ("jobs.rs", 1),
             ("lifecycle.rs", 14),

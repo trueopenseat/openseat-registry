@@ -388,11 +388,20 @@ fn check_migrations(root: &Path, base: &str) -> Vec<String> {
     problems
 }
 
-/// The files of `new` that `old` lacks and whose number is not above all of
-/// `old`'s, each with the number to take.
+/// The files of `old` that `new` lacks: a migration that was merged keeps its
+/// name, as stores have run it. And the files of `new` that `old` lacks and
+/// whose number is not above all of `old`'s, each with the number to take.
 fn misnumbered(dir: &str, old: &[String], new: &[String]) -> Vec<String> {
     let number = |f: &str| f.split('_').next().and_then(|n| n.parse::<u32>().ok());
-    let mut problems = Vec::new();
+    let mut problems: Vec<String> = old
+        .iter()
+        .filter(|f| !new.contains(f))
+        .map(|f| {
+            format!(
+                "{dir}/{f}: removed or renamed. The branch it merges into has it, so stores may have run it: put it back as it was"
+            )
+        })
+        .collect();
     let mut added: Vec<(u32, &String)> = Vec::new();
     for f in new.iter().filter(|f| !old.contains(f)) {
         match number(f) {
@@ -942,6 +951,18 @@ mod tests {
             "{two:?}"
         );
         assert_eq!(with(&["fleet.sql"]).len(), 1);
+        // One of the base gone, or under a higher number.
+        for new in [
+            &["0001_core.sql", "0028_lanes.sql"][..],
+            &["0001_core.sql", "0028_lanes.sql", "0029_imports.sql"],
+        ] {
+            let gone = misnumbered("m", &base, &f(new));
+            assert_eq!(gone.len(), 1, "{gone:?}");
+            assert!(
+                gone[0].starts_with("m/0026_imports.sql: removed or renamed."),
+                "{gone:?}"
+            );
+        }
     }
 
     /// The check reads both backends' directories, at the base and here.

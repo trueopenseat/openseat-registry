@@ -37,4 +37,15 @@ pub struct Feature {
 }
 
 /// Every gated feature of this build, as `GET /api/v1/fleet` lists them.
-pub const FEATURES: &[Feature] = &[];
+pub const FEATURES: &[Feature] = &[SUPERSESSION];
+
+/// A rebuild replaces a published built binary under its file name (E06
+/// story 6.7). The gate came with migration 0029 (`superseded_binaries`): a
+/// dated view judges the old bytes by their own decision, and whatever judges
+/// a digest reaches a superseded decision. A process that lacks it records
+/// nothing in `nodes` either, so the level is the first that does.
+pub const SUPERSESSION: Feature = Feature {
+    name: "supersession",
+    level: FLEET,
+    migration: "fleet_nodes",
+};
