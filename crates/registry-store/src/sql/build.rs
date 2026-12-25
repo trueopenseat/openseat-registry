@@ -15,7 +15,7 @@ use registry_types::{DecisionState, Digest, JobState, Millis, Principal, Princip
 use serde_json::{Value, json};
 use sqlx::any::AnyRow;
 use sqlx::{Any, Transaction};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Applies an outbox's build scheduler writes inside `tx`, after its jobs
 /// (E06 story 6.2). Every writer of build keys and of these rows runs in a
@@ -25,10 +25,13 @@ use std::collections::BTreeMap;
 pub(crate) async fn apply(
     tx: &mut Transaction<'static, Any>,
     writes: &[BuildWrite],
+    new: &HashSet<String>,
     now: Millis,
 ) -> StoreResult<()> {
+    let done = plain_waits(tx, writes, new, now).await?;
     for w in writes {
         match w {
+            BuildWrite::Wait { cache_key, .. } if done.contains(cache_key.as_str()) => {}
             BuildWrite::Wait {
                 cache_key,
                 deps,
@@ -170,6 +173,237 @@ pub(crate) async fn apply(
         }
     }
     Ok(())
+}
+
+/// The most rows one insert of [`plain_waits`] writes.
+const ROWS: usize = 500;
+
+/// Writes in sets the waits that need no more than their edges, and returns
+/// their keys (story 6.5, F483): those of a job that is not parked, and
+/// those of a parked one whose dependencies are all built or on their way,
+/// with one of them not built, when this transaction inserted the job
+/// (`new`) or it holds the same payload and edges already. The others, to
+/// be blocked, released or rewritten, are left to [`wait`], after these: a
+/// build it blocks ends its waiters by the edges written here.
+async fn plain_waits<'a>(
+    tx: &mut Transaction<'static, Any>,
+    writes: &'a [BuildWrite],
+    new: &HashSet<String>,
+    now: Millis,
+) -> StoreResult<HashSet<&'a str>> {
+    let mut waits: Vec<(&'a str, &'a [BuildDep], &'a Value)> = Vec::new();
+    let mut seen: HashSet<&'a str> = HashSet::new();
+    for w in writes {
+        if let BuildWrite::Wait {
+            cache_key,
+            deps,
+            payload,
+        } = w
+        {
+            if !seen.insert(cache_key) {
+                // One key waited for twice: in order, one by one.
+                return Ok(HashSet::new());
+            }
+            waits.push((cache_key, deps, payload));
+        }
+    }
+    if waits.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let reopened: HashSet<&str> = writes
+        .iter()
+        .filter_map(|w| match w {
+            BuildWrite::Reopen { cache_key, .. } => Some(cache_key.as_str()),
+            _ => None,
+        })
+        .collect();
+    subjects(tx, &waits, now).await?;
+    let own: Vec<&str> = waits.iter().map(|w| w.0).collect();
+    let deps: BTreeSet<&str> = waits
+        .iter()
+        .flat_map(|w| w.1.iter().map(|d| d.cache_key.as_str()))
+        .collect();
+    let all: Vec<&str> = deps.iter().copied().chain(own.iter().copied()).collect();
+    let all: Vec<&str> = all
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let deps: Vec<&str> = deps.into_iter().collect();
+    let parked = states_of(
+        tx,
+        &format!(
+            "SELECT idempotency_key AS name, state FROM jobs WHERE kind = 'build'
+                AND state = 'queued' AND not_before >= {PARKED} AND idempotency_key IN"
+        ),
+        &own,
+    )
+    .await?;
+    let recorded = states_of(
+        tx,
+        "SELECT cache_key AS name, state FROM build_keys WHERE cache_key IN",
+        &deps,
+    )
+    .await?;
+    let jobs = states_of(
+        tx,
+        "SELECT idempotency_key AS name, state FROM jobs WHERE kind = 'build' AND idempotency_key IN",
+        &all,
+    )
+    .await?;
+    let mut done: HashSet<&'a str> = HashSet::new();
+    let mut edges: Vec<(&str, &str)> = Vec::new();
+    // Parked by an earlier plan: (key, what it would wait on, payload).
+    let mut before: Vec<(&'a str, BTreeSet<&str>, &Value)> = Vec::new();
+    for (key, deps, payload) in &waits {
+        if reopened.contains(key) {
+            // Its job is queued by the write before.
+            continue;
+        }
+        if !parked.contains_key(*key) {
+            done.insert(key);
+            continue;
+        }
+        let mut waiting: BTreeSet<&str> = BTreeSet::new();
+        let plain = deps.iter().all(|d| {
+            let k = d.cache_key.as_str();
+            match recorded.get(k).map(String::as_str) {
+                Some(state) => state == "built",
+                None => {
+                    waiting.insert(k);
+                    !matches!(
+                        jobs.get(k).map(String::as_str),
+                        None | Some("dead" | "done")
+                    )
+                }
+            }
+        });
+        if !plain || waiting.is_empty() {
+            continue;
+        }
+        if new.contains(*key) {
+            edges.extend(waiting.into_iter().map(|d| (*key, d)));
+            done.insert(key);
+        } else {
+            before.push((key, waiting, payload));
+        }
+    }
+    let keys: Vec<&str> = before.iter().map(|b| b.0).collect();
+    let (payloads, held) = (payloads_of(tx, &keys).await?, edges_of(tx, &keys).await?);
+    for (key, waiting, payload) in before {
+        let same = payloads.get(key).is_some_and(|p| p == payload)
+            && held.get(key).is_some_and(|h| {
+                h.len() == waiting.len() && h.iter().all(|d| waiting.contains(d.as_str()))
+            });
+        if same {
+            done.insert(key);
+        }
+    }
+    for part in edges.chunks(ROWS) {
+        let rows: Vec<String> = (0..part.len())
+            .map(|i| format!("(${}, ${}, $1)", 2 * i + 2, 2 * i + 3))
+            .collect();
+        let sql = format!(
+            "INSERT INTO build_waits (cache_key, dep_key, created_at) VALUES {}
+             ON CONFLICT DO NOTHING",
+            rows.join(", ")
+        );
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(now);
+        for (key, dep) in part {
+            q = q.bind((*key).to_owned()).bind((*dep).to_owned());
+        }
+        q.execute(&mut **tx).await.map_err(map_error)?;
+    }
+    Ok(done)
+}
+
+/// [`subject`] for many.
+async fn subjects(
+    tx: &mut Transaction<'static, Any>,
+    waits: &[(&str, &[BuildDep], &Value)],
+    now: Millis,
+) -> StoreResult<()> {
+    let rows: Vec<[&str; 5]> = waits
+        .iter()
+        .filter_map(|(key, _, p)| {
+            Some([
+                *key,
+                p["source"]["package"].as_str()?,
+                p["source"]["version"].as_str()?,
+                p["target"].as_str()?,
+                p["r_minor"].as_str()?,
+            ])
+        })
+        .collect();
+    for part in rows.chunks(ROWS) {
+        let values: Vec<String> = (0..part.len())
+            .map(|i| {
+                let c = |n: usize| 1 + i * 5 + n;
+                format!(
+                    "(${}, ${}, ${}, ${}, ${}, $1)",
+                    c(1),
+                    c(2),
+                    c(3),
+                    c(4),
+                    c(5)
+                )
+            })
+            .collect();
+        let sql = format!(
+            "INSERT INTO build_subjects (cache_key, package, version, target, r_minor, created_at)
+             VALUES {} ON CONFLICT DO NOTHING",
+            values.join(", ")
+        );
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(now);
+        for v in part.iter().flatten() {
+            q = q.bind((*v).to_owned());
+        }
+        q.execute(&mut **tx).await.map_err(map_error)?;
+    }
+    Ok(())
+}
+
+/// The payloads of the build jobs `keys`.
+async fn payloads_of(
+    tx: &mut Transaction<'static, Any>,
+    keys: &[&str],
+) -> StoreResult<HashMap<String, Value>> {
+    let texts = states_of(
+        tx,
+        "SELECT idempotency_key AS name, payload AS state FROM jobs WHERE kind = 'build' AND idempotency_key IN",
+        keys,
+    )
+    .await?;
+    // One that is no JSON is no plan's: rewritten.
+    Ok(texts
+        .into_iter()
+        .filter_map(|(k, t)| Some((k, serde_json::from_str(&t).ok()?)))
+        .collect())
+}
+
+/// What each of `keys` waits on.
+async fn edges_of(
+    tx: &mut Transaction<'static, Any>,
+    keys: &[&str],
+) -> StoreResult<HashMap<String, Vec<String>>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for part in keys.chunks(LIST) {
+        let at: Vec<String> = (1..=part.len()).map(|i| format!("${i}")).collect();
+        let sql = format!(
+            "SELECT cache_key, dep_key FROM build_waits WHERE cache_key IN ({})",
+            at.join(", ")
+        );
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for k in part {
+            q = q.bind((*k).to_owned());
+        }
+        for r in &q.fetch_all(&mut **tx).await.map_err(map_error)? {
+            out.entry(get(r, "cache_key")?)
+                .or_default()
+                .push(get(r, "dep_key")?);
+        }
+    }
+    Ok(out)
 }
 
 /// Records what the build of `key` builds (E06 story 6.3, migration 0025):
@@ -455,6 +689,7 @@ async fn write_scope(
         generation,
         scope,
         after: None,
+        at: None,
         complete,
     };
     sqlx::query("UPDATE jobs SET result = $1 WHERE kind = $2 AND idempotency_key = $3")
@@ -1361,6 +1596,21 @@ impl BuildRepo for SqlStore {
     }
 
     async fn fill_build_subjects(&self) -> StoreResult<u64> {
+        // Asked every minute and hardly ever needed: whether one is missing
+        // is read first, by the keys alone, and no write of the
+        // installation waits for it (story 6.5, F483).
+        let missing: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM build_keys k WHERE NOT EXISTS (
+                    SELECT 1 FROM build_subjects s WHERE s.cache_key = k.cache_key))
+                OR EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'build' AND NOT EXISTS (
+                    SELECT 1 FROM build_subjects s WHERE s.cache_key = j.idempotency_key))",
+        )
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        if missing.is_none() {
+            return Ok(0);
+        }
         let keys = "INSERT INTO build_subjects
                 (cache_key, package, version, target, r_minor, created_at)
             SELECT k.cache_key, k.package, k.version, k.target, k.r_minor, k.created_at
@@ -1739,30 +1989,62 @@ impl BuildRepo for SqlStore {
         rows.iter().map(subject_from).collect()
     }
 
-    async fn files_of_version(
+    async fn files_of_versions(
         &self,
         repo: RepoId,
-        package: &str,
-        version: &str,
+        of: &[(&str, &str)],
     ) -> StoreResult<Vec<(String, registry_types::DecisionState)>> {
-        let rows = sqlx::query(
-            "SELECT filename, state FROM decisions WHERE repo_id = $1 AND package = $2
-                AND version = $3 AND current = 1 AND state <> 'rejected'",
-        )
-        .bind(repo.to_string())
-        .bind(package.to_owned())
-        .bind(version.to_owned())
-        .fetch_all(&self.readers)
-        .await
-        .map_err(map_error)?;
-        rows.iter()
-            .map(|r| {
+        let mut out = Vec::new();
+        for part in of.chunks(LIST) {
+            let wanted: HashSet<(&str, &str)> = part.iter().copied().collect();
+            let at: Vec<String> = (0..part.len()).map(|i| format!("${}", i + 2)).collect();
+            // Two parts, each with an index: `decisions_file_claim`, and the
+            // few rejected ones by `decisions_repo_state`. One statement,
+            // as a decision may move from one to the other.
+            let of = |state: &str| {
+                format!(
+                    "SELECT package, version, filename, state FROM decisions
+                     WHERE repo_id = $1 AND current = 1 AND state {state} 'rejected'
+                        AND package IN ({})",
+                    at.join(", ")
+                )
+            };
+            let sql = format!("{} UNION ALL {}", of("<>"), of("="));
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(repo.to_string());
+            for (package, _) in part {
+                q = q.bind((*package).to_owned());
+            }
+            for r in &q.fetch_all(&self.readers).await.map_err(map_error)? {
+                let (package, version): (String, String) = (get(r, "package")?, get(r, "version")?);
+                if !wanted.contains(&(package.as_str(), version.as_str())) {
+                    continue;
+                }
                 let state: String = get(r, "state")?;
                 let state = registry_types::DecisionState::parse(&state)
                     .ok_or_else(|| super::corrupt("state", &state))?;
-                Ok((get(r, "filename")?, state))
-            })
-            .collect()
+                out.push((get(r, "filename")?, state));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn build_keys(&self, keys: &[&str]) -> StoreResult<Vec<BuildKey>> {
+        let mut out = Vec::new();
+        for part in keys.chunks(LIST) {
+            let at: Vec<String> = (1..=part.len()).map(|i| format!("${i}")).collect();
+            let sql = format!(
+                "SELECT {KEY_COLS} FROM build_keys WHERE cache_key IN ({})",
+                at.join(", ")
+            );
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
+            for k in part {
+                q = q.bind((*k).to_owned());
+            }
+            for r in &q.fetch_all(&self.readers).await.map_err(map_error)? {
+                out.push(key_from(r)?);
+            }
+        }
+        Ok(out)
     }
 
     async fn plannable_sources(

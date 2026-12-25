@@ -399,7 +399,7 @@ impl<S: Store + Send + Sync> Builds<S> {
         // published.
         for (file, state) in self
             .store
-            .files_of_version(repo.id, &a.package, &a.version)
+            .files_of_versions(repo.id, &[(&a.package, &a.version)])
             .await?
         {
             let parts: Vec<&str> = file.split('/').collect();

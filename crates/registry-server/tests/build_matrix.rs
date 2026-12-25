@@ -1387,9 +1387,10 @@ async fn a_passes_backlog_waits_for_new_work_and_the_budget() {
     }
 }
 
-/// Ruling F483: a run of the pass plans no further source once it has
-/// queued 200 builds, and always one, however many builds it takes; the
-/// next run goes on after the last source handled, so none is left out.
+/// Ruling F483: a run of the pass ends once it has queued 200 builds, also
+/// between two targets of one source: it passes that by one closure on one
+/// target at most. The next run goes on there, so no source and no target
+/// of one is left out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scope_run_is_bounded_by_the_builds_it_queues() {
     use registry_build::SCOPE_RUN_BUILDS;
@@ -1400,7 +1401,7 @@ async fn a_scope_run_is_bounded_by_the_builds_it_queues() {
         hosted(&reg, "internal-r").await;
         // Each source with the packages its plan queues builds of: one over
         // the bound alone, the packages it needs, a chain, and in the last
-        // page, which is short, three that reach the bound together.
+        // page, which is short, three that reach the bound inside the last.
         let leaves: Vec<String> = (0..25).map(|i| format!("leaf{i:02}")).collect();
         let mut order: Vec<(String, Vec<String>)> = vec![("wide".into(), leaves.clone())];
         order.extend(leaves.iter().map(|l| (l.clone(), Vec::new())));
@@ -1435,14 +1436,9 @@ async fn a_scope_run_is_bounded_by_the_builds_it_queues() {
             sources.push((id, closure));
         }
         sources.sort();
-        let builds = |run: &[(String, BTreeSet<String>)]| {
-            let all: BTreeSet<&String> = run.iter().flat_map(|(_, c)| c).collect();
-            all.len() * SUPPORTED.len()
-        };
-
         let reg = reg.restart(&text.replace(none, &matrix("", &all))).await;
-        // 40 sources, ten a run at most, and three runs cut short.
-        pass_done(&reg, 8, 7).await;
+        // 40 sources, ten a run at most.
+        pass_done(&reg, 8, 5).await;
         let jobs = reg.jobs("build").await;
         assert_eq!(jobs.len(), 40 * 8, "every source on every target");
 
@@ -1456,41 +1452,62 @@ async fn a_scope_run_is_bounded_by_the_builds_it_queues() {
             .unwrap();
         let mut pass = BuildScope::of(job.result.as_ref()).unwrap();
         pass.complete = false;
-        let (mut at, mut alone, mut inside) = (0, false, false);
+        let closure_of: BTreeMap<&str, &BTreeSet<String>> =
+            sources.iter().map(|(d, c)| (d.as_str(), c)).collect();
+        let widest = closure_of.values().map(|c| c.len()).max().unwrap();
+        // Where a run ended: the sources handled, and the target it stopped
+        // at inside the next one.
+        let place = |pass: &BuildScope| {
+            let after = pass.after.map(|id| {
+                let id = id.to_string();
+                1 + sources.iter().position(|(d, _)| *d == id).unwrap()
+            });
+            let target = pass.at.as_ref().map(|(t, _)| t.clone());
+            (after.unwrap_or(0), target)
+        };
+        let mut planned: BTreeSet<(String, String)> = BTreeSet::new();
+        let (mut at, mut inside, mut most) = ((0, None), false, 0);
         while !pass.complete {
-            assert!(at < sources.len(), "a pass that never ends");
             job.result = Some(pass.to_json());
             let ob = state.builds.scope_pass(&job).await.unwrap();
             pass = BuildScope::of(ob.result.as_ref()).unwrap();
             let count = |kind: &str| ob.jobs.iter().filter(|j| j.kind == kind).count();
             assert_eq!(count("build.scope"), usize::from(!pass.complete));
-            let end = match pass.after {
-                Some(id) => {
-                    let id = id.to_string();
-                    1 + sources.iter().position(|(d, _)| *d == id).unwrap()
-                }
-                None => sources.len(),
-            };
-            assert!(end > at, "a run handles one source at least");
-            let run = &sources[at..end];
-            let queued = count("build");
-            assert_eq!(queued, builds(run), "none skipped, a shared one once");
-            let asked = |run: &[(String, BTreeSet<String>)]| {
-                run.iter().map(|(_, c)| c.len()).sum::<usize>() * SUPPORTED.len()
-            };
-            let before = asked(&run[..run.len() - 1]);
+            let run: BTreeSet<(String, String)> = ob
+                .jobs
+                .iter()
+                .filter(|j| j.kind == "build")
+                .map(|j| {
+                    let of = |v: &Value| v.as_str().unwrap().to_owned();
+                    let p = &j.payload;
+                    (of(&p["source"]["package"]), of(&p["target"]))
+                })
+                .collect();
+            assert_eq!(run.len(), count("build"), "a shared one once");
             assert!(
-                before < SCOPE_RUN_BUILDS,
-                "{queued} builds, {before} before the last source"
+                run.len() < SCOPE_RUN_BUILDS + widest,
+                "{} builds in a run",
+                run.len()
             );
-            assert!(run.len() <= 10);
-            alone |= run.len() == 1 && queued >= SCOPE_RUN_BUILDS;
-            inside |= run.len() > 1 && at >= sources.len() - 9 && !pass.complete;
+            most = most.max(run.len());
+            planned.extend(run.iter().cloned());
+            if pass.complete {
+                break;
+            }
+            let end = place(&pass);
+            assert!(end > at, "a run goes on: {at:?} to {end:?}");
+            assert!(
+                end.0 - at.0 == 10 || run.len() >= SCOPE_RUN_BUILDS,
+                "{at:?} to {end:?} with {} builds only",
+                run.len()
+            );
+            assert!(end.0 - at.0 <= 10);
+            inside |= end.1.is_some();
             at = end;
         }
-        assert_eq!(at, sources.len());
-        assert!(alone, "the source over the bound was a run of its own");
-        assert!(inside, "a run stopped inside the last, short page");
+        assert!(most >= SCOPE_RUN_BUILDS, "the bound was met");
+        assert!(inside, "a run stopped inside a source");
+        assert_eq!(planned.len(), 40 * 8, "every source on every target");
         drop(state);
         reg.stop().await;
     }

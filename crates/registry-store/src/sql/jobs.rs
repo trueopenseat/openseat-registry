@@ -11,11 +11,13 @@ use crate::model::{
     Job, LeaseCap, LeaseQuery, NewJob, Outbox,
 };
 use crate::repo::{JobRepo, StoreError, StoreResult};
+use registry_types::event::kind;
 use registry_types::id::JobId;
 use registry_types::{JobState, Millis};
 use serde_json::Value;
 use sqlx::any::AnyRow;
 use sqlx::{Any, Transaction};
+use std::collections::HashSet;
 
 const JOB_COLS: &str = "id, created_at, updated_at, revision, kind, idempotency_key, priority, \
     state, attempts, max_attempts, not_before, capabilities_required, payload, repo_id, \
@@ -304,14 +306,147 @@ pub(crate) async fn enqueue_all(tx: &mut Transaction<'static, Any>, rows: Rows) 
     bulk::insert(tx, "jobs", &NEW_JOB_COLS, rows, &on_conflict).await
 }
 
+/// Whether [`enqueue_builds`] takes `job`: a build that is queued again only
+/// once dead, as every plan asks for it.
+pub(crate) fn in_sets(job: &NewJob) -> bool {
+    job.kind == kind::BUILD
+        && matches!(
+            job.dedupe,
+            Dedupe::RearmOnDead | Dedupe::RearmOnPlanDead | Dedupe::Forever
+        )
+}
+
+/// The most rows one statement of [`enqueue_builds`] names.
+const ROWS: usize = 200;
+
+/// [`enqueue`] for many jobs of [`in_sets`], in a few statements for each two
+/// hundred: the new ones are inserted together, the others raised to their
+/// band together, and only those found dead go through [`enqueue`] one by
+/// one. The keys of those inserted. Every writer that ends a build runs in
+/// a `begin_write` transaction, as this does, so none dies meanwhile.
+pub(crate) async fn enqueue_builds(
+    tx: &mut Transaction<'static, Any>,
+    jobs: &[&NewJob],
+    now: Millis,
+) -> StoreResult<HashSet<String>> {
+    let mut new = HashSet::new();
+    let mut seen = HashSet::new();
+    if !jobs.iter().all(|j| seen.insert(j.idempotency_key.as_str())) {
+        // A key asked for twice, not alike: in order, as they were asked.
+        for j in jobs {
+            enqueue(tx, j, now).await?;
+        }
+        return Ok(new);
+    }
+    let list = |n: usize, from: usize| -> String {
+        let at: Vec<String> = (from..from + n).map(|i| format!("${i}")).collect();
+        at.join(", ")
+    };
+    for part in jobs.chunks(ROWS) {
+        let rows: Vec<String> = (0..part.len())
+            .map(|i| {
+                let c = |n: usize| 2 + i * 11 + n;
+                format!(
+                    "(${}, $1, $1, 1, $2, ${}, ${}, 'queued', 0, ${}, ${}, ${}, ${}, ${}, ${},
+                        0, NULL, NULL, ${}, 0, NULL, NULL, NULL, ${})",
+                    c(1),
+                    c(2),
+                    c(3),
+                    c(4),
+                    c(5),
+                    c(6),
+                    c(7),
+                    c(8),
+                    c(9),
+                    c(10),
+                    c(11)
+                )
+            })
+            .collect();
+        let sql = format!(
+            "INSERT INTO jobs (id, created_at, updated_at, revision, kind, idempotency_key,
+                priority, state, attempts, max_attempts, not_before, capabilities_required,
+                payload, repo_id, subject_digest, fencing, lease_holder, lease_expires_at,
+                timeout_ms, rearm, result, last_error, finished_at, pool)
+             VALUES {}
+             ON CONFLICT (kind, idempotency_key) DO NOTHING RETURNING idempotency_key",
+            rows.join(", ")
+        );
+        let mut q = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(now)
+            .bind(kind::BUILD);
+        for j in part {
+            q = q
+                .bind(JobId::new().to_string())
+                .bind(j.idempotency_key.clone())
+                .bind(j.priority)
+                .bind(j.max_attempts)
+                .bind(j.not_before.map_or(now, |t| t.max(now)))
+                .bind(Value::from(j.capabilities_required.clone()).to_string())
+                .bind(j.payload.to_string())
+                .bind(j.repo_id.map(|r| r.to_string()))
+                .bind(j.subject_digest.map(|d| d.to_string()))
+                .bind(j.timeout_ms)
+                .bind(j.pool.clone());
+        }
+        let inserted: Vec<String> = q.fetch_all(&mut **tx).await.map_err(map_error)?;
+        new.extend(inserted);
+        let there: Vec<&&NewJob> = part
+            .iter()
+            .filter(|j| !new.contains(&j.idempotency_key))
+            .collect();
+        let mut bands: std::collections::BTreeMap<i64, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for j in &there {
+            bands
+                .entry(j.priority)
+                .or_default()
+                .push(&j.idempotency_key);
+        }
+        for (band, keys) in &bands {
+            let sql = format!(
+                "UPDATE jobs SET priority = $1, updated_at = $2, revision = revision + 1
+                 WHERE kind = $3 AND priority > $1 AND idempotency_key IN ({})",
+                list(keys.len(), 4)
+            );
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(*band)
+                .bind(now)
+                .bind(kind::BUILD);
+            for k in keys {
+                q = q.bind((*k).to_owned());
+            }
+            q.execute(&mut **tx).await.map_err(map_error)?;
+        }
+        if there.is_empty() {
+            continue;
+        }
+        let sql = format!(
+            "SELECT idempotency_key FROM jobs WHERE kind = $1 AND state = 'dead'
+                AND idempotency_key IN ({})",
+            list(there.len(), 2)
+        );
+        let mut q = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(kind::BUILD);
+        for j in &there {
+            q = q.bind(j.idempotency_key.clone());
+        }
+        let dead: Vec<String> = q.fetch_all(&mut **tx).await.map_err(map_error)?;
+        for j in there {
+            if dead.contains(&j.idempotency_key) {
+                enqueue(tx, j, now).await?;
+            }
+        }
+    }
+    Ok(new)
+}
+
 /// Whether `result` is of a `build.scope` run that read an older scope than
 /// the one `job` holds now (E06 story 6.5, code review E1). Written, it
 /// would put the older scope and its cursor over the newer one, and what
 /// the newer one cancelled would count as planned for good.
 fn outlived_scope(job: &Job, result: Option<&Value>) -> bool {
     let generation = |r: Option<&Value>| BuildScope::of(r).map(|s| s.generation);
-    job.kind == registry_types::event::kind::BUILD_SCOPE
-        && generation(job.result.as_ref()) != generation(result)
+    job.kind == kind::BUILD_SCOPE && generation(job.result.as_ref()) != generation(result)
 }
 
 /// The highest priority number of `cap`'s kind leased now, with `leased` of

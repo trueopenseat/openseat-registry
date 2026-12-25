@@ -245,6 +245,169 @@ pub async fn build_waits_release_and_block<S: Store>(s: &S) {
     assert_eq!(keys, ["build:w4", "build:w5"]);
 }
 
+/// What a plan's writes left of each build of `keys`, `prefix` taken out:
+/// two sets of builds that went the same way compare equal.
+async fn left<S: Store>(s: &S, prefix: &str, keys: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for k in keys {
+        let j = s.job_by_key("build", &format!("{prefix}{k}")).await;
+        let j = j.unwrap().unwrap_or_else(|| panic!("{prefix}{k}"));
+        out.push(
+            format!(
+                "{k}: {:?} band {} attempts {} from {} payload {} pool {:?} caps {:?} error {:?} result {:?}",
+                j.state,
+                j.priority,
+                j.attempts,
+                j.not_before,
+                j.payload,
+                j.pool,
+                j.capabilities_required,
+                j.last_error,
+                j.result
+            )
+            .replace(prefix, ""),
+        );
+    }
+    let mut subjects: Vec<String> = s
+        .build_subjects(None)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|b| b.cache_key.starts_with(prefix))
+        .map(|b| format!("{} of {} {}", b.cache_key, b.package, b.version).replace(prefix, ""))
+        .collect();
+    subjects.sort();
+    out.extend(subjects);
+    out
+}
+
+/// Story 6.5 (F483): the builds and waits of one plan are written in sets.
+/// They end as they do written one by one, whatever is there already: new
+/// ones, parked ones asked for again, alike or not, raised ones, dead ones
+/// queued again, and waits that release, block, or block one another.
+pub async fn builds_written_in_sets_end_alike<S: Store>(s: &S) {
+    use crate::model::{BuildDep, BuildWrite, Outbox};
+    const NEW: &[&str] = &[
+        "waits", "chain", "free", "alone", "blocked", "after-it", "on-dead", "on-none", "leased",
+    ];
+    const OLD: &[&str] = &["again", "changed", "moved", "raised", "requeued", "running"];
+    let payload = |k: &str, n: i64| {
+        serde_json::json!({ "source": { "package": k, "version": "1.0" },
+            "target": "ubuntu-24.04-x86_64", "r_minor": "4.5", "n": n })
+    };
+    // One wait: the job parked, its dependencies and its payload.
+    let wait = |p: &str, k: &str, on: &[&str], n: i64, band: i64| {
+        let mut job = parked_job(&format!("{p}{k}"));
+        job.priority = band;
+        job.payload = payload(k, n);
+        let w = BuildWrite::Wait {
+            cache_key: format!("{p}{k}"),
+            deps: on
+                .iter()
+                .map(|d| BuildDep {
+                    package: (*d).to_owned(),
+                    ..dep(&format!("{p}{d}"))
+                })
+                .collect(),
+            payload: payload(k, n),
+        };
+        (job, w)
+    };
+    // Leased now, whatever else is queued.
+    let lease = async |k: String| {
+        let all = lease_query(&["build"], &[], 100);
+        let got = s.lease_jobs(&all, T0 + 2).await.unwrap();
+        got.into_iter().find(|j| j.idempotency_key == k).unwrap()
+    };
+    let begun = async |k: String| {
+        let job = new_job("build", &k, 60, Dedupe::RearmOnDead);
+        enqueue(s, vec![job], T0).await;
+        lease(k).await
+    };
+    let mut ends = Vec::new();
+    for (p, together) in [("each/", false), ("sets/", true)] {
+        // What is there: a built, a failed, a dead, a queued and a leased
+        // build, and those of an earlier plan.
+        for (k, state) in [("built", BuildState::Built), ("failed", BuildState::Failed)] {
+            let j = begun(format!("{p}{k}")).await;
+            let binary = (state == BuildState::Built).then_some(if together { 71 } else { 72 });
+            let b = key(&j.idempotency_key, state, binary, &j);
+            s.record_build_key(&b, j.fencing, T0 + 2).await.unwrap();
+        }
+        let j = begun(format!("{p}dead")).await;
+        s.kill_job(j.id, j.fencing, "build.inputs_unpublished", T0)
+            .await
+            .unwrap();
+        let running = begun(format!("{p}running")).await;
+        let queued = new_job("build", &format!("{p}queued"), 60, Dedupe::RearmOnDead);
+        enqueue(s, vec![queued], T0).await;
+        let mut ob = Outbox::new();
+        for (k, on) in [
+            ("again", &["queued"][..]),
+            ("changed", &["queued"]),
+            ("moved", &["running"]),
+            ("raised", &["queued"]),
+            ("requeued", &["dead"]),
+        ] {
+            let (job, w) = wait(p, k, on, 1, 63);
+            ob.job(job);
+            ob.build(w);
+        }
+        s.write_outbox(ob, T0).await.unwrap();
+
+        // The plan. Written one by one, every job is there before its wait.
+        let plan = [
+            wait(p, "waits", &["built", "queued"], 1, 63),
+            wait(p, "chain", &["waits", "running"], 1, 63),
+            wait(p, "free", &["built"], 1, 63),
+            wait(p, "alone", &[], 1, 63),
+            wait(p, "blocked", &["queued", "failed"], 1, 63),
+            wait(p, "after-it", &["blocked"], 1, 63),
+            wait(p, "on-dead", &["dead"], 1, 63),
+            wait(p, "on-none", &["never"], 1, 63),
+            wait(p, "leased", &["requeued"], 1, 63),
+            wait(p, "again", &["queued"], 1, 63),
+            wait(p, "changed", &["queued"], 2, 63),
+            wait(p, "moved", &["queued"], 1, 63),
+            wait(p, "raised", &["queued"], 1, 60),
+            wait(p, "requeued", &["queued"], 1, 63),
+            wait(p, "running", &["queued"], 1, 63),
+        ];
+        if together {
+            let mut ob = Outbox::new();
+            for (job, w) in plan {
+                ob.job(job);
+                ob.build(w);
+            }
+            s.write_outbox(ob, T0 + 1).await.unwrap();
+        } else {
+            let (jobs, waits): (Vec<_>, Vec<_>) = plan.into_iter().unzip();
+            for j in jobs {
+                enqueue(s, vec![j], T0 + 1).await;
+            }
+            for w in waits {
+                let mut ob = Outbox::new();
+                ob.build(w);
+                s.write_outbox(ob, T0 + 1).await.unwrap();
+            }
+        }
+        let keys: Vec<&str> = NEW.iter().chain(OLD).copied().collect();
+        let planned = left(s, p, &keys).await;
+        // The edges: what each waits on, by what its end lets go.
+        let mut after = Vec::new();
+        let queued = lease(format!("{p}queued")).await;
+        for j in [queued, running] {
+            let b = key(&j.idempotency_key, BuildState::Built, Some(73), &j);
+            s.record_build_key(&b, j.fencing, T0 + 3).await.unwrap();
+            after.extend(left(s, p, &keys).await);
+        }
+        ends.push((planned, after));
+    }
+    let (set, one) = (ends.pop().unwrap(), ends.pop().unwrap());
+    assert_eq!(set.0, one.0);
+    assert_eq!(set.1, one.1);
+}
+
 /// Story 6.2: `build.max_concurrent` and the daily budget's band limit,
 /// applied to the capped kind only.
 pub async fn build_lease_caps_hold<S: Store>(s: &S) {
@@ -1454,6 +1617,7 @@ pub async fn the_build_scope_follows_the_configuration<S: Store>(s: &S) {
         generation,
         scope: scope.to_vec(),
         after,
+        at: None,
         complete,
     };
     // Runs the queued job once, leaving `state` as its handler would, and
@@ -1705,6 +1869,7 @@ pub async fn a_scope_pass_restarts<S: Store>(s: &S) {
         generation,
         scope: scope.clone(),
         after,
+        at: None,
         complete,
     };
     let lease = async |at: i64| {

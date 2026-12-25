@@ -30,7 +30,7 @@ mod trust;
 mod upstream;
 mod views;
 
-use crate::model::{AppliedMigration, NewEvent, Opening, Outbox};
+use crate::model::{AppliedMigration, NewEvent, NewJob, Opening, Outbox};
 use crate::repo::{StoreError, StoreResult};
 use registry_types::Millis;
 use registry_types::id::{EventId, RowId};
@@ -878,10 +878,16 @@ pub(crate) async fn write_outbox(
             seqs.push(seq);
         }
     }
-    for job in &outbox.jobs {
+    // A plan of a large closure asks for hundreds of builds, and every
+    // write of the installation waits for this transaction: they are
+    // written in sets (story 6.5, F483).
+    let (builds, others): (Vec<&NewJob>, Vec<&NewJob>) =
+        outbox.jobs.iter().partition(|j| jobs::in_sets(j));
+    for job in others {
         jobs::enqueue(tx, job, now).await?;
     }
-    build::apply(tx, &outbox.builds, now).await?;
+    let new = jobs::enqueue_builds(tx, &builds, now).await?;
+    build::apply(tx, &outbox.builds, &new, now).await?;
     Ok(seqs)
 }
 

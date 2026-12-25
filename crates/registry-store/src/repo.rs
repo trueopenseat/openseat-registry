@@ -821,14 +821,18 @@ pub trait BuildRepo: Send + Sync {
         version: &str,
         at: &[(String, String)],
     ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildSubject>>> + Send;
-    /// E06 story 6.5: the files `repo` holds of one package version, with
-    /// their current decisions' states (a rejected one is not held).
-    fn files_of_version(
+    /// E06 story 6.5: the files `repo` has a current decision on, of these
+    /// package versions, with its state (a rejected one too).
+    fn files_of_versions(
         &self,
         repo: RepoId,
-        package: &str,
-        version: &str,
+        of: &[(&str, &str)],
     ) -> impl Future<Output = StoreResult<Vec<(String, registry_types::DecisionState)>>> + Send;
+    /// E06 story 6.5: the build keys recorded among `keys`.
+    fn build_keys(
+        &self,
+        keys: &[&str],
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildKey>>> + Send;
     /// E06 story 6.5: the current published source decisions that builds may
     /// be planned for, in id order after `after`, at most `limit`: every one
     /// of an active hosted `repo_type` repository, and in an active proxy

@@ -359,6 +359,56 @@ struct Graph {
     cut: Vec<String>,
 }
 
+impl Graph {
+    /// The cache key of `name` on `t` for `minor` with this image, its
+    /// source's digest and what it links to.
+    fn key_of(
+        &self,
+        name: &str,
+        t: &Target,
+        minor: &str,
+        image_digest: &str,
+    ) -> Result<(Digest, String, key::LinkingTo)> {
+        let n = &self.nodes[name];
+        let linking_to: key::LinkingTo = deps::linking_to(&n.facts["extra"]["description"])
+            .into_iter()
+            .map(|l| {
+                let (v, h) = self.nodes.get(l.as_str()).map_or_else(
+                    || ("?".to_owned(), "?".to_owned()),
+                    |x| (x.input.version.clone(), hex_of(&x.input.digest)),
+                );
+                (l, (v, h))
+            })
+            .collect();
+        let digest: Digest =
+            n.input.digest.parse().map_err(|_| {
+                Error::new(RegistryCode::StoreUnavailable, "a stored source digest")
+            })?;
+        let key = key::cache_key(digest, minor, &t.distro, &t.arch, image_digest, &linking_to);
+        Ok((digest, key, linking_to))
+    }
+}
+
+/// How a source is planned.
+#[derive(Default)]
+struct Planning {
+    /// The best band a build is asked for, whatever its tier.
+    floor: Option<i64>,
+    /// Each failed key whose list was compared with those it failed with
+    /// ([`Builds::reopens`]).
+    compared: HashSet<String>,
+    /// Asks for no further (target, R minor) once this many builds are asked
+    /// for: a pair is planned whole, the plans of two share nothing.
+    room: Option<usize>,
+    /// Where it stopped, unless it planned every pair: the last one planned.
+    stopped: Option<(String, String)>,
+}
+
+/// The file name of a binary built here.
+fn binary_file(package: &str, version: &str, target: &str, minor: &str) -> String {
+    format!("{target}/{minor}/{}", source_filename(package, version))
+}
+
 /// The sources of the builds the key `key` blocks, nearest first, each
 /// once.
 fn blocked_by(subjects: &[registry_store::BuildSubject], key: &str) -> Vec<Digest> {
@@ -433,12 +483,12 @@ fn engine_fits(engine: Option<&str>, arch: &str) -> std::result::Result<(), Stri
 /// The most sources one `build.scope` run plans.
 const SCOPE_PAGE: i64 = 10;
 
-/// A `build.scope` run plans no further source once it queues this many
-/// builds (ruling F483; provisional until the pass is measured at scale):
-/// the work of a source multiplies by targets, R minors and its closure.
-/// Its last source may take it past this, by what planning that source
-/// alone queues. A build that two closures of the run share counts for
-/// each (both are planned), and is written once.
+/// A `build.scope` run ends once it queues this many builds (ruling F483):
+/// every write of the installation waits for its commit. It stops between
+/// two (target, R minor) pairs of a source too, and the next run goes on
+/// there (`BuildScope::at`), so it passes this by one closure on one pair
+/// at most. A build that two closures of the run share is written, and
+/// counted, once.
 pub const SCOPE_RUN_BUILDS: usize = 200;
 
 /// A blocked build to plan again, in the band it had (review of PR 43,
@@ -759,20 +809,21 @@ impl<S: Store + Send + Sync> Builds<S> {
         wants: &BTreeMap<(String, String), Tier>,
         floor: Option<i64>,
     ) -> Result<Outbox> {
-        self.plan_keys(repo, d, a, wants, floor, &mut HashSet::new())
-            .await
+        let mut how = Planning {
+            floor,
+            ..Planning::default()
+        };
+        self.plan_keys(repo, d, a, wants, &mut how).await
     }
 
-    /// [`Self::plan_wants`], adding to `compared` each failed key whose list
-    /// was compared with those it failed with ([`Self::reopens`]).
+    /// [`Self::plan_wants`], as `how` says.
     async fn plan_keys(
         &self,
         repo: &Repository,
         d: &Decision,
         a: &registry_store::Artifact,
         wants: &BTreeMap<(String, String), Tier>,
-        floor: Option<i64>,
-        compared: &mut HashSet<String>,
+        how: &mut Planning,
     ) -> Result<Outbox> {
         let mut ob = Outbox::new();
         if wants.is_empty() {
@@ -837,7 +888,28 @@ impl<S: Store + Send + Sync> Builds<S> {
             .map(|n| (*n, deps::reach(n, &g.needs)))
             .collect();
         let mut unions: HashMap<&str, requirements::Union> = HashMap::new();
-        for ((target, minor), tier) in wants {
+        // The files the repository holds of the closure, in any state: a
+        // file name keeps its first binary (INV-3).
+        let versions: Vec<(&str, &str)> = order
+            .iter()
+            .map(|n| (*n, g.nodes[*n].input.version.as_str()))
+            .collect();
+        let held: HashSet<String> = self
+            .store
+            .files_of_versions(repo.id, &versions)
+            .await?
+            .into_iter()
+            .map(|(file, _)| file)
+            .collect();
+        let mut last: Option<&(String, String)> = None;
+        for (pair @ (target, minor), tier) in wants {
+            if let (Some(room), Some(done)) = (how.room, last)
+                && ob.jobs.iter().filter(|j| j.kind == kind::BUILD).count() >= room
+            {
+                how.stopped = Some(done.clone());
+                break;
+            }
+            last = Some(pair);
             let Some(scope::InScope {
                 target: t, image, ..
             }) = self.cfg.in_scope(target, minor, Some(*tier))
@@ -849,6 +921,20 @@ impl<S: Store + Send + Sync> Builds<S> {
             let mut keys: HashMap<&str, (String, Option<BuildState>)> = HashMap::new();
             // Keys published (or found held here) by this plan already.
             let mut published: HashSet<String> = HashSet::new();
+            // What was recorded of the closure's keys, read as one: one by
+            // one it is most of a plan's time (story 6.5, F483).
+            let mut named: HashMap<&str, (Digest, String, key::LinkingTo)> = HashMap::new();
+            for name in &order {
+                named.insert(name, g.key_of(name, t, minor, &image.digest)?);
+            }
+            let asked: Vec<&str> = named.values().map(|(_, k, _)| k.as_str()).collect();
+            let mut recorded: HashMap<String, BuildKey> = self
+                .store
+                .build_keys(&asked)
+                .await?
+                .into_iter()
+                .map(|k| (k.cache_key.clone(), k))
+                .collect();
             for name in &order {
                 let n = &g.nodes[*name];
                 // Everything it reaches, in install order (the planned
@@ -861,28 +947,9 @@ impl<S: Store + Send + Sync> Builds<S> {
                     .collect();
                 let inputs: Vec<BuildInput> =
                     reached.iter().map(|p| g.nodes[*p].input.clone()).collect();
-                let desc = &n.facts["extra"]["description"];
-                let key_linking_to: key::LinkingTo = deps::linking_to(desc)
-                    .into_iter()
-                    .map(|l| {
-                        let (v, h) = g.nodes.get(l.as_str()).map_or_else(
-                            || ("?".to_owned(), "?".to_owned()),
-                            |x| (x.input.version.clone(), hex_of(&x.input.digest)),
-                        );
-                        (l, (v, h))
-                    })
-                    .collect();
-                let digest: Digest = n.input.digest.parse().map_err(|_| {
-                    Error::new(RegistryCode::StoreUnavailable, "a stored source digest")
-                })?;
-                let key = key::cache_key(
-                    digest,
-                    minor,
-                    &t.distro,
-                    &t.arch,
-                    &image.digest,
-                    &key_linking_to,
-                );
+                let Some((digest, key, key_linking_to)) = named.remove(name) else {
+                    continue;
+                };
                 // F511: the package's requirements and those of everything
                 // sent with it, whose sources the runner installs first.
                 let installed =
@@ -891,11 +958,11 @@ impl<S: Store + Send + Sync> Builds<S> {
                     .entry(target)
                     .or_insert_with(|| requirements::Union::on(&t.platform))
                     .of(needing.iter().filter(|(p, _)| installed(p)).map(|x| x.1));
-                let mut stored = self.store.build_key(&key).await?;
+                let mut stored = recorded.remove(&key);
                 let mut reopening: Option<(BuildKey, Vec<String>)> = None;
                 if let Some(k) = stored.take_if(|k| k.state == BuildState::Failed) {
                     let verdict = self.reopens(&k, &sys.packages).await?;
-                    compared.insert(key.clone());
+                    how.compared.insert(key.clone());
                     match verdict {
                         // Planned below as a key never built.
                         Some(tried) => reopening = Some((k, tried)),
@@ -910,9 +977,9 @@ impl<S: Store + Send + Sync> Builds<S> {
                         // repository holds it already (story 6.2 review
                         // F204).
                         if published.insert(key.clone())
-                            && !self
-                                .holds_binary(repo, (&k.package, &k.version, &k.target, &k.r_minor))
-                                .await?
+                            && !held.contains(&binary_file(
+                                &k.package, &k.version, &k.target, &k.r_minor,
+                            ))
                         {
                             match self.publish_key(&k).await {
                                 Ok(_) => {}
@@ -946,7 +1013,12 @@ impl<S: Store + Send + Sync> Builds<S> {
                     // of the key's file: none is built for it here (the
                     // import saved the build); it counts as built for its
                     // dependants, whose dependencies install from source.
-                    None if self
+                    None if held.contains(&registry_eco_r::imported_filename(
+                        &n.input.package,
+                        &n.input.version,
+                        &t.name,
+                        minor,
+                    )) && self
                         .serves_imported(repo, (&n.input.package, &n.input.version, &t.name, minor))
                         .await? =>
                     {
@@ -954,9 +1026,12 @@ impl<S: Store + Send + Sync> Builds<S> {
                         keys.insert(name, (key, Some(BuildState::Built)));
                         continue;
                     }
-                    None if self
-                        .holds_binary(repo, (&n.input.package, &n.input.version, &t.name, minor))
-                        .await? =>
+                    None if held.contains(&binary_file(
+                        &n.input.package,
+                        &n.input.version,
+                        &t.name,
+                        minor,
+                    )) =>
                     {
                         // Story 6.2 review F243 (interim until story 6.7,
                         // owner decision F244): this repository holds a binary under the
@@ -1028,7 +1103,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                             &capability(&t.name, minor, &image.digest),
                             payload.clone(),
                             self.cfg.timeout_ms,
-                            tier.priority().max(floor.unwrap_or(i64::MIN)),
+                            tier.priority().max(how.floor.unwrap_or(i64::MIN)),
                             parked,
                         );
                         if let Some((k, tried)) = reopening {
@@ -1099,21 +1174,6 @@ impl<S: Store + Send + Sync> Builds<S> {
         }
         let earlier = self.store.build_reopens(&k.cache_key).await?;
         Ok((!earlier.iter().any(|r| r.fingerprint == now)).then_some(tried))
-    }
-
-    /// Whether `repo` holds `k`'s binary file already (any state: a file
-    /// name keeps its first binary, INV-3).
-    async fn holds_binary(
-        &self,
-        repo: &Repository,
-        (package, version, target, minor): (&str, &str, &str, &str),
-    ) -> Result<bool> {
-        let file = format!("{target}/{minor}/{}", source_filename(package, version));
-        Ok(self
-            .store
-            .current_decision_for_file(repo.id, package, version, &file)
-            .await?
-            .is_some())
     }
 
     /// Whether the build job of `key` is dead, blocked by one of the
@@ -2452,11 +2512,9 @@ impl<S: Store + Send + Sync> Builds<S> {
             };
             let mut wants = self.wants(&repo, &a).await?;
             wants.retain(|(target, minor), _| *target == k.target && *minor == k.r_minor);
-            let mut met = HashSet::new();
-            let planned = self
-                .plan_keys(&repo, &d, &a, &wants, None, &mut met)
-                .await?;
-            if !met.contains(&k.cache_key) {
+            let mut how = Planning::default();
+            let planned = self.plan_keys(&repo, &d, &a, &wants, &mut how).await?;
+            if !how.compared.contains(&k.cache_key) {
                 continue;
             }
             done.insert(repo.id);
@@ -2613,6 +2671,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             .plannable_sources(CRAN, pass.after, SCOPE_PAGE)
             .await?;
         let (mut handled, mut asked) = (0, 0);
+        let mut at = pass.at.take();
         for id in &page {
             if asked >= SCOPE_RUN_BUILDS {
                 break;
@@ -2623,13 +2682,27 @@ impl<S: Store + Send + Sync> Builds<S> {
             let Some((d, repo, a)) = self.published_source(*id).await? else {
                 continue;
             };
-            let wants = self.wants(&repo, &a).await?;
-            let floor = Some(priority::BUILD_BACKLOG);
-            match self.plan_wants(&repo, &d, &a, &wants, floor).await {
+            let mut wants = self.wants(&repo, &a).await?;
+            if let Some(at) = at.take() {
+                wants.retain(|pair, _| *pair > at);
+            }
+            let mut how = Planning {
+                floor: Some(priority::BUILD_BACKLOG),
+                room: Some(SCOPE_RUN_BUILDS - asked),
+                ..Planning::default()
+            };
+            match self.plan_keys(&repo, &d, &a, &wants, &mut how).await {
                 Ok(o) => {
-                    asked += o.jobs.iter().filter(|j| j.kind == kind::BUILD).count();
                     ob.extend(o);
                     ob.drop_repeats();
+                    // Shared by two closures it is written once.
+                    asked = ob.jobs.iter().filter(|j| j.kind == kind::BUILD).count();
+                    if how.stopped.is_some() {
+                        // The next run goes on inside this source.
+                        handled -= 1;
+                        at = how.stopped;
+                        break;
+                    }
                 }
                 // A source that cannot be planned does not stop the pass,
                 // and gets a plan, with retries, of its own.
@@ -2641,8 +2714,11 @@ impl<S: Store + Send + Sync> Builds<S> {
         }
         let more =
             handled < page.len() || i64::try_from(page.len()).unwrap_or(i64::MAX) >= SCOPE_PAGE;
-        pass.after = page[..handled].last().copied().filter(|_| more);
-        pass.complete = pass.after.is_none();
+        pass.complete = !more;
+        // Inside the first source of the page the cursor stays before it.
+        let after = page[..handled].last().copied().or(pass.after);
+        pass.after = after.filter(|_| more);
+        pass.at = at;
         if !pass.complete {
             ob.job(registry_store::kinds::build_scope_job());
         }
