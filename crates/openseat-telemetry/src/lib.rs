@@ -62,6 +62,12 @@ pub mod names {
     /// in use was pinned (the embedded root's pin date, or the
     /// `[attestations] trusted_root` file's modification time).
     pub const ATTESTATIONS_ROOT_AGE: &str = "registry.attestations.root_age";
+    /// E06 story 6.7 (F538): the lowest level that may have the store open.
+    pub const FLEET_FLOOR: &str = "registry.fleet.floor";
+    /// This node's level: the newest migration it knows.
+    pub const FLEET_NODE_LEVEL: &str = "registry.fleet.node_level";
+    /// Features that wait for the fleet floor to rise.
+    pub const FLEET_FEATURES_WAITING: &str = "registry.fleet.features_waiting";
     /// Code review 10.2 F295: jobs that ended dead (every attempt failed),
     /// by kind: a dead `index.render` is a package whose documents stay
     /// as they were (its `job.dead` event names the repository and the
@@ -75,6 +81,9 @@ pub mod names {
     /// the packages that do not fit, code review 10.3 F1; a dated one is
     /// not written), by repository type.
     pub const AGGREGATE_OVERSIZE: &str = "registry.index.aggregate_oversize";
+    /// E09 story 3: packages that no repository's root lists because they
+    /// never rendered, now, by repository type.
+    pub const PACKAGES_NOT_RENDERED: &str = "registry.index.packages_not_rendered";
     /// E06 story 6.3 (R7, OKR-2; AD-21): the share of the imported top-N
     /// CRAN packages plus closure with a binary for R's current minor, by
     /// target (0 when the target has no image for it; review F424).
@@ -112,6 +121,9 @@ pub mod names {
         QUARANTINE_FALSE_RATE,
         GATE_UNBACKED_DOWNLOADS,
         ATTESTATIONS_ROOT_AGE,
+        FLEET_FLOOR,
+        FLEET_NODE_LEVEL,
+        FLEET_FEATURES_WAITING,
         JOBS_DEAD,
         UPSTREAM_ATTEMPTS,
         AGGREGATE_OVERSIZE,
@@ -178,6 +190,9 @@ pub struct Metrics {
     pub scan_db_age: Gauge<f64>,
     pub scan_db_ready: Gauge<i64>,
     pub attestations_root_age: Gauge<f64>,
+    pub fleet_floor: Gauge<i64>,
+    pub fleet_node_level: Gauge<i64>,
+    pub fleet_features_waiting: Gauge<i64>,
     pub download_log_commit_duration: Histogram<f64>,
     pub download_log_batch_size: Histogram<f64>,
     pub scan_exec_duration: Histogram<f64>,
@@ -187,6 +202,7 @@ pub struct Metrics {
     pub jobs_dead: Counter<u64>,
     pub upstream_attempts: Counter<u64>,
     pub aggregate_oversize: Counter<u64>,
+    pub packages_not_rendered: Gauge<i64>,
     pub build_coverage: Gauge<f64>,
     pub build_minor_coverage: Gauge<f64>,
     pub build_untriaged_failures: Gauge<f64>,
@@ -258,6 +274,18 @@ impl Metrics {
                     "1 when an adapter's data lets it lease scan jobs; 0 while empty or stale.",
                 )
                 .build(),
+            fleet_floor: meter
+                .i64_gauge(names::FLEET_FLOOR)
+                .with_description("The lowest level a node may have and open the store.")
+                .build(),
+            fleet_node_level: meter
+                .i64_gauge(names::FLEET_NODE_LEVEL)
+                .with_description("This node's level: the newest migration it knows.")
+                .build(),
+            fleet_features_waiting: meter
+                .i64_gauge(names::FLEET_FEATURES_WAITING)
+                .with_description("Features that wait for older nodes to go.")
+                .build(),
             attestations_root_age: meter
                 .f64_gauge(names::ATTESTATIONS_ROOT_AGE)
                 .with_unit("s")
@@ -314,6 +342,12 @@ impl Metrics {
                 .u64_counter(names::AGGREGATE_OVERSIZE)
                 .with_description(
                     "Aggregate documents not written because they would pass their type's max_bytes, by repository type.",
+                )
+                .build(),
+            packages_not_rendered: meter
+                .i64_gauge(names::PACKAGES_NOT_RENDERED)
+                .with_description(
+                    "Packages left out of their repository's root because they fail to render, by repository type.",
                 )
                 .build(),
             build_coverage: meter
@@ -428,6 +462,15 @@ impl Metrics {
         );
     }
 
+    /// The fleet floor, this node's level and how many features wait (E06
+    /// story 6.7).
+    pub fn fleet(&self, floor: i64, level: i64, waiting: usize) {
+        self.fleet_floor.record(floor, &[]);
+        self.fleet_node_level.record(level, &[]);
+        self.fleet_features_waiting
+            .record(i64::try_from(waiting).unwrap_or(i64::MAX), &[]);
+    }
+
     /// The Sigstore trust root's age (story 7.2, decision D5).
     pub fn attestations_root_age(&self, age: Duration) {
         self.attestations_root_age.record(age.as_secs_f64(), &[]);
@@ -476,6 +519,12 @@ impl Metrics {
     /// `n` policy quarantines released clean.
     pub fn released_clean(&self, n: u64) {
         self.quarantine_released_clean.add(n, &[]);
+    }
+
+    /// Packages of `repo_type` repositories left out of their roots now.
+    pub fn packages_not_rendered(&self, repo_type: &str, n: i64) {
+        self.packages_not_rendered
+            .record(n, &[KeyValue::new(attr::REPO_TYPE, repo_type.to_owned())]);
     }
 
     /// The false-quarantine rate now.
@@ -589,11 +638,15 @@ pub struct StoreCounts {
     pub statements: u64,
     /// Transactions begun.
     pub transactions: u64,
+    /// The longest time one transaction of bulk writes kept the store's
+    /// other writers waiting, in ms, since the process began.
+    pub longest_bulk_write_ms: u64,
 }
 
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static STATEMENTS: AtomicU64 = AtomicU64::new(0);
 static TRANSACTIONS: AtomicU64 = AtomicU64::new(0);
+static LONGEST_BULK_WRITE_MS: AtomicU64 = AtomicU64::new(0);
 
 /// The store's counts, when this process counts them
 /// ([`TelemetryConfig::count_store`]); never a zero that was not counted.
@@ -601,6 +654,7 @@ pub fn store_counts() -> Option<StoreCounts> {
     COUNTING.load(Relaxed).then(|| StoreCounts {
         statements: STATEMENTS.load(Relaxed),
         transactions: TRANSACTIONS.load(Relaxed),
+        longest_bulk_write_ms: LONGEST_BULK_WRITE_MS.load(Relaxed),
     })
 }
 
@@ -608,6 +662,15 @@ pub fn store_counts() -> Option<StoreCounts> {
 pub fn store_transaction() {
     if COUNTING.load(Relaxed) {
         TRANSACTIONS.fetch_add(1, Relaxed);
+    }
+}
+
+/// A transaction of bulk writes ended, having kept the store's other
+/// writers waiting for `held`.
+pub fn store_bulk_write(held: Duration) {
+    if COUNTING.load(Relaxed) {
+        let ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX);
+        LONGEST_BULK_WRITE_MS.fetch_max(ms, Relaxed);
     }
 }
 

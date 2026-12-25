@@ -14,8 +14,10 @@ pub mod imports;
 pub mod jobs;
 pub mod reopen;
 pub mod signin_logs;
+pub mod supersede;
 pub mod trust;
 pub mod upstream;
+pub mod upstream_bulk;
 pub mod views;
 
 use crate::model::*;
@@ -78,6 +80,12 @@ where
     upstream::seeds(&open().await).await;
     upstream::upstream_meta_parts_and_sources(&open().await).await;
     upstream::imports_and_binary_demand(&open().await).await;
+    upstream_bulk::an_added_observation_removes_nothing(&open().await).await;
+    upstream_bulk::bulk_observations_equal_single_ones(&open().await).await;
+    upstream_bulk::bulk_observations_leave_known_packages_alone(&open().await).await;
+    upstream_bulk::bulk_observations_queue_jobs_as_any_change(&open().await).await;
+    upstream_bulk::concurrent_bulk_observations_write_each_package_once(&open().await).await;
+    upstream_bulk::an_observed_file_is_found_by_its_url(&open().await).await;
     views::virtual_members(&open().await).await;
     views::a_public_virtual_lists_no_private_member(&open().await).await;
     views::virtual_config_history(&open().await).await;
@@ -117,6 +125,15 @@ where
     build::the_sweeps_band_spares_a_place_and_is_cancelled(&open().await).await;
     build::a_dependency_dead_for_infrastructure_keeps_its_backoff(&open().await).await;
     imports::import_sources_and_binary_imports(&open().await).await;
+    supersede::a_rebuild_takes_the_name_over(&open().await).await;
+    supersede::a_lost_race_writes_nothing(&open().await).await;
+    supersede::an_unpublished_source_gets_no_rebuild(&open().await).await;
+    supersede::only_built_binaries_are_superseded(&open().await).await;
+    supersede::a_superseded_binary_comes_back(&open().await).await;
+    supersede::a_hold_follows_the_bytes(&open().await).await;
+    supersede::a_verdict_in_between_is_seen(&open().await).await;
+    supersede::a_move_between_two_pages_is_not_missed(&open().await).await;
+    supersede::one_name_two_rebuilds(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
     concurrency::concurrent_leases_grant_each_job_once(&open().await).await;
@@ -246,6 +263,7 @@ pub(crate) fn stage_write(
             publish_basis: None,
             published_required: None,
             derived_from: None,
+            superseded_by: None,
         },
         artifact,
         hold: None,

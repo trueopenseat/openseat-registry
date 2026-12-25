@@ -1,0 +1,13 @@
+-- min_compatible: 1
+-- 0028_upstream_files_by_url (E09 story 3): finds the observed file of a
+-- repository by its upstream URL (`upstream_file_by_url`), so a path that
+-- names an upstream file need not have a stored document of its own. The
+-- index holds the URL's first 512 characters: Postgres refuses an index
+-- entry of more than about 2700 bytes, and a longer URL was always
+-- observed. Additive: a binary of any earlier schema ignores the index and
+-- keeps it up to date. An operator may build it beforehand (Postgres: with
+-- CONCURRENTLY, which no transaction can hold), so that the migration does
+-- not keep writers waiting for the build. Forward-only: never edit after a release contains
+-- it. The other backend's file of the same number holds the same logical
+-- schema (AD-27).
+CREATE INDEX IF NOT EXISTS upstream_files_by_url ON upstream_files (repo_id, substr(url, 1, 512));

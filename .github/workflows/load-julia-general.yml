@@ -7,7 +7,8 @@ name: load-julia-general
 # `conformance/load/first-sync/julia-general.toml` says whether a miss of the
 # 30 s hold fails the run. Until it does, a read that is only slow is a
 # warning on the run and `missed` in its summary, and the run is green; a
-# server that dies, a wrong registry or a row that cannot be judged is red.
+# server that dies, a wrong registry, a row that cannot be judged or a
+# comparison with the base commit that did not come about is red.
 #
 # A workflow of its own because it takes long and only these paths can change
 # its result. release.yml does not run it while the gate is not enforced: the
@@ -20,15 +21,21 @@ on:
       - .github/workflows/load-julia-general.yml
       - conformance/load/first-sync/**
       - crates/openseat-telemetry/**
+      - crates/registry-auth/**
       - crates/registry-blob/**
       - crates/registry-eco-julia/**
       - crates/registry-jobs/**
+      - crates/registry-lifecycle/**
       - crates/registry-repo/**
+      - crates/registry-server/Cargo.toml
       - crates/registry-server/src/**
       - crates/registry-server/tests/load_julia_general.rs
       - crates/registry-server/tests/common/**
       - crates/registry-store/**
+      - crates/registry-testkit/**
+      - crates/registry-types/**
       - Cargo.lock
+      - Cargo.toml
       - rust-toolchain.toml
   workflow_dispatch:
 
@@ -47,11 +54,12 @@ env:
 
 jobs:
   # One job, so that one machine measures every profile. Its worst case is
-  # six reads given up after 10 min each, or served late and followed by
-  # 2 min of waiting for a render.
+  # nine reads: the five of the comparison with the base given up after
+  # 20 min each and the other four after 10, or served late and followed by
+  # 2 min of waiting for a render; and two release builds.
   first-sync:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 220
     services:
       postgres:
         image: postgres:16
@@ -76,6 +84,10 @@ jobs:
       REGISTRY_LOAD_RUNNER: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The commit and what it is compared with, its first parent: of a
+          # pull request's merge commit, the base branch.
+          fetch-depth: 2
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - name: S3-compatible service (SeaweedFS)
@@ -87,6 +99,16 @@ jobs:
             sleep 1
           done
           curl -fsS -X PUT http://127.0.0.1:8333/registry-test
+      # In a target directory of its own: cargo gives the crates of two
+      # checkouts the same names and tells them apart by time stamps alone, so
+      # in a shared one this commit's build could take the base's crates.
+      - name: The base commit's server
+        run: |
+          git worktree add --detach ../base HEAD^1
+          (cd ../base && cargo build --release -p registry-server \
+            --features test-fixtures --bin openseat-registry --locked)
+          echo "REGISTRY_LOAD_BASE_BIN=$(realpath ../base/target/release/openseat-registry)" >>"$GITHUB_ENV"
+          git -C ../base log -1 --format='base: %H %s'
       # The harness on a registry of 40 packages, here with all three store
       # profiles (elsewhere it runs without the S3 one).
       - name: The harness

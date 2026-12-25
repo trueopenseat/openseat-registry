@@ -337,6 +337,19 @@ impl TestLane {
         self.hold.send_replace(h);
     }
 
+    /// Holds the lane without its getting stuck (`Hold::Busy`): when this
+    /// returns the pass before has ended, and no other gets past the hold
+    /// until `Hold::None`. For a lane that a tick starts by itself.
+    pub async fn hold_all(&self) {
+        self.hold(Hold::Busy);
+        // Only a pass that is held moves the lane's time, and a lane has
+        // one pass at a time.
+        let was = self.ahead.load(Ordering::SeqCst);
+        while self.ahead.load(Ordering::SeqCst) == was {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Time passes for the lane alone: for a pass that something real holds.
     pub fn skip(&self, d: Duration) {
         let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
@@ -973,7 +986,7 @@ enum Lane {
     /// Queue depths, and the view cache.
     Upkeep,
     /// Dead scans, due holds, exemptions, rescan runs, the false-quarantine
-    /// rate.
+    /// rate, the packages left out of their indexes.
     Decisions,
     /// Proxy syncs, build rankings, binary imports and full sweeps due.
     Queues,
@@ -1037,6 +1050,7 @@ impl Lane {
                 rearm_rescan_runs(state).await;
                 pass.goes_on()?;
                 report_false_quarantine_rate(state).await;
+                report_not_rendered(state).await;
             }
             Lane::Queues => {
                 pass.held(state).await?;
@@ -1625,6 +1639,21 @@ async fn expire_exemptions(state: &AppState) {
 async fn rearm_rescan_runs(state: &AppState) {
     if let Err(e) = state.lifecycle().rearm_rescan_runs().await {
         tracing::warn!(error = %e, "the rescan run sweep failed");
+    }
+}
+
+/// `registry.index.packages_not_rendered{repo_type}` of every type (E09
+/// story 3): 0 again once all render.
+async fn report_not_rendered(state: &AppState) {
+    match state.repos.not_rendered_by_type().await {
+        Ok(counts) => {
+            for (t, n) in counts {
+                state.lease.metrics.packages_not_rendered(&t, n);
+            }
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "counting the packages that do not render failed");
+        }
     }
 }
 

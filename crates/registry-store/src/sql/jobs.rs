@@ -1,6 +1,7 @@
 //! `jobs`: enqueue with dedupe, lease with fencing, results, reaping
 //! (arch-epic E01 AD-32, AD-33; job-lease.yaml).
 
+use super::bulk::{self, Cell, Kind, Rows};
 use super::{
     Backend, SqlStore, dead_event, get, json, json_opt, map_error, parsed, parsed_opt, word,
     write_outbox,
@@ -200,6 +201,107 @@ pub(crate) async fn enqueue(
         .map_err(map_error)?;
     }
     Ok(())
+}
+
+/// The columns [`enqueue_all`] writes; the others start `NULL`.
+const NEW_JOB_COLS: [(&str, Kind); 19] = [
+    ("id", Kind::Text),
+    ("created_at", Kind::Int),
+    ("updated_at", Kind::Int),
+    ("revision", Kind::Int),
+    ("kind", Kind::Text),
+    ("idempotency_key", Kind::Text),
+    ("priority", Kind::Int),
+    ("state", Kind::Text),
+    ("attempts", Kind::Int),
+    ("max_attempts", Kind::Int),
+    ("not_before", Kind::Int),
+    ("capabilities_required", Kind::Text),
+    ("payload", Kind::Text),
+    ("repo_id", Kind::Text),
+    ("subject_digest", Kind::Text),
+    ("fencing", Kind::Int),
+    ("timeout_ms", Kind::Int),
+    ("rearm", Kind::Int),
+    ("pool", Kind::Text),
+];
+
+/// The jobs [`enqueue_all`] takes, laid out for it, and the rest, for
+/// [`enqueue`]: a job that does not re-arm ([`Dedupe::Rearm`]), and one
+/// whose `(kind, idempotency_key)` came before (one statement cannot touch
+/// a row twice).
+pub(crate) fn rearm_rows<'j>(
+    store: &SqlStore,
+    jobs: impl Iterator<Item = &'j NewJob>,
+    now: Millis,
+) -> (Rows, Vec<&'j NewJob>) {
+    let mut seen = std::collections::BTreeSet::new();
+    let (bulk, rest): (Vec<_>, Vec<_>) = jobs.partition(|j| {
+        j.dedupe == Dedupe::Rearm && seen.insert((j.kind.as_str(), j.idempotency_key.as_str()))
+    });
+    let rows = bulk
+        .into_iter()
+        .map(|j| {
+            vec![
+                Cell::text(JobId::new().to_string()),
+                Cell::int(now),
+                Cell::int(now),
+                Cell::int(1),
+                Cell::text(j.kind.clone()),
+                Cell::text(j.idempotency_key.clone()),
+                Cell::int(j.priority),
+                Cell::text("queued"),
+                Cell::int(0),
+                Cell::int(j.max_attempts),
+                Cell::int(j.not_before.map_or(now, |t| t.max(now))),
+                Cell::text(Value::from(j.capabilities_required.clone()).to_string()),
+                Cell::text(j.payload.to_string()),
+                Cell::Text(j.repo_id.map(|r| r.to_string())),
+                Cell::Text(j.subject_digest.map(|d| d.to_string())),
+                Cell::int(0),
+                Cell::int(j.timeout_ms),
+                Cell::int(0),
+                Cell::Text(j.pool.clone()),
+            ]
+        })
+        .collect();
+    (Rows::of(store, rows), rest)
+}
+
+/// As [`enqueue`] for each job of `rows`, in few statements (E09 story 3).
+/// The rules are [`enqueue`]'s for [`Dedupe::Rearm`], over the job's row as
+/// it is once locked: the conflict locks it on Postgres, so a lease taking
+/// it right now is seen, as there.
+pub(crate) async fn enqueue_all(tx: &mut Transaction<'static, Any>, rows: Rows) -> StoreResult<()> {
+    // `excluded.updated_at` is the time of this write, `raised` a lowered
+    // priority number, `over` a run that ended, `waits` one that waits out
+    // a retry's backoff.
+    let raised = "jobs.priority > excluded.priority";
+    let over = "jobs.state IN ('done', 'dead')";
+    let waits = "jobs.state = 'failed' AND jobs.not_before > excluded.updated_at";
+    let on_conflict = format!(
+        "ON CONFLICT (kind, idempotency_key) DO UPDATE SET
+            priority = CASE WHEN {raised} THEN excluded.priority ELSE jobs.priority END,
+            state = CASE WHEN {over} THEN 'queued' ELSE jobs.state END,
+            attempts = CASE WHEN {over} THEN 0 ELSE jobs.attempts END,
+            not_before = CASE WHEN {over} THEN excluded.not_before
+                WHEN {waits} THEN excluded.updated_at ELSE jobs.not_before END,
+            payload = CASE WHEN {over} OR ({waits}) THEN excluded.payload ELSE jobs.payload END,
+            pool = CASE WHEN {over} THEN excluded.pool ELSE jobs.pool END,
+            capabilities_required = CASE WHEN {over} THEN excluded.capabilities_required
+                ELSE jobs.capabilities_required END,
+            timeout_ms = CASE WHEN {over} THEN excluded.timeout_ms ELSE jobs.timeout_ms END,
+            lease_holder = CASE WHEN {over} THEN NULL ELSE jobs.lease_holder END,
+            lease_expires_at = CASE WHEN {over} THEN NULL ELSE jobs.lease_expires_at END,
+            finished_at = CASE WHEN {over} THEN NULL ELSE jobs.finished_at END,
+            last_error = CASE WHEN {over} THEN NULL ELSE jobs.last_error END,
+            rearm = CASE WHEN jobs.state = 'leased' THEN 1 ELSE jobs.rearm END,
+            updated_at = excluded.updated_at,
+            revision = jobs.revision + CASE WHEN {raised} THEN 1 ELSE 0 END
+                + CASE WHEN {over} OR ({waits}) OR jobs.state = 'leased' THEN 1 ELSE 0 END
+         WHERE {raised} OR {over} OR ({waits}) OR jobs.state = 'leased'"
+    );
+    bulk::insert(tx, "jobs", &NEW_JOB_COLS, rows, &on_conflict).await
 }
 
 /// Whether `result` is of a `build.scope` run that read an older scope than

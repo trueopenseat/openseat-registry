@@ -62,7 +62,16 @@ openseat_error::codes! {
         BlobNoSpace => "blob.no_space", Some(503), Operator;
         StoreUnavailable => "store.unavailable", Some(503), Operator;
         StoreNoSpace => "store.no_space", Some(503), Operator;
-        StoreSchemaTooNew => "store.schema_too_new", None, Operator;
+        // E06 story 6.7: a running node answers it too, once the fleet
+        // floor rose past it.
+        StoreSchemaTooNew => "store.schema_too_new", Some(503), Operator;
+        // E06 story 6.7 (F536): a write that older nodes would misread, and
+        // the fleet floor cannot rise to it now (detail: needs, floor, why,
+        // blocked_by). Nothing is written.
+        FleetNotFinalized => "fleet.not_finalized", Some(409), Operator;
+        // E06 story 6.7 (F535): this node has not read the fleet floor for
+        // too long and cannot now; it answers again once it can.
+        FleetNodeStale => "fleet.node_stale", Some(503), Operator;
         StoreFencedOut => "store.fenced_out", None, Registry;
         ConfigInvalid => "config.invalid", None, Operator;
         ConfigUnknownKey => "config.unknown_key", None, Operator;
@@ -127,7 +136,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(93));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(95));
     }
 
     #[test]
@@ -149,6 +158,10 @@ mod tests {
         assert_eq!(ProxyUpstreamUnreachable.fault(), Fault::Upstream);
         assert_eq!(AuthUnauthorized.http_status(), Some(401));
         assert_eq!(RequestBusy.http_status(), Some(503));
+        // Story 6.7: the fleet floor.
+        assert_eq!(StoreSchemaTooNew.http_status(), Some(503));
+        assert_eq!(FleetNodeStale.http_status(), Some(503));
+        assert_eq!(FleetNotFinalized.http_status(), Some(409));
         assert_eq!(RequestBusy.fault(), Fault::Registry);
         // E04 story 4.2 (host-api-v1 Error codes).
         assert_eq!(ExtLimitExceeded.http_status(), Some(503));

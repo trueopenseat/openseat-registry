@@ -98,6 +98,15 @@ async fn enable(reg: &Reg, name: &str, kind: &str, url: &str, priority: i64) {
     assert_eq!(r.status, StatusCode::OK, "{}", r.json());
 }
 
+/// The start of this UTC hour, for the registry's clock. Housekeeping queues
+/// one import a proxy and hour, so with the clock at "now" a test running
+/// over the full hour gets another run of the imports, which asks the sources
+/// again. From the start of an hour only a test that moves the clock does.
+fn this_hour() -> Option<i64> {
+    let now = registry_types::time::now_ms();
+    Some(now - now.rem_euclid(3_600_000))
+}
+
 /// Waits until no import, fetch, scan or plan job is queued, leased or
 /// waiting to retry (twice in a row; bounded: 120 s).
 async fn settle(reg: &Reg) {
@@ -216,7 +225,7 @@ async fn events_of(reg: &Reg, after: i64, ty: &str) -> Vec<Value> {
 #[tokio::test(flavor = "multi_thread")]
 async fn crit1_a_source_is_enabled_only_with_a_passed_terms_check() {
     for b in backends() {
-        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", this_hour()).await;
         legal(&reg, Some("passed"));
         let seq = reg.last_seq().await;
         for (name, kind, url) in [
@@ -566,7 +575,7 @@ async fn crit2_imported_binaries_pass_the_full_gate_before_they_are_listed() {
         // first (priority), so appa is asked of it only.
         let appb = src.add_binary(&posit_dir("4.5"), "appb", "1.0", "4.5.2");
         src.add_binary(&posit_dir("4.5"), "appa", "1.0", "4.5.2");
-        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", this_hour()).await;
         sched::proxy(&reg, "cran", &up.url).await;
         // A private proxy holding a package the source offers.
         let r = reg
@@ -885,7 +894,7 @@ async fn crit2_a_required_adapter_outage_quarantines_an_import_scanner_unavailab
             "\n[scanners.binscan]\nrequired = true\nmedia_types = [\"{}\"]\negress = \"none\"\n",
             sched::BIN_MT
         );
-        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, &binscan, None).await;
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, &binscan, this_hour()).await;
         let _down = spawn_down_adapter(&reg);
         sched::proxy(&reg, "cran", &up.url).await;
         fetch_sources(&reg, "cran", &["appa".into()]).await;
@@ -971,7 +980,7 @@ async fn crit3_crit4_the_first_member_is_served_and_coverage_by_origin() {
             ranking.display(),
             packages.display()
         );
-        let (reg, _clock) = sched::start(b, &["4.5"], &build, "", None).await;
+        let (reg, _clock) = sched::start(b, &["4.5"], &build, "", this_hour()).await;
         sched::proxy(&reg, "cran", &up.url).await;
         fetch_sources(&reg, "cran", &["appr".into(), "apps".into(), "appq".into()]).await;
         // R falls back to appr's source: its on-demand build is queued.
@@ -1141,6 +1150,82 @@ async fn crit3_crit4_the_first_member_is_served_and_coverage_by_origin() {
     }
 }
 
+/// Story 6.7 with ruling F451: a rebuild never replaces an import and never
+/// moves the key. Behind an import it stays unlisted; in front of one it
+/// keeps the built binary's place, so the import does not step in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_keeps_the_built_binarys_place_beside_an_import() {
+    use common::supersede::{digest_of, holder, rebuilt, supersede};
+    use registry_lifecycle::SupersedeCause;
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("appr", "1.0", "");
+        let src = ImportUpstream::start().await;
+        let imported = src.add_binary(&r_universe_dir("4.5"), "appr", "1.0", "4.5.1");
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        fetch_sources(&reg, "cran", &["appr".into()]).await;
+        reg.get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
+            .await;
+        sched::wait_builds(&reg, 60, |j| sched::of(j, "appr").len() == 1).await;
+        enable(&reg, "ru", "r-universe", &src.url, 10).await;
+        import_now(&reg).await;
+        let fake = FakeEngine::new();
+        let (runner, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
+        assert_eq!(sched::run_one(&reg, &runner).await.as_deref(), Some("appr"));
+        reg.settle().await;
+        settle(&reg).await;
+        let canonical = binary_path("cran", "4.5", "appr", "1.0");
+        let name = format!("{TARGET}/4.5/appr_1.0.tar.gz");
+        let source = holder(&reg, "cran", "appr", "appr_1.0.tar.gz").await;
+        let source = digest_of(&reg, &source).await;
+        let serves = async |bytes: &[u8], what: &str| {
+            let index = reg
+                .wait_text(&bin_index("cran"), |t| t.contains(&md5_hex(bytes)))
+                .await;
+            assert_eq!(index.matches("Package: appr\n").count(), 1, "{index}");
+            let got = reg.get(&canonical).await;
+            assert_eq!(got.status, StatusCode::OK, "{what}");
+            assert!(got.body == bytes, "{what}");
+        };
+        serves(&imported, "the import is first").await;
+
+        // An import gives its name to no rebuild.
+        let import = holder(&reg, "cran", "appr", &imported_name("appr", "1.0")).await;
+        let second = rebuilt(&reg, "appr", "4.5.2", source, &[]).await;
+        let e = supersede(&reg, "cran", &import, &second, SupersedeCause::Image)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code.as_str(), "artifact.version_exists");
+
+        // The import first: the rebuild takes the built one's second place.
+        let built = holder(&reg, "cran", "appr", &name).await;
+        let built = supersede(&reg, "cran", &built, &second, SupersedeCause::Image)
+            .await
+            .unwrap();
+        reg.settle().await;
+        serves(&imported, "a rebuild behind the import").await;
+
+        // The import left and came back: the built one is first, and a
+        // rebuild of it stays first.
+        let id = import.id.to_string();
+        for (t, state) in [("quarantine", "quarantined"), ("clear", "published")] {
+            let r = reg.transition(&id, t).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+            reg.wait_state(&id, state).await;
+        }
+        reg.settle().await;
+        serves(&second, "the built binary is first").await;
+        let third = rebuilt(&reg, "appr", "4.5.3", source, &[]).await;
+        supersede(&reg, "cran", &built, &third, SupersedeCause::Image)
+            .await
+            .unwrap();
+        reg.settle().await;
+        serves(&third, "its rebuild keeps the place").await;
+        reg.stop().await;
+    }
+}
+
 /// Ruling F451 (and the defect it found): a built binary held for a
 /// dependency next to a published import. While the import is the
 /// key's first member, it is listed and served (the listing and the path
@@ -1156,7 +1241,7 @@ async fn a_held_first_binary_leaves_its_key_without_one() {
         up.add_package("appr", "1.0", "Imports: appd\n");
         let src = ImportUpstream::start().await;
         let imported = src.add_binary(&r_universe_dir("4.5"), "appr", "1.0", "4.5.1");
-        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", this_hour()).await;
         sched::proxy(&reg, "cran", &up.url).await;
         fetch_sources(&reg, "cran", &["appd".into(), "appr".into()]).await;
         let got = reg
@@ -1303,7 +1388,7 @@ async fn an_import_is_held_while_its_source_is_quarantined() {
             ranking.display(),
             packages.display()
         );
-        let (reg, _clock) = sched::start(b, &["4.5"], &build, "", None).await;
+        let (reg, _clock) = sched::start(b, &["4.5"], &build, "", this_hour()).await;
         sched::proxy(&reg, "cran", &up.url).await;
         fetch_sources(&reg, "cran", &["appr".into()]).await;
         enable(&reg, "ru", "r-universe", &src.url, 10).await;
@@ -1404,7 +1489,7 @@ async fn an_openseat_source_gives_only_the_binaries_built_there() {
         let built = src.add_binary(&dir, "appb", "1.0", "4.5.1");
         src.add_binary(&dir, "appm", "1.0", "4.5.1");
         src.mark(&dir, "appm", "1.0", "OpenSeat-Origin: import");
-        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", this_hour()).await;
         sched::proxy(&reg, "cran", &up.url).await;
         fetch_sources(&reg, "cran", &["appb".into(), "appm".into()]).await;
         enable(&reg, "os", "openseat", &src.url, 10).await;
@@ -1455,7 +1540,7 @@ async fn crit5_the_release_lists_each_sources_status_and_none_ships_enabled() {
     // F456: and that a kind not recorded can't be enabled in this release.
     assert!(notes.contains("cannot be enabled in this release.**"));
     for b in backends() {
-        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", this_hour()).await;
         let list = reg.admin_get(SOURCES).await.json();
         assert_eq!(list["items"], json!([]));
         let kinds = list["kinds"].as_array().unwrap();
@@ -1480,7 +1565,7 @@ async fn crit5_the_release_lists_each_sources_status_and_none_ships_enabled() {
 #[tokio::test(flavor = "multi_thread")]
 async fn f456_a_kind_without_a_recorded_legal_review_is_never_enabled() {
     for b in backends() {
-        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", this_hour()).await;
         for (name, kind, url) in [
             ("ru", "r-universe", "https://cran.r-universe.dev"),
             ("ppm", "posit-ppm", "https://p3m.dev/cran"),
@@ -1541,14 +1626,12 @@ async fn f456_an_enabled_source_without_a_recorded_legal_review_is_not_asked() {
                 src.add_binary(&dir, p, "1.0", "4.5.1");
             }
         }
-        // Away from an hour's end: the hour's own job is counted below.
-        let now = registry_types::time::now_ms();
-        let at = now - now.rem_euclid(3_600_000) + 60_000;
-        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", Some(at)).await;
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", this_hour()).await;
         sched::proxy(&reg, "cran", &up.url).await;
         fetch_sources(&reg, "cran", &["appa".into(), "appb".into()]).await;
         let repo = repo_id(&reg, "cran").await;
         let store = reg.state().store.clone();
+        let at = reg.state().clock.now();
         for (name, kind) in [("ru", "r-universe"), ("ppm", "posit-ppm")] {
             let s = ImportSource {
                 name: name.into(),
@@ -1625,7 +1708,7 @@ async fn high_risk_100_imports_with_one_tampered_checksum() {
             "1.0",
             registry_eco_r::fixture::binary_package(tampered, "1.0", "4.5.0"),
         );
-        let (reg, clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        let (reg, clock) = sched::start(b, &["4.5"], POLICY, "", this_hour()).await;
         sched::proxy(&reg, "cran", &up.url).await;
         let mut all = names.clone();
         all.push("nosum".to_owned());
@@ -1807,7 +1890,7 @@ async fn crit2_an_import_is_neither_listed_nor_served_while_its_scan_is_pending(
             "\n[scanners.binscan]\nrequired = true\nmedia_types = [\"{}\"]\negress = \"none\"\n",
             sched::BIN_MT
         );
-        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, &binscan, None).await;
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, &binscan, this_hour()).await;
         sched::proxy(&reg, "cran", &up.url).await;
         fetch_sources(&reg, "cran", &["appa".into()]).await;
         reg.wait_file_state("cran", "appa", "1.0", "published")
@@ -1893,10 +1976,7 @@ async fn a_run_stops_asking_once_its_source_or_repository_no_longer_qualifies() 
             up.add_package(p, "1.0", "");
             src.add_binary(&r_universe_dir("4.5"), p, "1.0", "4.5.1");
         }
-        // Away from an hour's end: the hour's own job is consumed below.
-        let now = registry_types::time::now_ms();
-        let at = now - now.rem_euclid(3_600_000) + 60_000;
-        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", Some(at)).await;
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", this_hour()).await;
         sched::proxy(&reg, "cran", &up.url).await;
         let all: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
         fetch_sources(&reg, "cran", &all).await;
@@ -2002,7 +2082,7 @@ async fn a_file_that_stalls_is_given_up_for_the_run() {
         src.add_binary(&r_universe_dir("4.5"), "appw", "1.0", "4.4.1");
         src.stall("appa_1.0.tar.gz");
         let build = format!("{POLICY}\nimport_stall = \"1s\"");
-        let (reg, _clock) = sched::start(b, &["4.5"], &build, "", None).await;
+        let (reg, _clock) = sched::start(b, &["4.5"], &build, "", this_hour()).await;
         sched::proxy(&reg, "cran", &up.url).await;
         fetch_sources(&reg, "cran", &["appa".into(), "appb".into(), "appw".into()]).await;
         let seq = reg.last_seq().await;
@@ -2061,7 +2141,7 @@ async fn only_the_current_version_of_a_package_is_imported_for() {
         up.withdraw("appx", "2.0");
         let x1 = src.add_binary(&r_universe_dir("4.5"), "appx", "1.0", "4.5.1");
         src.add_binary(&r_universe_dir("4.5"), "appx", "2.0", "4.5.1");
-        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", this_hour()).await;
         sched::proxy(&reg, "cran", &up.url).await;
         fetch_sources(&reg, "cran", &["appv".into(), "appx".into()]).await;
         for file in ["appx_1.0.tar.gz", "Archive/appx/appx_2.0.tar.gz"] {
@@ -2401,7 +2481,7 @@ async fn an_import_without_its_record_is_not_served_until_it_is_recorded() {
         up.add_package("appr", "1.0", "");
         let src = ImportUpstream::start().await;
         let imported = src.add_binary(&r_universe_dir("4.5"), "appr", "1.0", "4.5.1");
-        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", this_hour()).await;
         sched::proxy(&reg, "cran", &up.url).await;
         fetch_sources(&reg, "cran", &["appr".into()]).await;
         enable(&reg, "ru", "r-universe", &src.url, 10).await;
@@ -2474,10 +2554,7 @@ async fn a_run_cut_short_fails_and_its_retry_does_the_work() {
             up.add_package(p, "1.0", "");
             src.add_binary(&r_universe_dir("4.5"), p, "1.0", "4.5.1");
         }
-        // Away from an hour's end: only the runs below.
-        let now = registry_types::time::now_ms();
-        let at = now - now.rem_euclid(3_600_000) + 60_000;
-        let (reg, clock) = sched::start(b, &["4.5"], POLICY, "", Some(at)).await;
+        let (reg, clock) = sched::start(b, &["4.5"], POLICY, "", this_hour()).await;
         sched::proxy(&reg, "cran", &up.url).await;
         fetch_sources(&reg, "cran", &["appa".into()]).await;
         enable(&reg, "ru", "r-universe", &src.url, 10).await;
@@ -2568,7 +2645,7 @@ async fn a_source_that_keeps_stalling_is_left_for_the_run() {
         }
         slow.stall("appk");
         let build = format!("{POLICY}\nimport_stall = \"1s\"");
-        let (reg, _clock) = sched::start(b, &["4.5"], &build, "", None).await;
+        let (reg, _clock) = sched::start(b, &["4.5"], &build, "", this_hour()).await;
         sched::proxy(&reg, "cran", &up.url).await;
         fetch_sources(&reg, "cran", &names).await;
         // The hour's own run, with `slow` alone.
@@ -2586,6 +2663,63 @@ async fn a_source_that_keeps_stalling_is_left_for_the_run() {
                 .all(|r| r["source"] == "good" && r["outcome"] == "imported"),
             "{rows:#?}"
         );
+        reg.stop().await;
+    }
+}
+
+/// An import job may run twice: a run whose lease ran out (a store that
+/// stood still) may have done its work all the same. The second asks no
+/// source again for what the first imported or refused, and writes nothing
+/// of it twice; only what failed is asked again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_runs_again_repeats_nothing_that_was_done() {
+    for b in backends() {
+        let (up, src) = (CranUpstream::start().await, ImportUpstream::start().await);
+        for n in ["appa", "appb", "appc"] {
+            up.add_package(n, "1.0", "");
+        }
+        let dir = r_universe_dir("4.5");
+        src.add_binary(&dir, "appa", "1.0", "4.5.1");
+        src.add_binary(&dir, "appb", "1.0", "4.5.1");
+        let other = registry_eco_r::fixture::binary_package("appb", "1.0", "4.5.0");
+        src.tamper(&dir, "appb", "1.0", other);
+        src.add_binary(&dir, "appc", "1.0", "4.5.1");
+        src.stall("appc_1.0.tar.gz");
+        let build = format!("{POLICY}\nimport_stall = \"1s\"");
+        let (reg, _clock) = sched::start(b, &["4.5"], &build, "", this_hour()).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        fetch_sources(&reg, "cran", &["appa".into(), "appb".into(), "appc".into()]).await;
+        let seq = reg.last_seq().await;
+        enable(&reg, "ru", "r-universe", &src.url, 10).await;
+        hour_job_done(&reg).await;
+        let asked = |n: &str| src.arrived(&format!("{n}_1.0.tar.gz"));
+        assert_eq!((asked("appa"), asked("appb"), asked("appc")), (1, 1, 1));
+        let first = imports(&reg, "").await;
+        assert_eq!(first.len(), 2, "{first:#?}");
+
+        // The same job again, as the reaper leaves one whose completion was
+        // refused for its lease.
+        let jobs = reg.jobs("build.import").await;
+        assert_eq!(jobs.len(), 1, "{jobs:#?}");
+        let mut db = common::writable_db(&reg).await;
+        let n = sqlx::query(
+            "UPDATE jobs SET state = 'failed', finished_at = NULL, not_before = 0
+             WHERE kind = 'build.import' AND state = 'done'",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap()
+        .rows_affected();
+        assert_eq!(n, 1);
+        sqlx::Connection::close(db).await.unwrap();
+        until("asked again", || asked("appc") == 2).await;
+        settle(&reg).await;
+        assert_eq!(reg.jobs("build.import").await[0]["attempts"], 2);
+        assert_eq!((asked("appa"), asked("appb"), asked("appc")), (1, 1, 2));
+        assert_eq!(imports(&reg, "").await, first);
+        for ty in ["binary.imported", "binary.import_refused"] {
+            assert_eq!(events_of(&reg, seq, ty).await.len(), 1, "{ty}");
+        }
         reg.stop().await;
     }
 }
