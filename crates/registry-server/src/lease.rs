@@ -483,7 +483,11 @@ impl LeaseBackend {
     /// A scan job's payload with its signed blob URL: valid for the job's
     /// timeout plus `blob_urls.margin` from this grant.
     fn with_blob_url(&self, j: &Job) -> serde_json::Value {
-        let mut payload = j.payload.clone();
+        let mut payload = if j.kind == kind::BUILD {
+            registry_build::home::payload(j)
+        } else {
+            j.payload.clone()
+        };
         // The registration's egress as it is now (story 3.4 review F15):
         // the adapter checks where it sends content against these.
         if j.kind == kind::SCAN

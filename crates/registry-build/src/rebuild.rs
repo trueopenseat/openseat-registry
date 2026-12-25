@@ -11,8 +11,7 @@
 //! dependency holds is not wanted: the rebuild's key names what it avoids
 //! ([`key::rebuild_key`]), and so on while that one is held too.
 
-use crate::{Builds, key};
-use registry_eco_r::source_filename;
+use crate::{Builds, Home, key};
 use registry_repo::{SupersedeCause, Supersession};
 use registry_store::kinds::{build_held_job, build_holds_job};
 use registry_store::{
@@ -90,7 +89,10 @@ pub(crate) fn built_with(k: &BuildKey) -> Vec<Digest> {
 impl<S: Store + Send + Sync> Builds<S> {
     pub(crate) async fn place(&self, repo: &Repository, at: At<'_>) -> Result<Place> {
         let (package, version, target, minor) = at;
-        let file = format!("{target}/{minor}/{}", source_filename(package, version));
+        let Some(home) = Home::of(repo) else {
+            return Ok(Place::Taken);
+        };
+        let file = home.binary_filename(package, version, target, minor);
         let Some(decision) = self
             .store
             .current_decision_for_file(repo.id, package, version, &file)
@@ -109,7 +111,10 @@ impl<S: Store + Send + Sync> Builds<S> {
         let Some(artifact) = self.store.artifact(decision.artifact_id).await? else {
             return Ok(Place::Taken);
         };
-        let Some(key) = self.store.build_by_binary(artifact.digest).await? else {
+        let Some(key) = self
+            .build_of_binary(repo.id, &file, artifact.digest)
+            .await?
+        else {
             return Ok(Place::Taken);
         };
         let held_by = self.store.build_holders(repo.id, &key.cache_key).await?;
@@ -175,7 +180,9 @@ impl<S: Store + Send + Sync> Builds<S> {
             // Two keys, the same bytes.
             return Ok(Replaced::Done);
         }
-        let (publishable, _) = self.publishable(k.source_digest, &built_with(k)).await?;
+        let (publishable, _) = self
+            .publishable(&k.cache_key, k.source_digest, &built_with(k))
+            .await?;
         if !publishable.iter().any(|(_, r)| r.id == repo.id) {
             tracing::info!(key = %k.cache_key, repo = %repo.id, event = "build.reuse_refused", "a dependency the rebuild was built with is not published in this repository; it keeps the binary it has");
             return Ok(Replaced::Left);

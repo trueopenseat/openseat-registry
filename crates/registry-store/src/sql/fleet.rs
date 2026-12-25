@@ -326,7 +326,7 @@ impl SqlStore {
         // by the pass over every published source.
         let held_back = crate::level::SUPERSESSION.level;
         if floor < held_back && held_back <= level {
-            ob.build(crate::model::BuildWrite::RestartScope);
+            ob.build(crate::model::BuildWrite::RestartScope { needs: None });
         }
         write_outbox(self, tx, &ob, now).await?;
         Ok(level)

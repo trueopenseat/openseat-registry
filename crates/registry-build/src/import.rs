@@ -1349,7 +1349,11 @@ impl<S: Store + Send + Sync> Builds<S> {
                 let source = source_filename(package, version);
                 for (ti, t) in self.cfg.targets.iter().enumerate() {
                     for minor in t.images.keys() {
-                        if self.cfg.in_scope(&t.name, minor, None).is_none() {
+                        if self
+                            .cfg
+                            .in_scope(crate::Family::Cran, &t.name, minor, None)
+                            .is_none()
+                        {
                             continue;
                         }
                         let built = format!("{}/{minor}/{source}", t.name);

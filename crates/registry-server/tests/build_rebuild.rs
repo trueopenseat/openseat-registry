@@ -746,7 +746,7 @@ async fn a_quarantine_plans_what_it_holds_in_pages() {
         let binary = holder(&reg, "cran", "appr", &file("appr")).await;
         let bytes = digest_of(&reg, &binary).await;
         let st = reg.state();
-        let key = st.store.build_by_binary(bytes).await.unwrap().unwrap();
+        let key = st.store.builds_by_binary(bytes).await.unwrap().remove(0);
         let src = holder(&reg, "cran", "appr", "appr_1.0.tar.gz").await;
         assert_eq!(src.id.to_string(), source);
         // As many more, whose own plans do nothing: their sources were taken

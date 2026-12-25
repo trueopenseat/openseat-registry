@@ -27,12 +27,16 @@ use std::time::Duration;
 const SRC: &str = "application/vnd.openseat.cran.source";
 const HOUR: i64 = 3_600_000;
 
+/// A lease no run of a test outlives, whatever the host does: a job is lost
+/// only where a test moves the registry's clock past it ([`run_out`]). A
+/// runner that lost its lease posts nothing, and no other runner is there
+/// to build again.
 const FAST: &str = r#"
 [jobs]
 poll_interval = "50ms"
 backoff_base = "50ms"
 backoff_max = "200ms"
-lease_ttl = "2s"
+lease_ttl = "24h"
 [scheduler]
 renew_every = "200ms"
 tick = "300ms"
@@ -66,6 +70,11 @@ impl Drop for ReleaseOnDrop {
     }
 }
 
+/// Every lease held now runs out: the registry's clock passes them.
+fn run_out(clock: &OffsetClock) {
+    clock.set(registry_types::time::Clock::now(clock) + 25 * HOUR);
+}
+
 /// A registry building `minors`, its clock at `at` (`None`: the system's).
 async fn start(
     b: Backend,
@@ -73,28 +82,8 @@ async fn start(
     at: Option<i64>,
     extra: &str,
 ) -> (Reg, Arc<OffsetClock>, String) {
-    // A real engine builds on a loaded host (every test at once in the
-    // runner-podman job): 2 s between heartbeats is too tight there.
-    let ttl = if std::env::var_os("REGISTRY_TEST_CONTAINER_ENGINE").is_some() {
-        "15s"
-    } else {
-        "2s"
-    };
-    start_leasing(b, minors, at, extra, ttl).await
-}
-
-/// [`start`] with leases of `ttl` (a test that holds a build while the
-/// host is loaded needs more than 2 s between heartbeats).
-async fn start_leasing(
-    b: Backend,
-    minors: &[&str],
-    at: Option<i64>,
-    extra: &str,
-    ttl: &str,
-) -> (Reg, Arc<OffsetClock>, String) {
     let dir = tempfile::tempdir().unwrap();
-    let timed = FAST.replace("lease_ttl = \"2s\"", &format!("lease_ttl = \"{ttl}\""));
-    let mut text = config_text_timed(b, dir.path(), &osv(dir.path()), &timed).await;
+    let mut text = config_text_timed(b, dir.path(), &osv(dir.path()), FAST).await;
     text.push_str(&build_section(minors, extra));
     let now = registry_types::time::now_ms();
     let clock = Arc::new(OffsetClock::at(at.unwrap_or(now)));
@@ -306,16 +295,11 @@ async fn crit2_builds_run_offline_unprivileged_and_only_in_the_runner() {
     let engine = TestEngine::from_env();
     let m = build::single_minor();
     for b in backends() {
-        // Each lease is taken here and run at once: the time from its
-        // grant (with story 6.2's attempt row) to the first heartbeat is
-        // the host's, so it gets the real engine's margin on a loaded host
-        // too (story 6.2 review F225).
-        let (reg, _, _) = start_leasing(
+        let (reg, _, _) = start(
             b,
             &[m],
             Some(parse_utc_date("2025-06-01").unwrap() + 10 * HOUR),
             "",
-            "15s",
         )
         .await;
         hosted(&reg, "internal-r").await;
@@ -497,7 +481,7 @@ async fn crit3_the_cache_key_prevents_rebuilds() {
     for b in backends() {
         let fake = registry_runner::fake::FakeEngine::new().failing(&["brokenpkg"]);
         // Nothing here is about a lease running out.
-        let (reg, _, text) = start_leasing(b, &["4.5"], None, "", "15s").await;
+        let (reg, _, text) = start(b, &["4.5"], None, "").await;
         for r in ["one", "two", "three"] {
             hosted(&reg, r).await;
         }
@@ -714,7 +698,7 @@ async fn crit5_system_requirements_are_resolved_and_recorded() {
     let at = parse_utc_date("2025-06-01").unwrap() + 10 * HOUR;
     for b in backends() {
         let fake = registry_runner::fake::FakeEngine::new();
-        let (reg, _, _) = start_leasing(b, &[m], Some(at), "", "15s").await;
+        let (reg, _, _) = start(b, &[m], Some(at), "").await;
         hosted(&reg, "internal-r").await;
         for p in ["xmltool", "xmltool2"] {
             let src = build::source_with(p, "1.0.0", "SystemRequirements: libxml2\n", code);
@@ -857,7 +841,7 @@ async fn crit5_a_dependant_of_a_system_library_package_builds() {
     let m = build::single_minor();
     let at = parse_utc_date("2025-06-01").unwrap() + 10 * HOUR;
     for b in backends() {
-        let (reg, _, _) = start_leasing(b, &[m], Some(at), "", "15s").await;
+        let (reg, _, _) = start(b, &[m], Some(at), "").await;
         hosted(&reg, "internal-r").await;
         let base = compiled(
             "xmlbase",
@@ -955,11 +939,7 @@ async fn crit6_runner_leases_stay_safe() {
     let m = build::single_minor();
     let at = parse_utc_date("2025-06-01").unwrap() + 10 * HOUR;
     for b in backends() {
-        // Leases must run out here, yet runner B's real build (a real
-        // engine) must keep its own on a loaded CI host: 6 s then, 2 s
-        // with the fake.
-        let ttl = if engine.is_real() { "6s" } else { "2s" };
-        let (reg, _, _) = start_leasing(b, &[m], Some(at), "", ttl).await;
+        let (reg, clock, _) = start(b, &[m], Some(at), "").await;
         hosted(&reg, "internal-r").await;
         publish(&reg, "internal-r", "acmeutils", "1.2.0", "").await;
         wait_builds(&reg, 30, |j| j.len() == 1).await;
@@ -998,8 +978,9 @@ async fn crit6_runner_leases_stay_safe() {
         let fencing_a = job["fencing"].as_i64().unwrap();
         killed.abort();
         let _ = killed.await;
-        // Runner B waits for the lease to run out and builds (the fake
-        // engine holds its build until A's late result is answered).
+        // Runner B builds once A's lease has run out (the fake engine
+        // holds its build until A's late result is answered).
+        run_out(&clock);
         let held_b = registry_runner::fake::FakeEngine::new();
         let _release_b = ReleaseOnDrop(held_b.clone());
         let b_engine = if engine.is_real() {
@@ -1110,8 +1091,7 @@ async fn crit6_runner_leases_stay_safe() {
 #[tokio::test(flavor = "multi_thread")]
 async fn outputs_belong_to_their_job() {
     for b in backends() {
-        // The job is leased by hand and never renewed.
-        let (reg, _, _) = start_leasing(b, &["4.5"], None, "max_output = \"1KiB\"", "60s").await;
+        let (reg, _, _) = start(b, &["4.5"], None, "max_output = \"1KiB\"").await;
         hosted(&reg, "internal-r").await;
         publish(&reg, "internal-r", "acmeutils", "1.2.0", "").await;
         wait_builds(&reg, 30, |j| j.len() == 1).await;
@@ -1455,7 +1435,7 @@ async fn a_binary_no_repository_takes_fails_its_key() {
 async fn binaries_need_their_dependencies_published() {
     for b in backends() {
         let fake = registry_runner::fake::FakeEngine::new();
-        let (reg, _, _) = start_leasing(b, &["4.5"], None, "", "15s").await;
+        let (reg, _, _) = start(b, &["4.5"], None, "").await;
         for r in ["one", "two"] {
             hosted(&reg, r).await;
         }
@@ -1552,6 +1532,10 @@ async fn binaries_need_their_dependencies_published() {
     }
 }
 
+/// When a wait for what must come is taken for a hang. A refused lease stays
+/// refused: a renewal lost to a slow host is followed by the next.
+const HUNG: Duration = Duration::from_secs(300);
+
 /// The HTTP lease client of a runner whose connection a test cuts. Every
 /// answer it passes on is the registry's own.
 struct Cut {
@@ -1584,7 +1568,16 @@ impl registry_worker_kit::LeaseClient for Cut {
         &self,
         req: registry_worker_kit::LeaseRequest,
     ) -> Answer<'_, Vec<registry_worker_kit::LeasedJob>> {
-        self.inner.lease(req)
+        // The runner renews at a third of what it is told, whatever the
+        // registry's lease, and gives a renewal up after the whole.
+        let leased = self.inner.lease(req);
+        Box::pin(async move {
+            let mut jobs = leased.await?;
+            for j in &mut jobs {
+                j.lease_ttl_ms = 6_000;
+            }
+            Ok(jobs)
+        })
     }
     fn heartbeat(&self, id: &str, fencing: i64) -> Answer<'_, registry_worker_kit::Heartbeat> {
         if self.cut.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1617,7 +1610,7 @@ impl registry_worker_kit::LeaseClient for Cut {
             if self.late_answer {
                 let mut refused = self.refused.subscribe();
                 let wait = refused.wait_for(Option::is_some);
-                let _ = tokio::time::timeout(Duration::from_secs(30), wait)
+                let _ = tokio::time::timeout(HUNG, wait)
                     .await
                     .expect("a heartbeat was refused");
                 // The runner reads that refusal before this answer.
@@ -1668,10 +1661,10 @@ fn ended(cut: &Cut) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_build_cancelled_or_queued_again_behind_a_cut_stops() {
     use registry_store::{BuildRepo, JobRepo, LifecycleRepo, Outbox};
-    use registry_types::{JobState, time::now_ms};
+    use registry_types::JobState;
     for b in backends() {
         for again in [false, true] {
-            let (reg, _, _) = start(b, &["4.5"], None, "").await;
+            let (reg, clock, _) = start(b, &["4.5"], None, "").await;
             hosted(&reg, "internal-r").await;
             publish(&reg, "internal-r", "acmeutils", "1.0", "").await;
             wait_builds(&reg, 30, |j| j.len() == 1).await;
@@ -1697,6 +1690,7 @@ async fn a_build_cancelled_or_queued_again_behind_a_cut_stops() {
             }
             // The connection goes, and the lease runs out.
             cut.cut.store(true, std::sync::atomic::Ordering::SeqCst);
+            run_out(&clock);
             let jobs = wait_builds(&reg, 60, |j| {
                 j[0]["state"] == "failed" && j[0]["last_error"] == "lease expired"
             })
@@ -1708,7 +1702,7 @@ async fn a_build_cancelled_or_queued_again_behind_a_cut_stops() {
                 j.unwrap().unwrap()
             };
             // What a sweep with the target switched off does.
-            let now = now_ms();
+            let now = registry_types::time::Clock::now(&*clock);
             state.store.enter_build_scope(&[], None, now).await.unwrap();
             if again {
                 // And a plan of the source once it is on again.
@@ -1733,7 +1727,7 @@ async fn a_build_cancelled_or_queued_again_behind_a_cut_stops() {
             assert_eq!(engine.waiting(), 1, "the runner still builds");
             // Connected again.
             cut.cut.store(false, std::sync::atomic::Ordering::SeqCst);
-            let end = tokio::time::timeout(Duration::from_secs(30), task)
+            let end = tokio::time::timeout(HUNG, task)
                 .await
                 .expect("the build was stopped")
                 .unwrap()
@@ -1762,7 +1756,7 @@ async fn a_build_cancelled_or_queued_again_behind_a_cut_stops() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_heartbeat_refused_behind_the_result_is_no_lost_lease() {
     for b in backends() {
-        let (reg, _, _) = start_leasing(b, &["4.5"], None, "", "6s").await;
+        let (reg, _, _) = start(b, &["4.5"], None, "").await;
         hosted(&reg, "internal-r").await;
         publish(&reg, "internal-r", "acmeutils", "1.0", "").await;
         wait_builds(&reg, 30, |j| j.len() == 1).await;
