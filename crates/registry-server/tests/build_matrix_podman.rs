@@ -91,10 +91,9 @@ const COMPILED: &[&str] = &["cpp", "linker", "xml", "units", "uv"];
 /// The packages with a system requirement.
 const SYSTEM: &[&str] = &["xml", "units", "uv"];
 
-/// The closure, dependencies first. Nothing depends on a package of
-/// [`SYSTEM`]: a build installs its dependencies from source but gets its
-/// own system requirements only, so such a dependant does not build yet
-/// (deferred-work `build-sysreqs-of-dependencies`).
+/// The closure, dependencies first. `system` names no system library, but
+/// its dependencies do: a build installs those from source, so it gets
+/// their system requirements too.
 fn closure() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         (
@@ -152,8 +151,8 @@ fn closure() -> Vec<(&'static str, Vec<u8>)> {
         ("one", plain("one", "")),
         ("two", plain("two", "Imports: one\n")),
         ("three", plain("three", "Imports: two\n")),
-        ("four", plain("four", "Imports: one\n")),
-        ("top", plain("top", "Imports: linker, three, four\n")),
+        ("system", plain("system", "Imports: xml, units, uv\n")),
+        ("top", plain("top", "Imports: linker, three, system\n")),
     ]
 }
 
