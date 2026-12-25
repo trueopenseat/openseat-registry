@@ -315,6 +315,10 @@
   "build_versions": 14497,
   "pre_release_versions": 21,
   "yanked": 362,
+  "shared_trees": {
+   "packages": 67,
+   "versions": 75
+  },
   "registry_files": 64640,
   "bytes": {
    "Compat.toml": 6788255,

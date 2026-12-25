@@ -550,6 +550,14 @@ where
              VALUES ('{}', '{repo}', 'p', '1', 'f', '{url}', 1, 1)",
             RowId::new()
         ),
+        // The sync record, which says where the index was read.
+        format!(
+            "INSERT INTO upstream_files (id, repo_id, package, version, filename, url,
+                observed_at, refreshed_at)
+             VALUES ('{}', '{repo}', '', '', '', '{}/index', 1, 1)",
+            RowId::new(),
+            url.rsplit_once('/').unwrap().0
+        ),
         match (prebuilt, s.backend()) {
             (false, _) => "SELECT 1".to_owned(),
             (true, b) => format!(
@@ -571,8 +579,10 @@ where
     s.close().await;
     drop(s);
     let s = reopen().await;
-    let found = s.upstream_file_by_url(repo, url).await.unwrap().unwrap();
-    assert_eq!(found.package, "p");
+    let name = url.rsplit_once('/').unwrap().1;
+    let found = s.upstream_files_by_url(repo, name, 9).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].package, "p");
     // The lookup's own condition uses the index, whatever little is there.
     let mut tx = s.writer_pool().begin().await.unwrap();
     let explain = match s.backend() {
@@ -587,7 +597,8 @@ where
     };
     let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{explain} SELECT id FROM upstream_files
-         WHERE repo_id = 'r' AND substr(url, 1, 512) = substr('u', 1, 512) AND url = 'u'"
+         WHERE repo_id = 'r' AND substr(url, 1, 512) =
+            (SELECT substr(url, 1, 512) FROM upstream_files WHERE id = 'x')"
     )))
     .fetch_all(&mut *tx)
     .await

@@ -392,26 +392,34 @@ impl UpstreamRepo for SqlStore {
         self.files_of(repo, there).await
     }
 
-    async fn upstream_file_by_url(
+    async fn upstream_files_by_url(
         &self,
         repo: RepoId,
-        url: &str,
-    ) -> StoreResult<Option<UpstreamFile>> {
-        // The index holds the URL's start (migration 0028).
+        path: &str,
+        most: usize,
+    ) -> StoreResult<Vec<UpstreamFile>> {
+        // The sync record is the observation of the reserved name "". Its
+        // URL without what follows the last `/` is the directory: the
+        // characters after it are trimmed, being any but `/`. The index
+        // holds a URL's start (migration 0028).
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {UPSTREAM_COLS} FROM upstream_files
-             WHERE repo_id = $1 AND substr(url, 1, 512) = substr($2, 1, 512) AND url = $2
-             LIMIT 2"
+            "WITH wanted AS (
+                SELECT rtrim(url, replace(url, '/', '')) || $2 AS url FROM upstream_files
+                WHERE repo_id = $1 AND package = '' AND version = '' AND filename = '')
+             SELECT {UPSTREAM_COLS} FROM upstream_files
+             WHERE repo_id = $1 AND package <> ''
+                AND substr(url, 1, 512) = (SELECT substr(url, 1, 512) FROM wanted)
+                AND url = (SELECT url FROM wanted)
+             ORDER BY package, version, filename
+             LIMIT $3"
         )))
         .bind(repo.to_string())
-        .bind(url.to_owned())
+        .bind(path.to_owned())
+        .bind(i64::try_from(most).unwrap_or(i64::MAX))
         .fetch_all(&self.readers)
         .await
         .map_err(map_error)?;
-        match rows.as_slice() {
-            [one] => upstream_from(one).map(Some),
-            _ => Ok(None),
-        }
+        rows.iter().map(upstream_from).collect()
     }
 
     async fn upstream_file(
