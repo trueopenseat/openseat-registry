@@ -321,8 +321,9 @@ administrator of its organisation) chooses its upstream, and a registry of
 a few KB can stand for gigabytes: it names a dependency once for a range of
 versions. So how much a registry may say is bounded. `[proxy] max_index`
 (default `"2GiB"`) is about what the entries of all its versions may come
-to in the store; a sync takes no more memory than that, and usually far
-less. General of December 2026 comes to 0.9 GiB. A registry past a limit
+to in the store. A sync takes about that much memory at most (2.2 GiB was
+the most measured), and usually far less. General of December 2026 comes to
+0.9 GiB, from its own server or from another OpenSeat. A registry past a limit
 fails the sync, and the proxy goes on serving the last one it read, without
 new versions; the `last_error` of its `proxy.sync` job (`/api/v1/jobs`, for
 administrators of the installation) and the log name the limit. A higher
