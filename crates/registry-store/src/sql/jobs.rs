@@ -438,6 +438,15 @@ impl SqlStore {
     }
 }
 
+/// The leases that ran out, the oldest first: in the order of `jobs_reap`.
+/// Asked in the order of their ids, SQLite read every job (story 6.5).
+pub(crate) fn expired_sql() -> String {
+    format!(
+        "SELECT {JOB_COLS} FROM jobs WHERE state = 'leased' AND lease_expires_at <= $1
+         ORDER BY lease_expires_at, id LIMIT 500"
+    )
+}
+
 impl JobRepo for SqlStore {
     async fn lease_jobs(&self, q: &LeaseQuery, now: Millis) -> StoreResult<Vec<Job>> {
         if q.kinds.is_empty() || q.max == 0 || q.pools.as_ref().is_some_and(Vec::is_empty) {
@@ -766,14 +775,11 @@ impl JobRepo for SqlStore {
         if let Some(f) = fence {
             self.check_fence(&mut tx, f, now).await?;
         }
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {JOB_COLS} FROM jobs WHERE state = 'leased' AND lease_expires_at <= $1
-             ORDER BY id LIMIT 500"
-        )))
-        .bind(now)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(map_error)?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(expired_sql()))
+            .bind(now)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_error)?;
         let expired: Vec<Job> = rows.iter().map(job_from).collect::<StoreResult<_>>()?;
         let mut out = Vec::with_capacity(expired.len());
         for job in &expired {

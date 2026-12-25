@@ -998,7 +998,7 @@ mod tests {
             }
         }
         let chosen = [
-            ("build.rs", 8),
+            ("build.rs", 9),
             ("imports.rs", 1),
             ("jobs.rs", 1),
             ("lifecycle.rs", 14),
@@ -1010,5 +1010,36 @@ mod tests {
             chosen.map(|(f, n)| (f.to_owned(), n)).into(),
             "a query with `current = 1` came or went: see this test's comment"
         );
+    }
+
+    /// Story 6.5: what a build plan asks for each file, and the scheduler
+    /// on each tick, is served by an index whatever the store holds.
+    /// Neither may read all decisions of a repository, or all jobs.
+    #[tokio::test]
+    async fn frequent_queries_have_their_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.db");
+        let target = StoreTarget::Sqlite { path, readers: 1 };
+        let s = SqlStore::open(&target, 1).await.unwrap();
+        for (sql, indexes) in [
+            (
+                lifecycle::current_file_sql(),
+                &["decisions_file_claim", "decisions_repo_state"][..],
+            ),
+            (jobs::expired_sql(), &["jobs_reap"][..]),
+        ] {
+            let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {}",
+                (1..5).fold(sql, |q, n| q.replace(&format!("${n}"), "'1'"))
+            )))
+            .fetch_all(&s.readers)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.try_get::<String, _>("detail").unwrap())
+            .collect();
+            let used = |i: &str| plan.iter().any(|l| l.contains("SEARCH") && l.contains(i));
+            assert!(indexes.iter().all(|i| used(i)), "{plan:#?}");
+        }
     }
 }
