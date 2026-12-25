@@ -632,6 +632,9 @@ impl SnapshotRepo for SqlStore {
             date,
             serde_json::json!({ "date": date, "last_seq": last_seq, "fencing": fencing }),
         ));
+        // With the close, so that a scheduler that ends right after it
+        // leaves no closed day without its views.
+        ob.job(crate::kinds::snapshot_render_job(date));
         write_outbox(self, &mut tx, &ob, now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(Some(SnapshotDay {

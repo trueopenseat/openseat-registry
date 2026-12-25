@@ -918,7 +918,7 @@ async fn dated_downloads_read_history_through_the_live_gate() {
 /// seq before its own midnight; another tick closes nothing (AD-39).
 #[tokio::test]
 async fn missed_days_close_once_each() {
-    use registry_lifecycle::snapshot::close_due_days;
+    use registry_lifecycle::snapshot::close_next_day;
     use registry_store::{LeaseRepo, SnapshotRepo};
     use registry_types::time::{DAY_MS, utc_date};
     let (_dir, lc, _blobs, _repo) = setup().await;
@@ -949,9 +949,13 @@ async fn missed_days_close_once_each() {
         .await
         .unwrap()
         .unwrap();
-    let closed = close_due_days(s, now, "scheduler", lease.fencing)
+    let mut closed = Vec::new();
+    while let Some(d) = close_next_day(s, now, "scheduler", lease.fencing)
         .await
-        .unwrap();
+        .unwrap()
+    {
+        closed.push(d);
+    }
     let got: Vec<(String, i64)> = closed
         .iter()
         .map(|d| (d.date.clone(), d.last_seq))
@@ -964,13 +968,13 @@ async fn missed_days_close_once_each() {
             (utc_date(d0 + 2 * DAY_MS), base.last_seq + 3),
         ]
     );
-    assert!(
-        close_due_days(s, now + 1, "scheduler", lease.fencing)
+    assert_eq!(
+        close_next_day(s, now + 1, "scheduler", lease.fencing)
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        None
     );
-    let e = close_due_days(s, now + DAY_MS, "scheduler", lease.fencing)
+    let e = close_next_day(s, now + DAY_MS, "scheduler", lease.fencing)
         .await
         .unwrap_err();
     assert_eq!(e.code, RegistryCode::StoreFencedOut, "lease expired");
