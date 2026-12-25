@@ -14,7 +14,8 @@ use registry_types::id::{RepoId, RowId};
 
 /// The order of index documents (`put_index_doc`, `delete_index_doc`): by
 /// `rendered_seq`, then by the order an ordered id begins with
-/// ([`Render::doc_id`]: characters 1 to 13; character 15 is its version).
+/// ([`Render::doc_id`]: characters 1 to 13, compared bytewise whatever the
+/// database's collation; character 15 is its version).
 /// A row a build from before that order wrote has an id without one, and
 /// gives way at an equal seq, as it does to that build.
 impl IndexDocRepo for SqlStore {
@@ -49,7 +50,7 @@ impl IndexDocRepo for SqlStore {
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO index_docs (id, repo_id, doc_key, variant, digest, media_type,
                 rendered_seq, script_digest, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -61,8 +62,9 @@ impl IndexDocRepo for SqlStore {
                 OR (index_docs.rendered_seq = excluded.rendered_seq
                     AND (substr(index_docs.id, 15, 1) <> '8'
                          OR substr(excluded.id, 15, 1) <> '8'
-                         OR substr(index_docs.id, 1, 13) <= substr(excluded.id, 1, 13)))",
-        )
+                         OR substr(index_docs.id, 1, 13){bytewise} <= substr(excluded.id, 1, 13)))",
+            bytewise = self.bytewise()
+        )))
         .bind(doc.id.to_string())
         .bind(doc.repo_id.to_string())
         .bind(doc.doc_key.clone())
@@ -86,13 +88,14 @@ impl IndexDocRepo for SqlStore {
         variant: &str,
         render: Render,
     ) -> StoreResult<()> {
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM index_docs
              WHERE repo_id = $1 AND doc_key = $2 AND variant = $3
                 AND (rendered_seq < $4
                      OR (rendered_seq = $4
-                         AND (substr(id, 15, 1) <> '8' OR substr(id, 1, 13) <= $5)))",
-        )
+                         AND (substr(id, 15, 1) <> '8' OR substr(id, 1, 13){bytewise} <= $5)))",
+            bytewise = self.bytewise()
+        )))
         .bind(repo.to_string())
         .bind(doc_key.to_owned())
         .bind(variant.to_owned())

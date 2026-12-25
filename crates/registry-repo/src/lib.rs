@@ -8,6 +8,7 @@ pub mod advisories;
 pub mod ext_pool;
 pub mod git;
 pub mod mcp;
+mod phases;
 pub mod proxy;
 pub mod publish;
 pub mod sbom;
@@ -1874,14 +1875,32 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     /// Renders and stores one package's docs, or the root's.
     pub(crate) async fn render_docs(&self, repo: &Repository, package: Option<&str>) -> Result<()> {
+        let mut phases = phases::Phases::begin("root_render", repo.id, &self.blobs);
+        self.render_docs_in(repo, package, &mut phases).await
+    }
+
+    /// [`Repos::render_docs`], a root's phases added to `phases`.
+    pub(crate) async fn render_docs_in(
+        &self,
+        repo: &Repository,
+        package: Option<&str>,
+        phases: &mut phases::Phases,
+    ) -> Result<()> {
+        // Its place first: everything read after it is at least as new. The
+        // repository too, whose settings say what it lists: the caller's
+        // copy can be from before a change (a read that waited for a sync).
+        let render = self.store.begin_render(self.clock.now()).await?;
+        let repo = &self
+            .store
+            .repository(repo.id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
         let org = self
             .store
             .org(repo.org_id)
             .await?
             .ok_or(StoreError::NotFound)?;
         let t = self.repo_type(repo)?;
-        // Its place first: everything read after it is at least as new.
-        let render = self.store.begin_render(self.clock.now()).await?;
         let ctx = RenderCtx {
             base_path: format!("/{}/{}", org.name, repo.name),
             public_url: self.public_url.clone(),
@@ -1899,7 +1918,11 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .with_type(&t, move |t| t.render_root(&call_ctx, &call_names))
                     .await
                     .map_err(types::TypeError::into_render_error)?;
-                let assembled = self.assemble_live(repo, &t, &ctx, &names, render).await?;
+                phases.end("list", &self.blobs);
+                let assembled = self
+                    .assemble_live(repo, &t, &ctx, &names, render, phases)
+                    .await?;
+                phases.end("assemble", &self.blobs);
                 // Story 9.1: documents a native type derives from its
                 // assembled aggregates (Julia's registry tarball).
                 // A virtual's come from its members' own, each listed,
@@ -1918,6 +1941,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                         .await
                         .map_err(types::TypeError::into_render_error)?
                 };
+                phases.end("derive", &self.blobs);
                 docs.extend(assembled);
                 let keys: Vec<String> = derived.iter().map(|d| d.key.clone()).collect();
                 docs.extend(derived);
@@ -1929,7 +1953,9 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.store_docs(repo, &t, docs, render).await?;
-        self.drop_superseded(repo, &t, &derived, render).await
+        self.drop_superseded(repo, &t, &derived, render).await?;
+        phases.end("store", &self.blobs);
+        Ok(())
     }
 
     /// Deletes the stored documents a type derives (story 9.1) that root
@@ -2342,6 +2368,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         ctx: &RenderCtx,
         names: &[String],
         render: Render,
+        phases: &mut phases::Phases,
     ) -> Result<Vec<types::Doc>> {
         let aggregates = &framed(&t.manifest().aggregates, ctx, repo);
         if aggregates.is_empty() {
@@ -2376,6 +2403,8 @@ impl<S: Store + Send + Sync> Repos<S> {
             for pkg in missing {
                 self.render_package_docs(repo, t, ctx, pkg, render).await?;
             }
+            // With each package's own reads and writes of the stores.
+            phases.end("package_render", &self.blobs);
             stored = self.store.index_doc_parts(repo.id).await?;
         }
         // Story 5.3 (story 5.1 review F17): splice. Each aggregate doc is

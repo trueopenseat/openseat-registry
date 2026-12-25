@@ -671,6 +671,16 @@ pub async fn index_docs_follow_render_order<S: Store>(s: &S) {
     put(far(0x1_0000_0000).doc_id(), 9, 69).await;
     put(far(0xffff_ffff).doc_id(), 9, 70).await;
     assert_eq!(now().await, Some((digest(69), far(0x1_0000_0000))));
+    // Bytewise, also where a collation has letters of two (`aa`).
+    put(far(0x1_aa00_0000).doc_id(), 9, 71).await;
+    delete(far(0x1_0000_0000)).await;
+    put(far(0x1_ab00_0000).doc_id(), 9, 72).await;
+    assert_eq!(now().await, Some((digest(72), far(0x1_ab00_0000))));
+    put(far(0x1_aa00_0000).doc_id(), 9, 73).await;
+    delete(far(0x1_aa00_0000)).await;
+    assert_eq!(now().await, Some((digest(72), far(0x1_ab00_0000))));
+    delete(far(0x1_ab00_0000)).await;
+    assert_eq!(now().await, None);
 }
 
 /// Every render of the fleet has an order of its own, rising, and takes no

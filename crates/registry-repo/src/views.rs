@@ -149,13 +149,14 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// when the import picks versions and when a picked package renders.
     pub(crate) async fn render_import(&self, id: registry_types::id::RowId) -> Result<Outbox> {
         let ob = Outbox::new();
+        // Its place first, as every render's.
+        let render = self.store.begin_render(self.clock.now()).await?;
         let Some(import) = self.store.snapshot_import(id).await? else {
             return Ok(ob);
         };
         let Some(repo) = self.store.repository(import.repo_id).await? else {
             return Ok(ob);
         };
-        let render = self.store.begin_render(self.clock.now()).await?;
         let t = self.repo_type(&repo)?;
         let view = View::Imported(import.clone());
         let ctx = self.view_ctx(&repo, &view).await?;
@@ -728,10 +729,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
     }
 
-    /// Evicts live virtual view docs (`v:` keys) unused for `idle`: the
+    /// Evicts view docs nothing points at, unused for `idle`: the
     /// scheduler's tick step, at most `limit` rows per call. Live virtual
-    /// documents are pre-rendered into `index_docs` now, so only rows
-    /// rendered on demand before that are left to go. Returns how many
+    /// ones (`v:` keys) are pre-rendered into `index_docs` now, so only
+    /// rows rendered on demand before that are left to go; an import's
+    /// (`i:` keys) are those of a render that failed. Returns how many
     /// were removed; their blobs are left to blob garbage collection.
     pub async fn evict_view_docs(&self, idle: std::time::Duration, limit: i64) -> Result<u64> {
         let idle = i64::try_from(idle.as_millis()).unwrap_or(i64::MAX);

@@ -960,9 +960,12 @@ pub trait IndexDocRepo: Send + Sync {
         id: RowId,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
-    /// Removes at most `limit` live virtual view docs (`v:` keys) last
-    /// used before `unused_before`, oldest first, and returns how many.
-    /// Dated docs stay (a closed day's docs never change). Their blobs are
+    /// Removes at most `limit` view docs last used before `unused_before`,
+    /// oldest first, and returns how many: live virtual ones (`v:` keys),
+    /// and those of an import's render (`i:` keys) that no import points
+    /// at, left by a render that failed. `unused_before` must be further
+    /// back than a render takes. Dated docs, and those an import points
+    /// at, stay (they never change). Their blobs are
     /// left to blob garbage collection.
     fn evict_view_docs(
         &self,

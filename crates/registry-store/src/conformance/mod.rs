@@ -105,6 +105,11 @@ where
 
 pub(crate) const T0: i64 = 1_800_000_000_000;
 
+/// The order of renders alone, on a store its caller prepared.
+pub async fn render_order<S: Store>(s: &S) {
+    crud::index_docs_follow_render_order(s).await;
+}
+
 pub(crate) fn digest(n: u8) -> Digest {
     Digest::from_bytes([n; 32])
 }

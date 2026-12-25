@@ -125,14 +125,13 @@ async fn text(reg: &Reg, path: &str) -> String {
 /// and so is every read after a root render that began before the sync has
 /// stored what it had: nothing. On one node, and with the late render on
 /// another.
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn a_root_render_begun_before_the_first_sync_does_not_empty_the_registry() {
+async fn a_late_root_does_not_empty_the_registry(two: bool) {
     for b in backends() {
-        for two in [false, true] {
-            if two && b == Backend::Sqlite {
-                // One process has a SQLite store.
-                continue;
-            }
+        if two && b == Backend::Sqlite {
+            // One process has a SQLite store.
+            continue;
+        }
+        {
             let g = general().await;
             // The first sync cannot end before the held render has begun.
             g.up.delay_registries(120_000);
@@ -162,62 +161,152 @@ async fn a_root_render_begun_before_the_first_sync_does_not_empty_the_registry()
     }
 }
 
-/// An index sync writes no event either: a root of an aggregating type, and
-/// that of a virtual over it, rendered from the listing before the sync and
-/// stored after it, do not take the new package off again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn a_late_root_keeps_what_a_sync_listed_on_the_proxy_and_its_virtual() {
+async fn a_root_render_begun_before_the_first_sync_does_not_empty_the_registry() {
+    a_late_root_does_not_empty_the_registry(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn nor_does_one_on_another_node() {
+    a_late_root_does_not_empty_the_registry(true).await;
+}
+
+/// A CRAN proxy `cran` of `up`, and a virtual `all` over it: their repository
+/// objects.
+async fn cran_and_virtual(reg: &Reg, up: &CranUpstream) -> [Value; 2] {
+    let org = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
+    assert!(org.status.is_success() || org.status == StatusCode::CONFLICT);
+    let mut made = Vec::new();
+    for (name, kind, config) in [
+        ("cran", "proxy", json!({ "upstream": { "url": up.url } })),
+        ("all", "virtual", json!({ "members": ["cran"] })),
+    ] {
+        let body = json!({ "name": name, "kind": kind, "repo_type": "cran",
+                           "visibility": "public", "config": config });
+        let r = reg.post("/api/v1/orgs/default/repos", body).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        made.push(r.json());
+    }
+    made.try_into().unwrap()
+}
+
+const PATHS: [&str; 2] = [
+    "/default/cran/src/contrib/PACKAGES",
+    "/default/all/src/contrib/PACKAGES",
+];
+
+/// An index sync writes no event either: a root of an aggregating type (0),
+/// and that of a virtual over it (1), rendered from the listing before the
+/// sync and stored after it, does not take the new package off again.
+async fn a_late_root_keeps_what_a_sync_listed(which: usize) {
     for b in backends() {
         let up = CranUpstream::start().await;
         up.add_package("older", "1.0", "");
         let (reg, _, clock) = nodes(b, false, R_SCANNER).await;
-        let org = reg.post("/api/v1/orgs", json!({ "name": "default" })).await;
-        assert!(org.status.is_success() || org.status == StatusCode::CONFLICT);
-        let mut made = Vec::new();
-        for (name, kind, config) in [
-            ("cran", "proxy", json!({ "upstream": { "url": up.url } })),
-            ("all", "virtual", json!({ "members": ["cran"] })),
-        ] {
-            let body = json!({ "name": name, "kind": kind, "repo_type": "cran",
-                               "visibility": "public", "config": config });
-            let r = reg.post("/api/v1/orgs/default/repos", body).await;
-            assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
-            made.push(r.json());
-        }
-        let paths = [
-            "/default/cran/src/contrib/PACKAGES",
-            "/default/all/src/contrib/PACKAGES",
-        ];
-        for p in paths {
+        let made = cran_and_virtual(&reg, &up).await;
+        for p in PATHS {
             reg.wait_text(p, |t| t.contains("Package: older")).await;
         }
         reg.settle().await;
 
-        let mut late = Vec::new();
-        for repo in &made {
-            late.push(begin_root(&reg, repo).await);
-        }
-        clock.wait_held(2);
+        let late = begin_root(&reg, &made[which]).await;
+        clock.wait_held(1);
         up.add_package("newer", "1.0", "");
         let state = reg.state();
         let id: RepoId = made[0]["id"].as_str().unwrap().parse().unwrap();
         let proxy = state.store.repository(id).await.unwrap().unwrap();
         assert!(state.repos.sync_index(&proxy).await.unwrap());
-        let mut now = Vec::new();
-        for p in paths {
-            now.push(reg.wait_text(p, |t| t.contains("Package: newer")).await);
+        for p in PATHS {
+            reg.wait_text(p, |t| t.contains("Package: newer")).await;
         }
         reg.settle().await;
+        let now = text(&reg, PATHS[which]).await;
 
         clock.let_go();
-        for l in late {
-            l.await.unwrap();
-        }
-        for (p, want) in paths.iter().zip(&now) {
-            assert_eq!(&text(&reg, p).await, want, "{b:?} {p}");
-        }
+        late.await.unwrap();
+        assert_eq!(text(&reg, PATHS[which]).await, now, "{b:?}");
         up.stop();
         drop(state);
+        reg.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_late_proxy_root_keeps_what_a_sync_listed() {
+    a_late_root_keeps_what_a_sync_listed(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_late_virtual_root_keeps_what_a_sync_listed() {
+    a_late_root_keeps_what_a_sync_listed(1).await;
+}
+
+/// The repository's settings are among what a render reads after it began:
+/// one that begins last, for a caller that read the repository before an
+/// administrator disallowed a package, does not list the package.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_render_goes_by_the_settings_there_are_when_it_begins() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("kept", "1.0", "");
+        up.add_package("disallowed", "1.0", "");
+        let (reg, _, _) = nodes(b, false, R_SCANNER).await;
+        let [_, all] = cran_and_virtual(&reg, &up).await;
+        reg.wait_text(PATHS[1], |t| t.contains("Package: disallowed"))
+            .await;
+        let state = reg.state();
+        let id: RepoId = all["id"].as_str().unwrap().parse().unwrap();
+        // What a read held for a member's sync still has in hand.
+        let before = state.store.repository(id).await.unwrap().unwrap();
+        let config = json!({ "members": ["cran"], "allowlist": ["kept"] });
+        let rev = &all["revision"];
+        let r = reg
+            .send_patch(
+                "/api/v1/orgs/default/repos/all",
+                json!({ "revision": rev, "config": config }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        reg.wait_text(PATHS[1], |t| !t.contains("disallowed")).await;
+        reg.settle().await;
+
+        state.repos.render_root(&before).await.unwrap();
+        let now = text(&reg, PATHS[1]).await;
+        assert!(now.contains("Package: kept"), "{b:?}: {now}");
+        assert!(!now.contains("disallowed"), "{b:?}: {now}");
+        up.stop();
+        drop(state);
+        reg.stop().await;
+    }
+}
+
+/// What a proxy lists is a setting too (`index_mode`): changing it renders
+/// the proxy's documents, with no sync or package change to do it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_changed_index_mode_renders_the_proxy() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("unfetched", "1.0", "");
+        let (reg, _, _) = nodes(b, false, R_SCANNER).await;
+        let [cran, _] = cran_and_virtual(&reg, &up).await;
+        for p in PATHS {
+            reg.wait_text(p, |t| t.contains("Package: unfetched")).await;
+        }
+        reg.settle().await;
+        let config =
+            json!({ "upstream": { "url": up.url }, "proxy": { "index_mode": "scanned_only" } });
+        let rev = &cran["revision"];
+        let r = reg
+            .send_patch(
+                "/api/v1/orgs/default/repos/cran",
+                json!({ "revision": rev, "config": config }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        for p in PATHS {
+            reg.wait_text(p, |t| !t.contains("unfetched")).await;
+        }
+        up.stop();
         reg.stop().await;
     }
 }

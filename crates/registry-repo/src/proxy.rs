@@ -767,6 +767,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// [`Repos::sync_index`], and whether it rendered the root itself
     /// (the first sync does).
     async fn sync_index_rendered(&self, repo: &Repository) -> Result<(bool, bool)> {
+        let mut phases = crate::phases::Phases::begin("sync", repo.id, &self.blobs);
         let s = self.settings(repo)?;
         let t = self.repo_type(repo)?;
         let codec = codec(&t)?;
@@ -844,6 +845,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     docs
                 }
             };
+            phases.end("index_fetch", &self.blobs);
             for (url, body) in docs {
                 found = true;
                 // Off the async runtime (code review 9.2 F346): a whole
@@ -876,6 +878,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                         }
                     }
                 }
+                phases.end("parse", &self.blobs);
             }
         }
         if !found {
@@ -929,6 +932,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         for f in self.store.all_upstream_files(repo.id).await? {
             known.entry(f.package.clone()).or_default().push(entry(f));
         }
+        phases.end("load_known", &self.blobs);
         let first = self
             .store
             .upstream_checked_at(repo.id, SYNC_KEY)
@@ -1013,6 +1017,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .observe_upstream_listed(repo.id, &name, &files, ob, self.clock.now())
                 .await?;
         }
+        phases.end("observe", &self.blobs);
         // The first sync renders the root before it counts as done (story
         // 9.2): a read that finds the proxy synced finds what the sync
         // listed, not the root rendered before it (a Julia registry's
@@ -1025,7 +1030,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         // (code review 9.2 F347).
         let mut ob = Outbox::new();
         if first {
-            self.render_docs(repo, None).await?;
+            self.render_docs_in(repo, None, &mut phases).await?;
             // What the root's render job would do after it: the virtuals
             // over this proxy follow its root.
             for v in self.store.virtuals_with_member(repo.id).await? {
@@ -1038,6 +1043,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         self.store
             .observe_upstream(repo.id, SYNC_KEY, &record, ob, self.clock.now())
             .await?;
+        phases.end("record", &self.blobs);
         (self.notify_jobs)();
         Ok((changed, first))
     }

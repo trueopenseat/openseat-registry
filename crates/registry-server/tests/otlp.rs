@@ -60,6 +60,7 @@ fn index_serve_duration_is_exported_over_otlp() {
         otlp_endpoint: Some(endpoint),
         service_name: "openseat-registry-test".to_owned(),
         json_logs: false,
+        count_store: false,
     })
     .unwrap();
 

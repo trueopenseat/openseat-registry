@@ -698,6 +698,9 @@ pub async fn imports_and_binary_demand<S: Store>(s: &S) {
             .unwrap()
     );
     assert!(has("i:x:7.5:t").await && !has("i:x:7.4:t").await);
+    // The generation in place is never evicted, however long unused.
+    s.evict_view_docs(T0 + 1_000_000, 1_000).await.unwrap();
+    assert!(has("i:x:7.5:t").await);
 
     let demand = |day: &str, wanted: &str| BinaryDemand {
         repo_id: r.id,

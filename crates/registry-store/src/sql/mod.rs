@@ -358,6 +358,7 @@ impl SqlStore {
     }
 
     pub(crate) async fn begin(&self) -> StoreResult<Transaction<'static, Any>> {
+        openseat_telemetry::store_transaction();
         self.writer.begin().await.map_err(map_error)
     }
 
@@ -406,6 +407,16 @@ impl SqlStore {
             return Err(StoreError::FencedOut);
         }
         Ok(())
+    }
+
+    /// Written after a text operand: compares by its bytes. SQLite does
+    /// (its columns' `BINARY`); Postgres goes by the database's collation,
+    /// and some order hex digits differently (Danish has `aa` after `z`).
+    pub(crate) fn bytewise(&self) -> &'static str {
+        match self.backend {
+            Backend::Sqlite => "",
+            Backend::Postgres => " COLLATE \"C\"",
+        }
     }
 
     /// `max(a, b)` of two integers in this dialect.

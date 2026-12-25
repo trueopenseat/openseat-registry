@@ -41,6 +41,9 @@ struct Inner {
     /// Registry files served in place of the built registry's (a
     /// recorded sample of the real General).
     raw: Mutex<Option<BTreeMap<String, Vec<u8>>>>,
+    /// A registry tarball packed beforehand, served in place of the built
+    /// registry's: (its registry's UUID, its tree hash, its bytes).
+    packed: Mutex<Option<(String, String, bytes::Bytes)>>,
     hits: Mutex<BTreeMap<String, usize>>,
 }
 
@@ -116,6 +119,13 @@ impl FakePkgServer {
     /// Serves a registry of exactly these files (path → bytes).
     pub fn serve_registry_files(&self, files: BTreeMap<String, Vec<u8>>) {
         *self.inner.raw.lock().unwrap() = Some(files);
+    }
+
+    /// Serves this registry tarball as it is: at General's scale packing
+    /// it takes seconds, which no read of `registries` should wait for.
+    pub fn serve_packed(&self, uuid: &str, hash: &str, tarball: Vec<u8>) {
+        *self.inner.packed.lock().unwrap() =
+            Some((uuid.to_owned(), hash.to_owned(), tarball.into()));
     }
 
     /// While `down`, `registries` answers `503`.
@@ -220,6 +230,9 @@ async fn wait_out(inner: &Inner, started: std::time::Instant) {
 }
 
 fn registries_text(inner: &Inner) -> String {
+    if let Some((uuid, hash, _)) = &*inner.packed.lock().unwrap() {
+        return format!("/registry/{uuid}/{hash}\n");
+    }
     let (hash, _) = current(inner);
     let raw_uuid = inner.raw.lock().unwrap().as_ref().and_then(|f| {
         let t: toml::Table = String::from_utf8_lossy(f.get("Registry.toml")?)
@@ -241,6 +254,11 @@ async fn registry(
     Path((uuid, hash)): Path<(String, String)>,
 ) -> Response {
     hit(&inner, format!("/registry/{uuid}/{hash}"));
+    if let Some((_, packed, body)) = &*inner.packed.lock().unwrap()
+        && *packed == hash
+    {
+        return body.clone().into_response();
+    }
     match inner.tarballs.lock().unwrap().get(&hash) {
         Some(b) => b.clone().into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
