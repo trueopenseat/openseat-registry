@@ -39,6 +39,13 @@
   The request limits are `[limits] max_audit_*`; see README.md, "Limits:
   npm audit".
 
+- **An admin can quarantine a yanked file directly.** A yanked file still
+  downloads by an exact version or a dated URL, but `quarantine` was
+  refused for it (`409 lifecycle.invalid_transition`) until it was
+  unyanked. It is now unyanked and quarantined in one step, which the
+  audit log shows as two events, and a later `clear` yanks it again. This
+  holds for every repository type.
+
 - **R build targets: eight names, switched by configuration.**
   `[[build.targets]]` takes `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and
   `rhel-8`, each for `x86_64` and `arm64`, with `enabled` and an optional
