@@ -14,7 +14,8 @@
 -- `current <> 0` as "gate the file by its own decision" and 0 as "gate it by
 -- whichever decision holds the name now", which would serve a binary held for
 -- a quarantined dependency as soon as a clean rebuild replaced it.
--- Additive: a nullable column and a value a binary of an older schema reads
--- correctly. Forward-only: never edit after a release contains it. The other
+-- Such a node does not judge superseded bytes by a new verdict or policy.
+-- Additive: a nullable column a binary of an older schema ignores, and a value
+-- its gate reads right. Forward-only: never edit after a release contains it. The other
 -- backend's file of the same number holds the same logical schema (AD-27).
 ALTER TABLE decisions ADD COLUMN superseded_by_decision_id TEXT;

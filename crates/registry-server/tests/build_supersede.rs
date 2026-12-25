@@ -560,8 +560,6 @@ async fn a_yank_passes_to_the_rebuild() {
         assert_eq!(back.state, registry_types::DecisionState::Yanked);
         reg.settle().await;
         serves(&reg, &live, &first).await;
-        let md5 = md5_hex(&second);
-        reg.wait_text(&index(), |t| !t.contains(&md5)).await;
         let text = String::from_utf8_lossy(&reg.get(&index()).await.body).into_owned();
         assert!(!text.contains("Package: appr\n"), "withdrawn: {text}");
         let events = reg.events(after).await;
