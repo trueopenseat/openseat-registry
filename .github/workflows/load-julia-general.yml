@@ -98,15 +98,15 @@ jobs:
             sleep 1
           done
           curl -fsS -X PUT http://127.0.0.1:8333/registry-test
-      # Built in the same target directory, for the dependencies it shares,
-      # and before this commit's build, which replaces the binary.
+      # In a target directory of its own: cargo gives the crates of two
+      # checkouts the same names and tells them apart by time stamps alone, so
+      # in a shared one this commit's build could take the base's crates.
       - name: The base commit's server
         run: |
           git worktree add --detach ../base HEAD^1
-          (cd ../base && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
-            cargo build --release -p registry-server --features test-fixtures --bin openseat-registry --locked)
-          cp target/release/openseat-registry ../base-openseat-registry
-          echo "REGISTRY_LOAD_BASE_BIN=$(realpath ../base-openseat-registry)" >>"$GITHUB_ENV"
+          (cd ../base && cargo build --release -p registry-server \
+            --features test-fixtures --bin openseat-registry --locked)
+          echo "REGISTRY_LOAD_BASE_BIN=$(realpath ../base/target/release/openseat-registry)" >>"$GITHUB_ENV"
           git -C ../base log -1 --format='base: %H %s'
       # The harness on a registry of 40 packages, here with all three store
       # profiles (elsewhere it runs without the S3 one).
