@@ -21,13 +21,13 @@
 //! functions, `struct`, and whatever the prelude binds.
 
 mod convert;
+mod syntax;
 
 use starlark::codemap::FileSpanRef;
 use starlark::collections::SmallMap;
 use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, LibraryExtension, Module};
 use starlark::eval::{BeforeStmtFunc, BeforeStmtFuncDyn, Evaluator};
 use starlark::starlark_module;
-use starlark::syntax::{AstModule, Dialect, DialectTypes};
 use starlark::values::tuple::UnpackTuple;
 use starlark::values::{Heap, Value};
 use std::cell::{Cell, RefCell};
@@ -41,8 +41,19 @@ pub use serde_json::Value as Json;
 /// The deepest call chain of a script. Starlark has no recursion.
 const MAX_CALL_DEPTH: usize = 64;
 
-/// The stack of an evaluation thread.
-const THREAD_STACK: usize = 8 * 1024 * 1024;
+/// The stack of an evaluation thread. A script's text nested as deep as is
+/// taken ([`syntax::MAX_NESTING`]) needs less than a quarter of it in a
+/// debug build. It is not enough for every value: `starlark` recurses over
+/// one that it freezes or formats, with no bound of its own, at up to 1.9
+/// KB a level, and tens of thousands of levels fit in the heap limits. Such
+/// a script still ends the process. A stack for all of them would take
+/// gigabytes, which a machine or a container may not have.
+const THREAD_STACK: usize = 64 << 20;
+
+/// No thread could be made (the system's limits, no memory for its stack).
+fn no_thread(e: &std::io::Error) {
+    tracing::error!(error = %e, stack = THREAD_STACK, "could not start a Starlark evaluation thread");
+}
 
 /// Bounds on the arguments of one host-function call.
 const ARG_NODES: usize = 10_000;
@@ -550,22 +561,6 @@ fn fault<T>(message: impl Into<String>) -> starlark::Result<T> {
     Err(starlark::Error::new_other(Fault(message.into())))
 }
 
-/// Starlark without `load`, types or f-strings (the Hub's dialect).
-fn dialect() -> Dialect {
-    Dialect {
-        enable_def: true,
-        enable_lambda: true,
-        enable_load: false,
-        enable_keyword_only_arguments: true,
-        enable_positional_only_arguments: false,
-        enable_types: DialectTypes::Disable,
-        enable_load_reexport: false,
-        enable_top_level_stmt: false,
-        enable_f_strings: false,
-        ..Dialect::Standard
-    }
-}
-
 /// The integer literal a script passes as `kwarg` to a top-level call of
 /// `call` (`repo_type(api = 2, ...)`), read from its syntax tree without
 /// running it, as decimal digits; `None` when the script does not parse,
@@ -592,8 +587,20 @@ pub fn declared_int(file_name: &str, text: &str, call: &str, kwarg: &str) -> Opt
             _ => None,
         }
     }
-    let ast = AstModule::parse(file_name, text.to_owned(), &dialect()).ok()?;
-    find(ast.statement(), call, kwarg)
+    // On a stack like an evaluation's: the caller's may be smaller.
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("openseat-starlark".to_owned())
+            .stack_size(THREAD_STACK)
+            .spawn_scoped(s, || {
+                let ast = syntax::parse(file_name, text.to_owned()).ok()?;
+                find(ast.statement(), call, kwarg)
+            })
+            .inspect_err(no_thread)
+            .ok()?
+            .join()
+            .ok()?
+    })
 }
 
 /// What a script sees: standard functions and `struct`.
@@ -718,8 +725,8 @@ fn load_on_thread(
     state: &State,
 ) -> Result<FrozenModule, Failure> {
     let start = Instant::now();
-    let prelude_ast = AstModule::parse("prelude.star", prelude.to_owned(), &dialect())
-        .map_err(|e| Failure::Script(format!("the prelude: {}", describe(&e))))?;
+    let prelude_ast = syntax::parse("prelude.star", prelude.to_owned())
+        .map_err(|e| Failure::Script(format!("the prelude: {e}")))?;
     let prelude = Module::with_temp_heap(|module| {
         {
             let mut eval = evaluator(&module, state);
@@ -740,8 +747,7 @@ fn load_on_thread(
             .freeze()
             .map_err(|e| Failure::Script(format!("the prelude could not be kept: {e:?}")))
     })?;
-    let ast =
-        AstModule::parse(file_name, text, &dialect()).map_err(|e| Failure::Script(describe(&e)))?;
+    let ast = syntax::parse(file_name, text).map_err(Failure::Script)?;
     if !ast.loads().is_empty() {
         return Err(Failure::Script(
             "`load` is not available in a script".to_owned(),
@@ -916,6 +922,7 @@ fn on_thread_after<H: Host, T: Send + 'static>(
         });
     if let Err(e) = spawned {
         // The system refused a thread or its stack: not the script's doing.
+        no_thread(&e);
         return Outcome {
             result: Err(Failure::Busy(format!(
                 "could not start an evaluation thread: {e}"

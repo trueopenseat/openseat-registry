@@ -158,6 +158,13 @@ pub const BINARY_IMPORT_RESET: &str = "binary.import_reset";
 /// with the two membership events, at their time.
 pub const BINARY_SUPERSEDED: &str = "binary.superseded";
 
+/// E06 story 6.7 (F536): the fleet floor rose, so no node below it can open
+/// the store any more (`subject` = `installation`; payload `from`, `to`,
+/// `cause`: `single_node`, `all_nodes` or `operator`, `instance`: the node
+/// that raised it). Written with the first write that needs the level, or by
+/// `fleet finalize`; it never goes down.
+pub const FLEET_LEVEL_RAISED: &str = "fleet.level_raised";
+
 /// Subject kinds (events.yaml `subject.kind`).
 pub mod subject {
     pub const ORGANISATION: &str = "organisation";
@@ -192,6 +199,8 @@ pub mod subject {
     pub const BUILD_FAILURE: &str = "build_failure";
     /// E06 story 6.4: an upstream binary import source (id = its name).
     pub const IMPORT_SOURCE: &str = "import_source";
+    /// E06 story 6.7: the nodes of the installation (id = `installation`).
+    pub const FLEET: &str = "fleet";
 }
 
 /// Job kinds of the kind registry (job-lease.yaml `x-kind-registry`).

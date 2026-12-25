@@ -73,8 +73,14 @@ jobs:
           fi
           gpg --batch --armor --export "$fpr" >"$RUNNER_TEMP/release-key.asc"
           echo "sign=1" >>"$GITHUB_OUTPUT"
+      # The runner's arm64 archive comes from this run's own CI: the job
+      # matrix-arm64 built it on an arm64 host and ran it there (story 6.5).
+      - uses: actions/download-artifact@v4
+        with:
+          name: runner-archive-arm64
+          path: runner-arm64
       - name: Build the artefacts
-        run: scripts/build-release.sh ${{ steps.key.outputs.sign == '1' && '--sign' || '' }} --out dist
+        run: scripts/build-release.sh ${{ steps.key.outputs.sign == '1' && '--sign' || '' }} --runner-arm64 runner-arm64/openseat-registry-runner-*-aarch64-unknown-linux-musl.tar.gz --out dist
       - name: Verify sums and signatures
         run: |
           if [ "${{ steps.key.outputs.sign }}" = 1 ]; then
