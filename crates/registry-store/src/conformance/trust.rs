@@ -252,6 +252,7 @@ pub async fn policy_sets_flags_and_approvals<S: Store>(s: &S) {
         approval: None,
         publish_basis: None,
         published_required: None,
+        judged: None,
     };
     let out = s.transition(&[w], Outbox::new(), T0 + 2).await.unwrap();
     assert_eq!(out[0].state, DecisionState::Published);
@@ -802,4 +803,153 @@ pub async fn attestations_and_sboms_are_keyed_by_file<S: Store>(s: &S) {
     );
     // Another repository's file of the same bytes has none.
     assert!(s.sboms(&[f2]).await.unwrap().is_empty());
+}
+
+/// A write that says what its bytes were judged by is made only while that
+/// is unchanged: a verdict recorded, an exemption granted or a policy saved
+/// since is a conflict, and nothing is written. What a published derived
+/// file was never judged by is listed ([`LifecycleRepo::unjudged_derived`]).
+///
+/// [`LifecycleRepo::unjudged_derived`]: crate::LifecycleRepo::unjudged_derived
+pub async fn a_write_holds_only_while_it_is_judged_the_same<S: Store>(s: &S) {
+    use crate::model::{DecisionExtra, Judged, PolicySetRow};
+    use registry_types::id::{RowId, VerdictId};
+    let (o, repo) = org_and_repo(s, "judged").await;
+    let (_, elsewhere) = org_and_repo(s, "judged-elsewhere").await;
+    let source = publish(s, &repo, "src", "1.0", digest(180)).await;
+    let d = digest(181);
+    let mut w = stage_write(&repo, "bin", "1.0", d);
+    w.decision.derived_from = Some(source.id);
+    let StageOutcome::Created(staged) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
+        panic!("expected a new decision");
+    };
+    let validate = |judged: &Judged| {
+        let mut w = step(
+            &staged,
+            DecisionState::Staged,
+            DecisionState::Scanning,
+            MembershipOp::None,
+        );
+        w.extra = DecisionExtra {
+            judged: Some(judged.clone()),
+            ..DecisionExtra::default()
+        };
+        [w]
+    };
+    let refused = async |judged: &Judged| {
+        assert_eq!(
+            s.transition(&validate(judged), Outbox::new(), T0 + 1).await,
+            Err(StoreError::Conflict)
+        );
+        assert_eq!(s.decision(staged.id).await.unwrap().unwrap(), staged);
+    };
+    let mut judged = Judged::default();
+    let verdict = |digest, status: &str| Verdict {
+        id: VerdictId::new(),
+        created_at: T0,
+        digest,
+        adapter: "osv".to_owned(),
+        adapter_version: "1".to_owned(),
+        db_epoch: "e1".to_owned(),
+        status: status.to_owned(),
+        verdict: "malicious".to_owned(),
+        job_id: None,
+        envelope: serde_json::json!({}),
+    };
+    // Another digest's verdict is not this one's.
+    let other = verdict(digest(182), "completed");
+    s.record_verdict(&other, &[], Outbox::new(), T0)
+        .await
+        .unwrap();
+    let v = verdict(d, "completed");
+    s.record_verdict(&v, &[], Outbox::new(), T0).await.unwrap();
+    refused(&judged).await;
+    judged.verdicts.insert(v.id);
+
+    // The organisation's and the repository's own; not another's.
+    let mut db_rows = Vec::new();
+    for (repo_id, org_id) in [
+        (None, o.id),
+        (Some(repo.id), o.id),
+        (Some(elsewhere.id), o.id),
+    ] {
+        let set = PolicySetRow {
+            id: RowId::new(),
+            created_at: T0,
+            updated_at: T0,
+            revision: 1,
+            org_id,
+            repo_id,
+            source: "api = 1".to_owned(),
+            normalised: "{}".to_owned(),
+        };
+        let row = s
+            .put_policy_set(&set, None, &[], Outbox::new(), T0)
+            .await
+            .unwrap();
+        if repo_id != Some(elsewhere.id) {
+            refused(&judged).await;
+            judged.policy.insert((row.id, row.revision));
+        }
+        db_rows.push(set);
+    }
+    // Saved again, it is the same row at another revision.
+    let row = s
+        .put_policy_set(&db_rows[1], Some(1), &[], Outbox::new(), T0)
+        .await
+        .unwrap();
+    refused(&judged).await;
+    judged.policy.remove(&(row.id, 1));
+    judged.policy.insert((row.id, row.revision));
+
+    // Judged by what is there now, it is written.
+    let out = s
+        .transition(&validate(&judged), Outbox::new(), T0 + 2)
+        .await
+        .unwrap();
+    assert_eq!(out[0].state, DecisionState::Scanning);
+
+    // Published with no adapter named: listed, in order of digest, after
+    // the cursor; not once it names one, and never for want of a verdict.
+    let publish = |required: Option<Vec<String>>, from: &Decision| {
+        let mut w = step(
+            from,
+            from.state,
+            DecisionState::Published,
+            if from.state == DecisionState::Published {
+                MembershipOp::None
+            } else {
+                MembershipOp::Open {
+                    id: registry_types::id::MembershipId::new(),
+                    event: 0,
+                    yanked: false,
+                }
+            },
+        );
+        w.extra.publish_basis = Some("derived".to_owned());
+        w.extra.published_required = required;
+        [w]
+    };
+    let ours = async |after| {
+        let page = s.unjudged_derived(after, 10).await.unwrap();
+        page.contains(&d)
+    };
+    assert!(!ours(None).await, "not published");
+    let mut ob = Outbox::new();
+    ob.event(event("decision.published", staged.id));
+    let p = s
+        .transition(&publish(Some(Vec::new()), &out[0]), ob, T0 + 3)
+        .await
+        .unwrap();
+    assert!(ours(None).await);
+    assert!(!ours(Some(d)).await, "after the cursor");
+    assert!(s.unjudged_derived(None, 0).await.unwrap().is_empty());
+    s.transition(
+        &publish(Some(vec!["osv".to_owned()]), &p[0]),
+        Outbox::new(),
+        T0 + 4,
+    )
+    .await
+    .unwrap();
+    assert!(!ours(None).await, "judged");
 }

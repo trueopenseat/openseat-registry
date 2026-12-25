@@ -10,6 +10,7 @@ use crate::repo::{LifecycleRepo, StoreError, StoreResult};
 use registry_types::id::{ArtifactId, DecisionId, RepoId, VerdictId};
 use registry_types::{DecisionState, Digest, Millis};
 use sqlx::{Any, Transaction};
+use std::collections::BTreeSet;
 
 impl SqlStore {
     async fn decision_in(
@@ -37,6 +38,14 @@ impl SqlStore {
     ) -> StoreResult<Vec<Decision>> {
         for w in writes {
             let x = &w.extra;
+            if let Some(judged) = &x.judged {
+                let d = Self::decision_in(tx, w.decision_id)
+                    .await?
+                    .ok_or(StoreError::NotFound)?;
+                if !still_judged(tx, d.repo_id, d.artifact_id, judged).await? {
+                    return Err(StoreError::Conflict);
+                }
+            }
             // A state-keeping write leaves `reason` as it is unless it
             // names one (story 3.2: revision moves, flags, timers,
             // approvals).
@@ -165,6 +174,59 @@ impl SqlStore {
         }
         Ok(out)
     }
+}
+
+/// Whether the stored verdicts of `artifact`'s bytes, their active
+/// exemptions in `repo` and its policy sets are the ones the caller judged
+/// the bytes by. In a transaction of [`SqlStore::begin_write`] this holds
+/// until the commit; what is written after it finds the decision the commit
+/// wrote. For every write that publishes bytes without an evaluation of
+/// their digest following.
+pub(crate) async fn still_judged(
+    tx: &mut Transaction<'static, Any>,
+    repo: RepoId,
+    artifact: ArtifactId,
+    judged: &Judged,
+) -> StoreResult<bool> {
+    let verdicts: Vec<String> = sqlx::query_scalar(
+        "SELECT v.id FROM verdicts v JOIN artifacts a ON a.digest = v.digest WHERE a.id = $1",
+    )
+    .bind(artifact.to_string())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    let exemptions: Vec<String> = sqlx::query_scalar(
+        "SELECT x.id FROM exemptions x JOIN artifacts a ON a.digest = x.digest
+         WHERE a.id = $1 AND x.repo_id = $2 AND x.state = 'active'",
+    )
+    .bind(artifact.to_string())
+    .bind(repo.to_string())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    let policy: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT p.id, p.revision FROM policy_sets p JOIN repositories r ON r.org_id = p.org_id
+         WHERE r.id = $1 AND (p.repo_id IS NULL OR p.repo_id = r.id)",
+    )
+    .bind(repo.to_string())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_error)?;
+    let now: (BTreeSet<_>, BTreeSet<_>, BTreeSet<_>) = (
+        verdicts.into_iter().collect(),
+        exemptions.into_iter().collect(),
+        policy.into_iter().collect(),
+    );
+    let then = (
+        judged.verdicts.iter().map(ToString::to_string).collect(),
+        judged.exemptions.iter().map(ToString::to_string).collect(),
+        judged
+            .policy
+            .iter()
+            .map(|(id, revision)| (id.to_string(), *revision))
+            .collect(),
+    );
+    Ok(now == then)
 }
 
 async fn open_membership(
@@ -570,6 +632,31 @@ impl LifecycleRepo for SqlStore {
              ORDER BY a.digest LIMIT $2",
         )
         .bind(now)
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|t| t.parse().map_err(|_| super::corrupt("digest", t)))
+            .collect()
+    }
+
+    async fn unjudged_derived(
+        &self,
+        after: Option<Digest>,
+        limit: i64,
+    ) -> StoreResult<Vec<Digest>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT a.digest FROM decisions d JOIN artifacts a ON a.id = d.artifact_id
+             WHERE d.current = 1 AND d.state IN ('published', 'yanked')
+               AND d.derived_from_decision_id IS NOT NULL
+               AND (d.published_required IS NULL OR d.published_required = '[]')
+               AND a.digest > $1
+               AND EXISTS (SELECT 1 FROM verdicts v
+                    WHERE v.digest = a.digest AND v.status = 'completed')
+             ORDER BY a.digest LIMIT $2",
+        )
+        .bind(after.map(|d| d.to_string()).unwrap_or_default())
         .bind(limit)
         .fetch_all(&self.readers)
         .await

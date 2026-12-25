@@ -266,6 +266,15 @@ pub trait LifecycleRepo: Send + Sync {
         now: Millis,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<Digest>>> + Send;
+    /// The digests after `after`, in order, of the published or yanked
+    /// derived files that have a completed verdict and were published with
+    /// none taken into account (`published_required` names no adapter): a
+    /// binary published before its known verdicts were judged.
+    fn unjudged_derived(
+        &self,
+        after: Option<Digest>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Digest>>> + Send;
     /// Current decisions in `state` in every repository, ordered by id,
     /// ids after `after` (the review queue, AD-66).
     fn decisions_in_state(

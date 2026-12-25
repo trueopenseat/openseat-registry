@@ -1211,7 +1211,12 @@ impl<S: Store + Send + Sync> Builds<S> {
                 .ingest_derived(&repo, &d, binary, (&k.package, &k.version, &filename))
                 .await
             {
-                Ok(_) => held += 1,
+                Ok(d) if d.state == DecisionState::Published => held += 1,
+                // What is known of the bytes keeps them out of membership
+                // there (or did when they were published before).
+                Ok(d) => {
+                    tracing::warn!(key = %k.cache_key, repo = %repo.id, state = %d.state.as_str(), reason = d.reason.as_deref(), "a built binary is not served here: its decision is not published");
+                }
                 // Refused by the repository type, or larger than any
                 // repository takes (`limits.max_upload`; story 6.1 review
                 // F68): it never will be published, so the key is failed.

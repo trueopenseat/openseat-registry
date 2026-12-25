@@ -451,6 +451,7 @@ async fn housekeeping_on_loop(
     if sweeps {
         sweep_dead_scans(state).await;
         release_due_holds(state).await;
+        judge_derived(state).await;
         expire_exemptions(state).await;
         rearm_rescan_runs(state).await;
         report_false_quarantine_rate(state).await;
@@ -697,6 +698,48 @@ async fn release_due_holds(state: &AppState) {
         Ok(n) if n > 0 => tracing::info!(moved = n, "released due min_age holds"),
         Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, "the min_age release sweep failed"),
+    }
+}
+
+/// How long after a full pass [`judge_derived`] starts the next one.
+pub const JUDGE_DERIVED_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Evaluates the binaries published before their known verdicts were judged,
+/// a page a sweep, from this scheduler's start until all were looked at.
+/// Then once an hour again: a node of an earlier release may publish more
+/// until the last one is upgraded.
+async fn judge_derived(state: &AppState) {
+    let now = state.clock.now();
+    let (after, not_before) = *state
+        .judged_derived
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if now < not_before {
+        return;
+    }
+    match state.lifecycle().judge_derived(after, 200).await {
+        Ok((n, next)) => {
+            let every = i64::try_from(JUDGE_DERIVED_EVERY.as_millis()).unwrap_or(i64::MAX);
+            let rest = if next.is_none() {
+                now.saturating_add(every)
+            } else {
+                now
+            };
+            *state
+                .judged_derived
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = (next, rest);
+            if n > 0 {
+                tracing::warn!(
+                    quarantined = n,
+                    event = "decision.derived_judged",
+                    "published binaries whose known verdicts the policy denies were quarantined"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "judging published binaries by their known verdicts failed")
+        }
     }
 }
 

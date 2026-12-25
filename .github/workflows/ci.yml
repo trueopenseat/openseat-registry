@@ -292,6 +292,10 @@ jobs:
       # F219: the advisory lock and the gate's SQL are Postgres-only).
       - name: R build scheduler and cost caps (story 6.2) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test build_scheduler --test build_caps --locked
+      # What is known of a built binary's bytes, judged before it is
+      # published and again in the commit (Postgres takes the event lock).
+      - name: Stored verdicts of built binaries on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test derived_verdicts --locked
       # Story 6.3 crit 1-3, lease loss, crit 4 tooling (E06 R7, R8): the
       # coverage report, failure triage, dead-build retry (review V9: on
       # both Postgres versions, not only runner-podman's).
