@@ -653,6 +653,8 @@ impl LifecycleRepo for SqlStore {
         after: Option<Digest>,
         limit: i64,
     ) -> StoreResult<Vec<Digest>> {
+        // Story 6.7: once a rebuild can supersede a binary (`current` = 2),
+        // this reads `current IN (1, 2)`: a dated view still serves it.
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT a.digest FROM decisions d JOIN artifacts a ON a.id = d.artifact_id
              WHERE d.current = 1 AND d.state IN ('published', 'yanked')
