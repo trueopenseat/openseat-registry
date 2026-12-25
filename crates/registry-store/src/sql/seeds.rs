@@ -3,7 +3,7 @@
 
 use super::{SqlStore, flag, get, json, map_error, parsed, write_outbox};
 use crate::model::{
-    BinaryDemand, Outbox, Seed, SeedItem, SeedOutcome, SeedProgress, SnapshotImport,
+    BinaryDemand, Outbox, Render, Seed, SeedItem, SeedOutcome, SeedProgress, SnapshotImport,
 };
 use crate::repo::{SeedRepo, StoreResult};
 use registry_types::Millis;
@@ -356,10 +356,10 @@ impl SeedRepo for SqlStore {
         &self,
         import: RowId,
         view_key: &str,
-        seq: i64,
+        render: Render,
         now: Millis,
     ) -> StoreResult<bool> {
-        // Review F7: the render of the newest seq wins whatever order the
+        // Review F7: the render that began last wins whatever order the
         // renders finish in, and the generation that lost is deleted (its
         // blobs are left to blob garbage collection).
         let mut tx = self.begin_write().await?;
@@ -375,13 +375,26 @@ impl SeedRepo for SqlStore {
         let repo: String = get(&row, "repo_id")?;
         let old_key: Option<String> = get(&row, "view_key")?;
         let old_seq: Option<i64> = get(&row, "view_seq")?;
-        let adopted = old_seq.is_none_or(|s| s <= seq);
+        // The generation in place names its render's order in its key
+        // (`i:<import>:<seq>.<order>:<tag>`); one by a build from before
+        // that has none and gives way at an equal seq.
+        let old_order = old_key
+            .as_deref()
+            .and_then(|k| k.split(':').nth(2)?.split_once('.')?.1.parse().ok())
+            .unwrap_or(0);
+        let adopted = old_seq.is_none_or(|seq| {
+            render
+                >= Render {
+                    seq,
+                    order: old_order,
+                }
+        });
         let discard = if adopted {
             sqlx::query(
                 "UPDATE snapshot_imports SET view_key = $1, view_seq = $2, updated_at = $3 WHERE id = $4",
             )
             .bind(view_key.to_owned())
-            .bind(seq)
+            .bind(render.seq)
             .bind(now)
             .bind(import.to_string())
             .execute(&mut *tx)

@@ -225,7 +225,12 @@ impl SqlStore {
         let n = sqlx::query(
             "DELETE FROM view_cache WHERE id IN (
                 SELECT id FROM view_cache
-                WHERE view_key LIKE 'v:%' AND last_used_at < $1
+                WHERE last_used_at < $1
+                    AND (view_key LIKE 'v:%'
+                         OR (view_key LIKE 'i:%' AND NOT EXISTS (
+                             SELECT 1 FROM snapshot_imports i
+                             WHERE i.repo_id = view_cache.repo_id
+                                 AND i.view_key = view_cache.view_key)))
                 ORDER BY last_used_at, id LIMIT $2)",
         )
         .bind(unused_before)
