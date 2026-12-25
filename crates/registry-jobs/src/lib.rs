@@ -45,13 +45,24 @@ impl Default for JobConfig {
     }
 }
 
-/// What a failed internal job says of itself: the error's code and, when a
-/// repository type refused what it was given (an upstream's index), its
-/// reason, which is what an operator can act on.
-fn reason(e: &Error) -> String {
+/// The most of a type's reason kept as a job's `last_error`, in characters.
+const MAX_REASON: usize = 600;
+
+/// The `last_error` of a failed internal job: the error's code, which
+/// operators and tests match. Only a `proxy.sync` whose upstream index the
+/// type refused has the type's code and reason after it: nothing else in
+/// the API says why a proxy no longer follows its upstream. Bounded, and
+/// without control characters: part of it can be the upstream's text.
+fn last_error(kind: &str, e: &Error) -> String {
     let said = |k: &str| e.detail.as_ref()?.get(k)?.as_str();
-    match (said("type_code"), said("type_message")) {
-        (Some(code), Some(why)) => format!("{}: {code}: {why}", e.code),
+    match (kind, said("type_code"), said("type_message")) {
+        (registry_types::event::kind::PROXY_SYNC, Some(code), Some(why)) => {
+            format!("{}: {code}: {why}", e.code)
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(MAX_REASON)
+                .collect()
+        }
         _ => e.code.as_str().to_owned(),
     }
 }
@@ -373,7 +384,7 @@ impl<S: Store + Send + Sync> Jobs<S> {
                     }
                     Some(Err(e)) => {
                         tracing::warn!(kind, job = %job.id, error = %e, "internal job failed");
-                        let _ = self.fail(&job, job.fencing, &reason(&e)).await;
+                        let _ = self.fail(&job, job.fencing, &last_error(kind, &e)).await;
                     }
                 }
             }
@@ -702,5 +713,23 @@ mod tests {
         assert_eq!(state(0).state, JobState::Done);
         assert_eq!(state(0).result, Some(serde_json::json!({ "seen": 0 })));
         assert_eq!(state(50).state, JobState::Queued);
+    }
+
+    #[test]
+    fn a_failed_job_says_its_code_and_a_refused_sync_why() {
+        let e = Error::new(RegistryCode::ProxyUpstreamUnreachable, "no").with_detail(
+            serde_json::json!({ "type_code": "julia.bad_registry", "type_message": format!("a\n\u{1b}[31m{}", "x".repeat(5_000)) }),
+        );
+        for kind in ["proxy.fetch", "index.render", "build.import"] {
+            assert_eq!(last_error(kind, &e), "proxy.upstream_unreachable");
+        }
+        let said = last_error("proxy.sync", &e);
+        assert!(said.starts_with("proxy.upstream_unreachable: julia.bad_registry: a  [31mxxx"));
+        assert_eq!(said.chars().count(), MAX_REASON);
+        let plain = Error::new(RegistryCode::ProxyUpstreamUnreachable, "no");
+        assert_eq!(
+            last_error("proxy.sync", &plain),
+            "proxy.upstream_unreachable"
+        );
     }
 }
