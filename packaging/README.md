@@ -733,11 +733,16 @@ installed with `apt-get` on Ubuntu and `dnf` on Rocky Linux, and every
 result names the platform it ran on. What has been built is a fixture
 closure of ten small packages, for R 4.5, on GitHub's hosted runners: on
 the four x86_64 and the four arm64 targets, natively in rootless podman 4.9
-(CI run 51678078206 of 2026-12-24, jobs `matrix-x86_64` and `matrix-arm64`;
-each CI run builds it again, since then with a package that needs system
-libraries only through its dependencies). It is no reference build, and it says nothing
+(CI run 51827355598 of 2026-12-25, jobs `matrix-x86_64` and `matrix-arm64`;
+each CI run builds it again), one of them with system libraries that only
+its dependencies need. It is no reference build, and it says nothing
 about your own hosts: no arm64 host but GitHub's has built anything. Build a few of your packages on a new
 target before you enable it for users.
+
+**Enable one target.** More than one is not supported yet: planning the
+builds of 20,000 packages on eight targets and three R minors did not end
+within 5 hours, and publications waited up to seconds for its commits. The
+figures are in the release notes, under "Known limitations".
 
 ```toml
 [build]

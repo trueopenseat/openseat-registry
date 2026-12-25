@@ -132,9 +132,9 @@
   **A runner configured for another architecture's target, which started
   before, no longer does.** There is a static runner archive for arm64
   hosts. CI has built a fixture closure of ten packages for R 4.5 on each of
-  the eight targets, on GitHub's hosted runners (run 51678078206,
-  2026-12-24); no reference build, and no build on another arm64 host, has
-  run.
+  the eight targets, on GitHub's hosted runners (run 51827355598,
+  2026-12-25), one of them with system libraries that only its dependencies
+  need; no reference build, and no build on another arm64 host, has run.
 
 - **`coverage-install-sample.sh --sysreqs`** installs each sampled binary's
   recorded system requirements in its container first.
@@ -180,6 +180,15 @@
 
 ### Known limitations
 
+- **Enable one R build target. More than one is not supported yet.**
+  Planning the builds has been measured with 20,000
+  packages on eight targets and three R minors, about 480,000 builds, and
+  did not end within the test's 5 hours: 124,200 builds were planned on
+  Postgres and 270,360 on SQLite, more slowly the more there were. The
+  longest commit took 4.7 s on Postgres and 1.6 s on SQLite, and a
+  publication waits for it. The test ran the scheduler's sweeps more often
+  than the default settings do, so an installation may do better; how much
+  has not been measured. Serving packages does not depend on it.
 - **A Starlark script can still end the server by the values it makes.** Two
   ways are known: a value nested tens of thousands deep that the script
   keeps or prints, and one very large allocation (`[0] * 2147483647`).
