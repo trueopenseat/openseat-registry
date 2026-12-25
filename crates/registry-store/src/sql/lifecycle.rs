@@ -659,10 +659,12 @@ impl LifecycleRepo for SqlStore {
             "SELECT DISTINCT a.digest FROM decisions d JOIN artifacts a ON a.id = d.artifact_id
              WHERE d.current = 1 AND d.state IN ('published', 'yanked')
                AND d.derived_from_decision_id IS NOT NULL
-               AND (d.published_required IS NULL OR d.published_required = '[]')
                AND a.digest > $1
                AND EXISTS (SELECT 1 FROM verdicts v
-                    WHERE v.digest = a.digest AND v.status = 'completed')
+                    WHERE v.digest = a.digest AND v.status = 'completed'
+                      AND (d.published_required IS NULL OR d.published_required = '[]'
+                        OR (v.verdict = 'malicious' AND REPLACE(d.published_required,
+                            '\"' || v.adapter || '\"', '') = d.published_required)))
              ORDER BY a.digest LIMIT $2",
         )
         .bind(after.map(|d| d.to_string()).unwrap_or_default())
@@ -672,6 +674,36 @@ impl LifecycleRepo for SqlStore {
         .map_err(map_error)?;
         rows.iter()
             .map(|t| t.parse().map_err(|_| super::corrupt("digest", t)))
+            .collect()
+    }
+
+    async fn staged_derived(
+        &self,
+        before: Millis,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> StoreResult<Vec<(Decision, Digest)>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DECISION_COLS}, (SELECT a.digest FROM artifacts a
+                WHERE a.id = decisions.artifact_id) AS digest
+             FROM decisions WHERE current = 1 AND state = 'staged'
+               AND derived_from_decision_id IS NOT NULL AND updated_at < $1 AND id > $2
+             ORDER BY id LIMIT $3"
+        )))
+        .bind(before)
+        .bind(after.map(|d| d.to_string()).unwrap_or_default())
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|r| {
+                let digest: String = get(r, "digest")?;
+                let digest = digest
+                    .parse()
+                    .map_err(|_| super::corrupt("digest", &digest))?;
+                Ok((decision_from(r)?, digest))
+            })
             .collect()
     }
 

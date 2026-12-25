@@ -381,11 +381,12 @@ async fn known_findings_are_judged_by_the_target_repositorys_policy() {
         .await;
 
         let d = w.publish(&w.staged(&w.source).await).await;
-        assert_eq!(d.state, DecisionState::Rejected, "{b:?}");
+        assert_eq!(d.state, DecisionState::Quarantined, "{b:?}");
         w.never_served("one", &d).await;
         // Its key used again, it is the same decision.
         let again = w.reused(&w.source).await;
-        assert_eq!((again.id, again.state), (d.id, DecisionState::Rejected));
+        assert_eq!((again.id, again.state), (d.id, DecisionState::Quarantined));
+        assert_eq!(d.reason.as_deref(), Some("policy.denied_finding"));
 
         let d = w.publish(&w.staged(&other).await).await;
         assert_eq!(d.state, DecisionState::Published, "{b:?}: {d:?}");
@@ -393,6 +394,19 @@ async fn known_findings_are_judged_by_the_target_repositorys_policy() {
         assert_eq!(d.published_required, Some(vec!["osv".to_owned()]));
         assert!(d.flagged, "what is known of it is shown");
         assert_eq!(w.status("two").await, StatusCode::OK);
+        // The policy that denied it allows it now: released, as any file.
+        policy(
+            &w.reg,
+            "one",
+            "api = 1\nrequired_adapters = [\"osv\"]\n[vulnerabilities]\ndeny_at = \"never\"\n",
+        )
+        .await;
+        w.reg.wait_state(&again.id.to_string(), "published").await;
+        assert_eq!(
+            w.now(&again).await.publish_basis.as_deref(),
+            Some("derived")
+        );
+        assert_eq!(w.status("one").await, StatusCode::OK);
         w.stop().await;
     }
 }
@@ -409,6 +423,71 @@ fn two_scanners() -> Vec<ScannerReg> {
             ..ScannerReg::default()
         })
         .into()
+}
+
+/// Failed closed for want of a verdict (a rescan of `second` ended with
+/// stale answers), a binary waits for every required adapter: a clean
+/// verdict of the other releases it neither by itself nor by a clear.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_that_failed_closed_waits_for_every_adapter() {
+    for b in backends() {
+        let w = World::new(b).await;
+        let lc = Lifecycle::new(w.store(), blobs(&w.reg), two_scanners(), w.clock.clone());
+        let d = w.publish_with(&lc, &w.staged(&w.source).await).await;
+        let clean = |adapter: &str, epoch: &str| NewVerdict {
+            db_epoch: epoch.into(),
+            ..verdict(w.digest(), adapter, "clean", None)
+        };
+        lc.record_verdict(None, clean("osv", "e1")).await.unwrap();
+        let mut ob = Outbox::new();
+        ob.trust(registry_store::TrustWrite::Scanner {
+            state: registry_store::ScannerState {
+                name: "second".into(),
+                version: "t".into(),
+                db_epoch: "e9".into(),
+                announced_at: 1,
+                announced_by_kind: "system".into(),
+                announced_by_id: None,
+            },
+            expected: None,
+        });
+        w.store().write_outbox(ob, w.clock.now()).await.unwrap();
+        lc.scan_stale_for(w.digest(), "second").await.unwrap();
+        let d = w.now(&d).await;
+        assert_eq!(d.state, DecisionState::Quarantined);
+        assert_eq!(d.reason.as_deref(), Some("lifecycle.scanner_unavailable"));
+
+        // Of osv's announced data, which outranks its first verdict.
+        let epochs = lc.epochs().await.unwrap();
+        let mut again = clean("osv", "e2");
+        if let Some((version, epoch)) = epochs.get("osv") {
+            (again.adapter_version, again.db_epoch) = (version.clone(), epoch.clone());
+        }
+        lc.record_verdict(None, again).await.unwrap();
+        let d = w.now(&d).await;
+        assert_eq!(
+            d.state,
+            DecisionState::Quarantined,
+            "{b:?}: `second` never answered"
+        );
+        let p = Principal::bootstrap_admin();
+        let e = lc
+            .transition(&p, d.id, Transition::Clear, d.revision, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.detail.unwrap()["reason"], "scanner_unavailable", "{b:?}");
+        assert_ne!(w.status("one").await, StatusCode::OK);
+
+        lc.record_verdict(None, clean("second", "e9"))
+            .await
+            .unwrap();
+        let d = w.now(&d).await;
+        assert_eq!(d.state, DecisionState::Published, "{b:?}: {d:?}");
+        assert_eq!(d.publish_basis.as_deref(), Some("derived"));
+        assert_eq!(w.status("one").await, StatusCode::OK);
+        drop(lc);
+        w.stop().await;
+    }
 }
 
 /// Of two required adapters only one ever saw the bytes: its verdict
@@ -468,7 +547,7 @@ async fn a_verdict_between_the_judgement_and_the_commit_is_judged() {
 }
 
 /// Verdicts that never stop arriving: the attempts are bounded, and it ends
-/// `staged`, not served, for the next reuse of the key to publish.
+/// `staged`, not served, for the next try to publish.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_judgement_that_never_holds_ends_unpublished() {
     for b in backends() {
@@ -523,7 +602,7 @@ async fn a_policy_between_the_judgement_and_the_commit_is_applied() {
             assert!(r.status().is_success());
         }));
         let d = w.publish_with(&lc, &d).await;
-        assert_eq!(d.state, DecisionState::Rejected, "{b:?}");
+        assert_eq!(d.state, DecisionState::Quarantined, "{b:?}");
         w.never_served("one", &d).await;
         drop(lc);
         w.stop().await;
@@ -613,7 +692,7 @@ impl DecideRunner for Told {
 }
 
 /// A `decide()` that fails, or asks for a review, holds known bytes for one;
-/// one that denies them rejects them; one that found the machine busy leaves them `scanning`, not served, to be judged again
+/// one that denies them quarantines them; one that found the machine busy leaves them `scanning`, not served, to be judged again
 /// later, which publishes them once it answers.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_decide_that_fails_or_is_busy_never_publishes_known_bytes() {
@@ -627,7 +706,7 @@ async fn a_decide_that_fails_or_is_busy_never_publishes_known_bytes() {
         };
         for (answer, state) in [
             (Ok(ScriptAnswer::NeedsReview), DecisionState::AwaitingReview),
-            (Ok(ScriptAnswer::Deny), DecisionState::Rejected),
+            (Ok(ScriptAnswer::Deny), DecisionState::Quarantined),
             (
                 fault("ext.script_error", false),
                 DecisionState::AwaitingReview,
@@ -742,7 +821,7 @@ async fn a_decide_that_denies_published_files_is_asked_first() {
         )
         .await;
         let d = w.publish(&w.staged(&w.source).await).await;
-        assert_eq!(d.state, DecisionState::Rejected, "{b:?}");
+        assert_eq!(d.state, DecisionState::Quarantined, "{b:?}");
         w.never_served("one", &d).await;
         w.stop().await;
     }
@@ -762,6 +841,51 @@ async fn a_resumed_binary_is_judged() {
         assert_eq!(again.state, DecisionState::Quarantined, "{b:?}");
         w.never_served("one", &again).await;
         w.stop().await;
+    }
+}
+
+/// A binary left `staged`, which the planner takes as there, is published by
+/// the scheduler's sweep.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_left_staged_is_taken_up_by_the_sweep() {
+    for b in backends() {
+        let (reg, clock) = sched::start(b, &["4.5"], r#"policy = ["hosted"]"#, "", None).await;
+        sched::hosted(&reg, "one").await;
+        source_in(&reg, "one").await;
+        sched::quiet(&reg).await;
+        let fake = FakeEngine::new();
+        let (runner, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
+        sched::run_one(&reg, &runner).await;
+        reg.settle().await;
+        let path = binary_path("one", "4.5", "appr", "1.0");
+        let served = reg.get(&path).await;
+        assert_eq!(served.status, StatusCode::OK);
+        let store = reg.state().store.clone();
+        let digest = digest_of(&served.body);
+        let d = store.current_for_digest(digest).await.unwrap()[0].0.clone();
+        // As a crash between the two commits leaves it.
+        {
+            use sqlx::Connection;
+            let mut db = common::writable_db(&reg).await;
+            for sql in [
+                "DELETE FROM membership WHERE decision_id = $1",
+                "UPDATE decisions SET state = 'staged', publish_basis = NULL,
+                    published_required = NULL WHERE id = $1",
+            ] {
+                sqlx::query(sql)
+                    .bind(d.id.to_string())
+                    .execute(&mut db)
+                    .await
+                    .unwrap();
+            }
+            db.close().await.unwrap();
+        }
+        assert_ne!(reg.get(&path).await.status, StatusCode::OK);
+        clock.set(clock.now() + 3_600_000);
+        reg.wait_state(&d.id.to_string(), "published").await;
+        assert_eq!(reg.get(&path).await.body, served.body, "{b:?}");
+        drop(store);
+        reg.stop().await;
     }
 }
 

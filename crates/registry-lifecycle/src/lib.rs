@@ -1465,7 +1465,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             set.clone()
         };
         let set = &rules;
-        let mut required: Vec<String> = if derived {
+        // Failed closed for want of a verdict: every required adapter must
+        // answer before it is released, as for any file (story 3.3 F4).
+        let unavailable = is_unavailable(d);
+        let by_known = derived && !unavailable;
+        let mut required: Vec<String> = if by_known {
             self.known_to(set, &artifact.media_type, verdicts)
         } else {
             required_regs.iter().map(|s| s.name.clone()).collect()
@@ -1474,7 +1478,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             required.sort();
         }
         // None of them answered: it goes on resting on its source alone.
-        if derived
+        if by_known
             && required.is_empty()
             && !required_regs.is_empty()
             && d.state != DecisionState::Scanning
@@ -1650,6 +1654,33 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         rule,
                         adapters,
                         findings,
+                    } if derived => {
+                        // A built binary cannot be replaced by an upload of
+                        // other bytes, and it keeps its file name: it is
+                        // quarantined, so that an exemption, another policy
+                        // or a clear releases it (ruling F741b-2).
+                        let w = self.plan(
+                            &p,
+                            repo,
+                            d,
+                            Transition::Malicious,
+                            None,
+                            Some(RegistryCode::PolicyDeniedFinding.as_str()),
+                            None,
+                            Some(json!({
+                                "rule": rule,
+                                "adapters": adapters,
+                                "findings": ids(&findings),
+                            })),
+                            None,
+                            ob,
+                        )?;
+                        Ok(with(w, extra))
+                    }
+                    Outcome::Deny {
+                        rule,
+                        adapters,
+                        findings,
                     } => {
                         let w = self.plan(
                             &p,
@@ -1734,7 +1765,10 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                             &p,
                             repo,
                             d,
-                            if reject {
+                            if reject && derived {
+                                // As a denial of one (F741b-2).
+                                Transition::Malicious
+                            } else if reject {
                                 Transition::Deny
                             } else {
                                 Transition::NeedsReview
@@ -1897,8 +1931,6 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 // `min_age` or review (review R1). Any outcome but Allow
                 // keeps it quarantined.
                 let was_published = !self.store.memberships_of_decision(d.id).await?.is_empty();
-                let unavailable =
-                    d.reason.as_deref() == Some(RegistryCode::LifecycleScannerUnavailable.as_str());
                 // Fail-closed for want of a verdict: released only once
                 // every required adapter answered, and never by an empty
                 // requirement (no adapter covers the type: INV-6) or an
@@ -1947,7 +1979,12 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 if self.held(d.id).await? {
                     return Ok(moved.then(|| stay(extra)).into_iter().collect());
                 }
-                match self.decide(set, &input, was_published, artifact).await {
+                let outcome = if derived && !was_published {
+                    self.decide_derived(set, &input, artifact).await
+                } else {
+                    self.decide(set, &input, was_published, artifact).await
+                };
+                match outcome {
                     Outcome::Allow { flags } => {
                         self.flag_events(repo, d, artifact, &flags, &mut extra, ob)
                             .await?;
@@ -3027,11 +3064,10 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     ///
     /// Bytes the installation has verdicts on are judged by them first
     /// ([`Self::known_bytes`]), along the outcome × state table (AD-65):
-    /// malicious ones end `quarantined`, denied ones `rejected`, and a
-    /// finding to review or a policy that cannot decide holds them, all in
-    /// this one commit. It is made only while what it was judged by
+    /// malicious and denied ones end `quarantined`, and a finding to review
+    /// or a policy that cannot decide holds them, all in this one commit. It is made only while what it was judged by
     /// (`registry_store::Judged`) is unchanged; else it is judged again, a
-    /// bounded number of times, and then left `staged`.
+    /// bounded number of times, and then left `staged` for the builds' sweep.
     pub async fn publish_derived(&self, repo: &Repository, d: &Decision) -> Result<Decision> {
         let source = d.derived_from.ok_or_else(|| {
             invalid_transition(d.state, Transition::Allow, "the decision is not derived")
@@ -3594,10 +3630,13 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .collect();
         let verdicts = self.gating_verdicts(artifact.digest).await?;
         let known = self.known_to(&set, &artifact.media_type, &verdicts);
-        if d.derived_from.is_some() && !known.is_empty() {
+        let derived = d.derived_from.is_some();
+        if derived {
+            set = set.for_derived();
+        }
+        if derived && !known.is_empty() && !is_unavailable(d) {
             // A derived file is judged by the verdicts there are.
             required = known;
-            set = set.for_derived();
         }
         let was_published = !self.store.memberships_of_decision(d.id).await?.is_empty();
         let glob = |g: &str| self.glob_for(&artifact.repo_type, g);
@@ -3614,7 +3653,12 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             now,
             exemptions: &exemptions,
         };
-        match self.decide(&set, &input, was_published, &artifact).await {
+        let outcome = if derived && !was_published {
+            self.decide_derived(&set, &input, &artifact).await
+        } else {
+            self.decide(&set, &input, was_published, &artifact).await
+        };
+        match outcome {
             Outcome::Deny { findings, .. } | Outcome::Quarantine { findings, .. } => {
                 Err(Error::new(
                     RegistryCode::PolicyExemptionRequired,
@@ -3634,7 +3678,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 )
                 .with_detail(json!({ "reason": "scanner_unavailable", "adapters": missing })))
             }
-            _ if d.derived_from.is_some() => Ok(Some(BASIS_DERIVED.to_owned())),
+            _ if derived => Ok(Some(BASIS_DERIVED.to_owned())),
             _ => Ok((!PolicySet::exempted(&input).is_empty()).then(|| BASIS_EXEMPTION.to_owned())),
         }
     }
@@ -5005,6 +5049,12 @@ fn records_basis(w: &TransitionWrite) -> bool {
     w.to == DecisionState::Published
         && (w.extra.publish_basis.is_some()
             || !matches!(w.from, DecisionState::Published | DecisionState::Yanked))
+}
+
+/// Whether `d` failed closed for want of a verdict.
+fn is_unavailable(d: &Decision) -> bool {
+    d.state == DecisionState::Quarantined
+        && d.reason.as_deref() == Some(RegistryCode::LifecycleScannerUnavailable.as_str())
 }
 
 /// Stamps the required adapters in force on every write that records a

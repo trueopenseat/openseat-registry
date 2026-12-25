@@ -426,6 +426,7 @@ async fn build_sweeps(state: &AppState) {
     }
     apply_build_scope(state).await;
     retry_dead_builds(state).await;
+    resume_staged_binaries(state).await;
     report_build_metrics(state).await;
     state.build_sweeps.fetch_add(1, Ordering::SeqCst);
 }
@@ -788,6 +789,45 @@ async fn judge_derived(state: &AppState) {
         }
         Err(e) => {
             tracing::warn!(error = %e, "judging published binaries by their known verdicts failed")
+        }
+    }
+}
+
+/// How long after a full pass [`resume_staged_binaries`] starts the next.
+pub const RESUME_STAGED_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// Publishes the built binaries a cut-off publication left `staged`, a page
+/// a sweep; what cannot be published is logged at every pass.
+async fn resume_staged_binaries(state: &AppState) {
+    let now = state.clock.now();
+    let (after, not_before) = *state
+        .staged_binaries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if now < not_before {
+        return;
+    }
+    match state.builds.resume_staged(after, 100).await {
+        Ok((n, next)) => {
+            let every = i64::try_from(RESUME_STAGED_EVERY.as_millis()).unwrap_or(i64::MAX);
+            let rest = if next.is_none() {
+                now.saturating_add(every)
+            } else {
+                now
+            };
+            *state
+                .staged_binaries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = (next, rest);
+            if n > 0 {
+                tracing::info!(
+                    resumed = n,
+                    "built binaries left staged were taken up again"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "taking up staged binaries failed");
         }
     }
 }

@@ -972,4 +972,35 @@ pub async fn a_write_holds_only_while_it_is_judged_the_same<S: Store>(s: &S) {
     .await
     .unwrap();
     assert!(!ours(None).await, "judged");
+    // A malicious verdict of an adapter it does not name: judged again.
+    let second = Verdict {
+        adapter: "second".to_owned(),
+        ..verdict(d, "completed")
+    };
+    let clean = Verdict {
+        adapter: "third".to_owned(),
+        verdict: "clean".to_owned(),
+        ..verdict(d, "completed")
+    };
+    s.record_verdict(&clean, &[], Outbox::new(), T0)
+        .await
+        .unwrap();
+    assert!(!ours(None).await, "clean");
+    s.record_verdict(&second, &[], Outbox::new(), T0)
+        .await
+        .unwrap();
+    assert!(ours(None).await, "malicious");
+
+    // What is left staged is listed by age, after the cursor.
+    let mut w = stage_write(&repo, "left", "1.0", digest(183));
+    w.decision.derived_from = Some(source.id);
+    let StageOutcome::Created(left) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
+        panic!("expected a new decision");
+    };
+    let w = stage_write(&repo, "upload", "1.0", digest(184));
+    s.stage(&w, Outbox::new(), T0).await.unwrap();
+    let staged = async |before, after| s.staged_derived(before, after, 10).await.unwrap();
+    assert_eq!(staged(T0, None).await, [], "too young");
+    assert_eq!(staged(T0 + 1, None).await, [(left.clone(), digest(183))]);
+    assert_eq!(staged(T0 + 1, Some(left.id)).await, []);
 }
