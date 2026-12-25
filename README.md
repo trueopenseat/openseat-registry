@@ -204,6 +204,20 @@ through the `RepoType` adapter, a third-party sample type
 (`conformance/extension-kit/sample/`) and a `decide()` sample; the recorded
 API surface (`api-surface.json`) keeps changes within an api additive.
 
+The admin API can replace the script of a type that is built in. The script
+is stored, and every node loads it at its start. If it no longer loads (one
+that nests more than 1000 deep, for example), the node still starts. It
+serves the type with the built-in script, logs an error with the reason, and
+records the built-in script as the one in force (audit event
+`repo_type.loaded`, `source` `bundled`). The stored script is not tried
+again, neither at a later start nor after a rollback. Send it to the admin
+API again once it is mended.
+
+Nesting in a script's text cannot end the server. The values a script makes
+still can: one nested tens of thousands deep that is kept or printed, or one
+very large allocation. Only an installation admin, or whoever writes the
+script files that the configuration names, can supply a script.
+
 ## Workspace
 
 | Crate | Role |
