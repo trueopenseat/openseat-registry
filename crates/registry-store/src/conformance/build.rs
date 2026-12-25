@@ -1529,6 +1529,17 @@ pub async fn plannable_sources_are_paged<S: Store>(s: &S) {
             .unwrap()
             .is_empty()
     );
+    // A source behind more binaries than one look goes through.
+    let past = got.last().copied();
+    for i in 0..505u32 {
+        let file = format!("ubuntu-24.04-x86_64/4.5/bin{i}_1.0.tar.gz");
+        let mut raw = [77u8; 32];
+        raw[..4].copy_from_slice(&i.to_be_bytes());
+        let of = registry_types::Digest::from_bytes(raw);
+        publish_file(s, &r, &format!("bin{i}"), "1.0", Some(&file), of).await;
+    }
+    let far = publish_file(s, &r, "far", "1.0", Some("far_1.0.tar.gz"), digest(215)).await;
+    assert_eq!(page(past, 2).await.unwrap(), [far.id]);
 }
 
 /// Story 6.5: what a plan reads in sets: the files of many versions, with

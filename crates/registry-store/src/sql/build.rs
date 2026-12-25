@@ -411,16 +411,21 @@ async fn edges_of(
     Ok(out)
 }
 
-/// The next sources to plan after one, in the order of their ids. A page
-/// reads on from the last: left to choose, SQLite read every published
-/// decision of the repository, and sorted them, for each page (story 6.5).
-/// So the conditions that have an index are written as none has.
+/// How many decisions [`plannable_sql`] looks at.
+const WINDOW: i64 = 500;
+
+/// The sources to plan among the [`WINDOW`] decisions after `$1`, in the
+/// order of their ids, and that window's size and last id in each row (one
+/// row with no source when there is none). The window is read by the
+/// primary key: asked for the next sources at once, both backends read
+/// every decision of the installation, or sorted all that are published,
+/// for each page (story 6.5).
 pub(crate) fn plannable_sql(of: &[PlannedSources]) -> String {
     let kinds: Vec<String> = of
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            let (ty, dir) = (3 + 2 * i, 4 + 2 * i);
+            let (ty, dir) = (2 + 2 * i, 3 + 2 * i);
             let proxies = if p.all_of_proxies {
                 "r.kind = 'proxy'"
             } else {
@@ -436,12 +441,15 @@ pub(crate) fn plannable_sql(of: &[PlannedSources]) -> String {
         })
         .collect();
     format!(
-        "SELECT d.id AS id FROM decisions d JOIN repositories r ON r.id = d.repo_id
-         WHERE d.id > $1
-            AND CASE WHEN d.current = 1 AND d.state = 'published' THEN 1 ELSE 0 END = 1
-            AND d.derived_from_decision_id IS NULL AND r.state = 'active'
-            AND ({})
-         ORDER BY d.id LIMIT $2",
+        "WITH w AS (SELECT * FROM decisions WHERE id > $1 ORDER BY id LIMIT {WINDOW})
+         SELECT e.n AS n, e.last AS last, f.id AS id
+         FROM (SELECT COUNT(*) AS n, MAX(id) AS last FROM w) AS e
+         LEFT JOIN (
+            SELECT d.id AS id FROM w d JOIN repositories r ON r.id = d.repo_id
+            WHERE d.current = 1 AND d.state = 'published'
+                AND d.derived_from_decision_id IS NULL AND r.state = 'active'
+                AND ({})) AS f ON 1 = 1
+         ORDER BY f.id",
         kinds.join(" OR ")
     )
 }
@@ -2205,14 +2213,31 @@ impl BuildRepo for SqlStore {
         if of.is_empty() {
             return Ok(Vec::new());
         }
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(plannable_sql(of)))
-            .bind(after.map(|a| a.to_string()).unwrap_or_default())
-            .bind(limit);
-        for p in of {
-            q = q.bind(p.repo_type.clone()).bind(p.dir.clone());
+        let sql = plannable_sql(of);
+        let limit = usize::try_from(limit).unwrap_or(0);
+        let mut after = after.map(|a| a.to_string()).unwrap_or_default();
+        let mut out = Vec::new();
+        loop {
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.clone())).bind(after);
+            for p in of {
+                q = q.bind(p.repo_type.clone()).bind(p.dir.clone());
+            }
+            let rows = q.fetch_all(&self.readers).await.map_err(map_error)?;
+            for r in &rows {
+                if get::<Option<String>>(r, "id")?.is_some() && out.len() < limit {
+                    out.push(parsed(r, "id")?);
+                }
+            }
+            // Always one row, for the window itself.
+            let Some(r) = rows.first() else {
+                return Ok(out);
+            };
+            let (n, last): (i64, Option<String>) = (get(r, "n")?, get(r, "last")?);
+            match last {
+                Some(last) if n == WINDOW && out.len() < limit => after = last,
+                _ => return Ok(out),
+            }
         }
-        let rows = q.fetch_all(&self.readers).await.map_err(map_error)?;
-        rows.iter().map(|r| parsed(r, "id")).collect()
     }
 
     async fn published_binaries(&self, target: &str) -> StoreResult<Vec<PublishedBinary>> {

@@ -1047,7 +1047,7 @@ mod tests {
                     dir: String::new(),
                     all_of_proxies: false,
                 }]),
-                &["sqlite_autoindex_decisions_1 (id>?)"][..],
+                &["decisions USING INDEX sqlite_autoindex_decisions_1 (id>?)"][..],
             ),
         ] {
             let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
