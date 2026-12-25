@@ -741,8 +741,8 @@ target before you enable it for users.
 
 **Enable one target.** More than one is not supported yet: planning the
 builds of 20,000 packages on eight targets and three R minors did not end
-within 5 hours, and publications waited up to seconds for its commits. The
-figures are in the release notes, under "Known limitations".
+within 5 hours, and a publication waits while it commits, which took up to
+4.7 s. The figures are in the release notes, under "Known limitations".
 
 ```toml
 [build]
