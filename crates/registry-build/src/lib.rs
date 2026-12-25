@@ -2214,8 +2214,8 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// `build.examine` job each ([`Self::examine`]), at most
     /// [`MAX_EXAMINED_PER_SWEEP`] waiting at once. Nothing is stamped here:
     /// a key is examined once a comparison says so, and asked for again
-    /// after `retry_after` when its job ended without one, and a day after
-    /// one ([`requirements::to_examine`]). A key of a
+    /// after `retry_after` when its job went dead, and a day after it ended
+    /// otherwise ([`requirements::to_examine`]). A key of a
     /// target or R minor not built now is left for when it is built again.
     async fn examine_failed(
         &self,
@@ -2271,7 +2271,8 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// a repository is enough: they see the same closure. A key that no
     /// plan met (no repository wants it, one is read-only, a dependency is
     /// yanked) was not compared and is not stamped: it is asked for again
-    /// (follow-up review N2).
+    /// (follow-up review N2). The comparison acts on what it reopens only
+    /// ([`Self::only_reopened`]).
     pub async fn examine(&self, job: &Job) -> Result<Outbox> {
         let mut ob = Outbox::new();
         let key = job.payload["cache_key"].as_str().unwrap_or_default();
@@ -2335,12 +2336,80 @@ impl<S: Store + Send + Sync> Builds<S> {
             let reopened = planned.builds.iter().any(
                 |w| matches!(w, BuildWrite::Reopen { cache_key, .. } if *cache_key == k.cache_key),
             );
-            ob.extend(planned);
+            ob.extend(self.only_reopened(planned).await?);
             if reopened {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// What a comparison keeps of a plan of its key's closure. Nobody asked
+    /// for a build by it, and it comes back every day for every failed key,
+    /// so it changes no other build (re-check B2): the watches stay, and
+    /// the builds reopened, each with its job and wait.
+    ///
+    /// Of the builds a reopened one waits for, those are kept that nothing
+    /// else brings on: one never planned, and one dead that is not to be
+    /// retried (blocked, or cancelled, or its inputs were not published).
+    /// One queued keeps its band; one dead for infrastructure keeps to its
+    /// own retries (`scheduling.retry`), and the reopened build, blocked by
+    /// it, is planned again with them. A build of the scope pass's backlog
+    /// is reopened in that band, so the daily budget holds it back still.
+    async fn only_reopened(&self, mut planned: Outbox) -> Result<Outbox> {
+        let mut reopened: HashMap<String, i64> = HashMap::new();
+        for w in &planned.builds {
+            if let BuildWrite::Reopen { cache_key, job, .. } = w {
+                let last = self.store.job_by_key(kind::BUILD, cache_key).await?;
+                let backlog = last.is_some_and(|j| j.priority == priority::BUILD_BACKLOG);
+                let floor = if backlog {
+                    priority::BUILD_BACKLOG
+                } else {
+                    i64::MIN
+                };
+                reopened.insert(cache_key.clone(), job.priority.max(floor));
+            }
+        }
+        // The band of each build kept.
+        let mut kept = reopened.clone();
+        for w in &planned.builds {
+            let BuildWrite::Wait {
+                cache_key, deps, ..
+            } = w
+            else {
+                continue;
+            };
+            let Some(band) = reopened.get(cache_key) else {
+                continue;
+            };
+            for d in deps.iter().filter(|d| !reopened.contains_key(&d.cache_key)) {
+                let now = self.store.job_by_key(kind::BUILD, &d.cache_key).await?;
+                if now.as_ref().is_none_or(failure::only_planned) {
+                    // One dead keeps its band as well.
+                    let own = now
+                        .map(|j| j.priority)
+                        .filter(|p| *p != priority::BUILD_CANCELLED);
+                    let band = own.map_or(*band, |p| p.max(*band));
+                    let e = kept.entry(d.cache_key.clone()).or_insert(band);
+                    *e = band.min(*e);
+                }
+            }
+        }
+        planned
+            .jobs
+            .retain(|j| j.kind != kind::BUILD || kept.contains_key(&j.idempotency_key));
+        for j in planned.jobs.iter_mut().filter(|j| j.kind == kind::BUILD) {
+            j.priority = kept[&j.idempotency_key];
+        }
+        planned.builds.retain_mut(|w| match w {
+            BuildWrite::Wait { cache_key, .. } => kept.contains_key(cache_key),
+            BuildWrite::Reopen { cache_key, job, .. } => {
+                job.priority = kept[cache_key];
+                true
+            }
+            _ => true,
+        });
+        Ok(planned)
     }
 
     /// Whether the configuration builds `r_minor` on `target`.

@@ -584,10 +584,10 @@ needs something else, after an upgrade that ships other rules, and, for
 builds failed under a release that sent the package's own requirements only,
 after the upgrade. Each failed build is compared by an internal job
 (`build.examine`) that the sweep queues, at most 100 waiting at a time
-(`build.failures_examined`). A job that went dead, or that found nothing to
-compare (no repository wants the build now, or a dependency is yanked), is
-queued again after `retry_after`. A build that was compared is compared
-again once a day: that repairs what a node of an earlier release missed, as
+(`build.failures_examined`). A job that went dead is queued again after
+`retry_after`. Every failed build is compared again once a day, also one
+that could not be compared (no repository wants it now, or a dependency is
+yanked): that repairs what a node of an earlier release missed, as
 when it handled a dependency's new version after a rollback. Nodes of an
 earlier release do not take these jobs, so in a rolling upgrade failed
 builds are compared by the upgraded nodes, and the last ones after every
@@ -595,7 +595,11 @@ node is upgraded. A build of a target or R minor not
 configured now is compared when it is configured again. A failure that stays
 keeps its triage note. Built binaries are never built again for this.
 
-Reopened builds run at the priority of what wants them: `max_concurrent`
+A comparison changes no other build. What a reopened build waits for keeps
+its own priority, and one that died for infrastructure its own retries.
+
+Reopened builds run at the priority of what wants them (one that a new
+target, R minor or image had queued as backlog stays backlog): `max_concurrent`
 holds for all of them, `daily_cpu_hours` holds back the ranked ones only
 (hosted and on-demand builds go on past it and count in it).
 

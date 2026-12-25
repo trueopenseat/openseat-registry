@@ -51,10 +51,11 @@ const EXAMINE_AGAIN_MS: Millis = 86_400_000;
 /// Which of the `failed` keys the sweep asks to have compared now, at most
 /// `max` waiting at once (those queued or running count). `asked` holds the
 /// last `build.examine` job of each key. First the failures never asked for
-/// under `stamp`; then those whose job ended without a comparison (it went
-/// dead, its node does not build the target, or no plan met the key) at
-/// least `retry` ago; then those compared a day ago; the longest ago first.
-/// None holds the page, and none is given up.
+/// under `stamp`; then those whose job went dead at least `retry` ago, and
+/// those whose job ended a day ago, whether it compared the key or no plan
+/// met it (re-check R1: a key that can never be planned costs one job a day
+/// then, not one each `retry`), the longest ago first of both. None holds
+/// the page, and none is given up.
 pub(crate) fn to_examine<'a>(
     failed: &[&'a BuildSubject],
     asked: &[BuildExamination],
@@ -66,7 +67,7 @@ pub(crate) fn to_examine<'a>(
     let asked: HashMap<&str, &BuildExamination> =
         asked.iter().map(|a| (a.cache_key.as_str(), a)).collect();
     let mut waiting = 0;
-    let mut due: Vec<(bool, Millis, &BuildSubject)> = Vec::new();
+    let mut due: Vec<(Millis, &BuildSubject)> = Vec::new();
     for s in failed {
         let known = examined(s, stamp);
         let a = asked.get(s.cache_key.as_str());
@@ -84,18 +85,19 @@ pub(crate) fn to_examine<'a>(
             .filter(|a| a.stamp == stamp)
             .map(|a| a.finished_at.unwrap_or(0))
             .filter(|ended| *ended >= failed_at);
+        let dead = a.is_some_and(|a| a.state == JobState::Dead);
         let (since, wait) = match (known, ended) {
             (false, None) => (0, 0),
-            (false, Some(ended)) => (ended, retry),
-            (true, ended) => (ended.unwrap_or(failed_at), EXAMINE_AGAIN_MS),
+            (false, Some(ended)) if dead => (ended, retry),
+            (_, ended) => (ended.unwrap_or(failed_at), EXAMINE_AGAIN_MS),
         };
         if since.saturating_add(wait) <= now {
-            due.push((known, since, s));
+            due.push((since, s));
         }
     }
-    due.sort_by_key(|(known, since, _)| (*known, *since));
+    due.sort_by_key(|(since, _)| *since);
     due.truncate(max.saturating_sub(waiting));
-    due.into_iter().map(|(_, _, s)| s).collect()
+    due.into_iter().map(|(_, s)| s).collect()
 }
 
 /// How many re-plans of one blocked build back off ([`replan_due`]); from
@@ -251,8 +253,9 @@ mod tests {
         }
     }
 
-    /// F519: what waits counts against the bound; one that ended without a
-    /// comparison comes back after the interval, behind the new ones.
+    /// F519: what waits counts against the bound; one whose job went dead
+    /// comes back after the interval, one whose job ended a day later
+    /// (re-check R1), behind the new ones.
     #[test]
     fn examinations_are_bounded_and_none_holds_the_page() {
         let failed = Some(BuildState::Failed);
@@ -284,14 +287,16 @@ mod tests {
         };
         // k4 failed anew since; k5 was never asked for, k6 under other rules.
         assert_eq!(pick(400, 100), ["k4", "k5", "k6"]);
-        assert_eq!(pick(1_200, 100), ["k4", "k5", "k6", "k2"]);
-        assert_eq!(pick(5_000, 100), ["k4", "k5", "k6", "k2", "k0"]);
+        assert_eq!(pick(1_299, 100), ["k4", "k5", "k6"]);
+        assert_eq!(pick(1_300, 100), ["k4", "k5", "k6", "k0"], "dead");
+        let day = EXAMINE_AGAIN_MS;
+        assert_eq!(pick(day + 199, 100), ["k4", "k5", "k6", "k0"]);
+        assert_eq!(pick(day + 200, 100), ["k4", "k5", "k6", "k2", "k0"]);
         assert_eq!(pick(5_000, 3), ["k4", "k5"], "one is waiting");
         assert!(pick(5_000, 1).is_empty());
         // Follow-up review N1: compared, a key is compared again a day
-        // after, behind every other; with no job of its own, a day after it
-        // failed.
-        let day = EXAMINE_AGAIN_MS;
+        // after; with no job of its own, a day after it failed. Keys never
+        // compared do not go before it (re-check R1).
         let mut all = all.clone();
         for i in [2, 5] {
             all[i].key_failure = Some(json!({ (SYSREQS_EXAMINED): "2:now" }));
@@ -302,8 +307,8 @@ mod tests {
             due.iter().map(|s| s.cache_key.as_str()).collect()
         };
         assert_eq!(pick(day + 99), ["k4", "k6", "k0"]);
-        assert_eq!(pick(day + 100), ["k4", "k6", "k0", "k5"]);
-        assert_eq!(pick(day + 200), ["k4", "k6", "k0", "k5", "k2"]);
+        assert_eq!(pick(day + 100), ["k4", "k6", "k5", "k0"]);
+        assert_eq!(pick(day + 200), ["k4", "k6", "k5", "k2", "k0"]);
     }
 
     /// F519, follow-up review N3: the re-plans of a blocked build back off to

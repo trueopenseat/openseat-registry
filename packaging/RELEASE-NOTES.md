@@ -84,9 +84,10 @@
   cannot take the comparisons of this one; what they still plan the old way
   fails and is compared afterwards. So the repair ends some time after the
   last of them is gone, once the failed builds left were compared and built.
-  A comparison whose job went dead, or that found nothing to compare, is
-  asked for again after `retry_after`; every failed build is compared again
-  once a day. So what a node of the earlier release handles after a rollback
+  A comparison whose job went dead is asked for again after `retry_after`;
+  every failed build is compared again once a day, also one that could not
+  be compared before (its repository was read-only, or a dependency yanked).
+  A comparison changes no build but the ones it reopens. So what a node of the earlier release handles after a rollback
   is repaired within a day of the next upgrade.
   Binaries already built are sound and
   are not built again; the provenance of one built before this release lists

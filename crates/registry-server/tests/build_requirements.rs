@@ -1015,7 +1015,8 @@ async fn examinations_are_bounded_and_dead_ones_come_back() {
         }
         assert!(asked(&other).await.0.is_empty(), "each once");
         // Follow-up review N2: no plan met them, so none counts as
-        // compared: they are asked for again after `retry_after`.
+        // compared. Their jobs ended, not dead: they are asked for again a
+        // day later, not after `retry_after` (re-check R1).
         let all = store.build_subjects(None).await.unwrap();
         let stamped = |s: &registry_store::BuildSubject| {
             s.key_failure.as_ref().unwrap()[SYSREQS_EXAMINED].is_string()
@@ -1023,6 +1024,8 @@ async fn examinations_are_bounded_and_dead_ones_come_back() {
         assert!(!all.iter().any(stamped));
         reg.state().builds.set_own_requirements_only(true);
         reg_clock.set(reg_clock.now() + 2 * 3_600_000);
+        assert!(asked(&other).await.0.is_empty(), "within the day");
+        reg_clock.set(reg_clock.now() + 23 * 3_600_000);
         assert_eq!(asked(&other).await.0.len(), 100);
         reg.stop().await;
     }
@@ -1084,7 +1087,7 @@ async fn a_failure_no_plan_met_is_not_taken_as_compared() {
                 "{b:?} yanked: {yanked}: nothing was compared"
             );
             block(false).await;
-            clock.set(clock.now() + 2 * 3_600_000);
+            clock.set(clock.now() + 25 * 3_600_000);
             run_until_built(&reg, &runner, &["mid"]).await;
             drop(store);
             reg.stop().await;
@@ -1125,6 +1128,228 @@ async fn a_new_requirement_an_old_node_handled_is_found_within_a_day() {
         clock.set(clock.now() + 25 * 3_600_000);
         run_until_built(&reg, &runner, &["needy"]).await;
         drop(store);
+        reg.stop().await;
+    }
+}
+
+/// The build job of `package` `version`.
+async fn build_of(reg: &Reg, package: &str, version: &str) -> registry_store::Job {
+    let st = reg.state();
+    let mut jobs = st
+        .store
+        .list_jobs(None, Some("build"), None, 100)
+        .await
+        .unwrap();
+    jobs.retain(|j| {
+        let s = &j.payload["source"];
+        s["package"] == package && s["version"] == version
+    });
+    assert_eq!(jobs.len(), 1, "{package} {version}: {jobs:#?}");
+    jobs.remove(0)
+}
+
+async fn sql(reg: &Reg, sql: &'static str, key: &str) {
+    use sqlx::Connection;
+    let mut db = common::writable_db(reg).await;
+    sqlx::query(sql)
+        .bind(key.to_owned())
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+}
+
+const TO_BACKLOG: &str =
+    "UPDATE jobs SET priority = 63 WHERE kind = 'build' AND idempotency_key = $1";
+
+/// The build of `package` 2.0 dies as one whose runner is killed does.
+async fn dies(reg: &Reg, package: &str) {
+    let st = reg.state();
+    let id = build_of(reg, package, "2.0").await;
+    let q = registry_store::LeaseQuery {
+        kinds: vec!["build".into()],
+        capabilities: id.capabilities_required.clone(),
+        max: 1,
+        holder: "test".into(),
+        ttl: 600_000,
+        pools: None,
+        cap: None,
+    };
+    let j = st
+        .store
+        .lease_jobs(&q, st.clock.now())
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(j.id, id.id);
+    let now = st.clock.now();
+    st.store
+        .kill_job(j.id, j.fencing, "oom", now)
+        .await
+        .unwrap();
+}
+
+/// `needy` 1.0, which imports `dep`, failed for want of libuv, and `dep` 2.0
+/// (which names `needs`, and imports `low` 2.0) was published by a node of
+/// the earlier release: planned, not built, and nothing compared.
+async fn needy_and_a_new_dep(
+    b: common::Backend,
+    needs: &str,
+) -> (Reg, std::sync::Arc<Runner>, tempfile::TempDir) {
+    let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+    reg.state().builds.set_own_requirements_only(true);
+    hosted(&reg, REPO).await;
+    let fake = FakeEngine::new().needs("needy", &["libuv1-dev"]);
+    let (runner, work) = sched::runner(&reg, &fake, &["4.5"]).await;
+    publish(&reg, REPO, "low", "1.0", "").await;
+    publish(&reg, REPO, "dep", "1.0", "Imports: low\n").await;
+    wait_builds(&reg, 60, |j| j.len() == 2).await;
+    run_until_built(&reg, &runner, &["low", "dep"]).await;
+    publish(&reg, REPO, "needy", "1.0", "Imports: dep\n").await;
+    wait_builds(&reg, 60, |j| j.len() == 3).await;
+    run_all(&reg, &runner).await;
+    assert_eq!(key(&reg, "needy").await.unwrap().state, BuildState::Failed);
+    publish(&reg, REPO, "low", "2.0", "").await;
+    quiet(&reg).await;
+    let extra = format!("Imports: low\n{needs}");
+    publish(&reg, REPO, "dep", "2.0", &extra).await;
+    wait_builds(&reg, 60, |j| j.len() == 5).await;
+    quiet(&reg).await;
+    (reg, runner, work)
+}
+
+/// The daily comparison of `needy`, by a node of this release.
+async fn compare_needy(reg: &Reg) -> Outbox {
+    let k = key(reg, "needy").await.unwrap();
+    let files = reg.files(REPO, "needy").await;
+    let mut job = replan_job(reg, files[0]["id"].as_str().unwrap()).await;
+    job.payload = json!({ "cache_key": k.cache_key });
+    let ob = node(reg).examine(&job).await.unwrap();
+    commit(reg, ob.clone()).await;
+    ob
+}
+
+/// Re-check B2: a comparison that leaves its key failed changes no other
+/// build. One waiting in the scope pass's band stays in it (the daily
+/// budget holds that back), and one dead for infrastructure keeps to its
+/// own retries, however many failed packages install it. The dependencies
+/// are still watched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comparison_changes_no_other_build() {
+    for b in backends() {
+        let (reg, _runner, _work) = needy_and_a_new_dep(b, "").await;
+        let failed = key(&reg, "needy").await.unwrap();
+        let dep = build_of(&reg, "dep", "2.0").await;
+        sql(&reg, TO_BACKLOG, &dep.idempotency_key).await;
+        let low = build_of(&reg, "low", "2.0").await;
+        let dep = build_of(&reg, "dep", "2.0").await;
+        assert_eq!(
+            (dep.priority, dep.state),
+            (63, registry_types::JobState::Queued)
+        );
+        let ob = compare_needy(&reg).await;
+        assert_eq!(build_of(&reg, "dep", "2.0").await, dep, "{b:?}: its band");
+        assert_eq!(build_of(&reg, "low", "2.0").await, low, "{b:?}");
+        assert!(ob.jobs.iter().all(|j| j.kind != "build"), "{ob:#?}");
+        let watched = |p: &str| {
+            let on = |w: &BuildWrite| matches!(w, BuildWrite::WatchSince { package, .. } if package == p);
+            ob.builds.iter().any(on)
+        };
+        assert!(watched("dep") && watched("low"), "{ob:#?}");
+
+        dies(&reg, "low").await;
+        let low = build_of(&reg, "low", "2.0").await;
+        assert_eq!(low.state, registry_types::JobState::Dead);
+        compare_needy(&reg).await;
+        assert_eq!(
+            build_of(&reg, "low", "2.0").await,
+            low,
+            "{b:?}: its retries"
+        );
+        let now = key(&reg, "needy").await.unwrap();
+        assert_eq!(
+            (now.state, now.updated_at),
+            (failed.state, failed.updated_at)
+        );
+        reg.stop().await;
+    }
+}
+
+/// Re-check B2, the reopening: the build a comparison reopens waits for its
+/// dependencies as they are. One that waits in the backlog's band is not
+/// raised; one dead for infrastructure is left to its own retries; what is
+/// blocked by a build that goes on, or was never planned, is planned. What
+/// failed in the backlog's band is built again in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopened_build_does_not_push_what_it_waits_for() {
+    use registry_types::JobState::{Dead, Queued};
+    for b in backends() {
+        let needs = "SystemRequirements: libuv\n";
+        // Queued in the backlog, and `needy` itself a build of it.
+        let (reg, runner, _work) = needy_and_a_new_dep(b, needs).await;
+        for (p, v) in [("low", "2.0"), ("dep", "2.0"), ("needy", "1.0")] {
+            let k = build_of(&reg, p, v).await.idempotency_key;
+            sql(&reg, TO_BACKLOG, &k).await;
+        }
+        let low = build_of(&reg, "low", "2.0").await;
+        compare_needy(&reg).await;
+        assert_eq!(build_of(&reg, "low", "2.0").await, low, "{b:?}");
+        assert_eq!(build_of(&reg, "dep", "2.0").await.priority, 63, "{b:?}");
+        let needy = build_of(&reg, "needy", "1.0").await;
+        assert_eq!((needy.state, needy.priority), (Queued, 63), "{b:?}");
+        run_until_built(&reg, &runner, &["needy"]).await;
+        reg.stop().await;
+
+        // Dead for infrastructure: not queued by this; `needy` is blocked by
+        // it, and goes on after its retry.
+        let (reg, _runner, _work) = needy_and_a_new_dep(b, needs).await;
+        dies(&reg, "low").await;
+        let low = build_of(&reg, "low", "2.0").await;
+        assert_eq!(build_of(&reg, "dep", "2.0").await.state, Dead, "blocked");
+        compare_needy(&reg).await;
+        assert!(key(&reg, "needy").await.is_none(), "{b:?}: reopened");
+        assert_eq!(
+            build_of(&reg, "low", "2.0").await,
+            low,
+            "{b:?}: its retries"
+        );
+        let needy = build_of(&reg, "needy", "1.0").await;
+        assert_eq!(needy.state, Dead, "{b:?}: {needy:?}");
+        assert!(needy.last_error.unwrap().starts_with("build.blocked_by"));
+        reg.stop().await;
+
+        // Retried by its own sweep: `dep`, blocked by it, is planned again
+        // with `needy`.
+        let (reg, runner, _work) = needy_and_a_new_dep(b, needs).await;
+        dies(&reg, "low").await;
+        let low = build_of(&reg, "low", "2.0").await;
+        let st = reg.state();
+        let (at, now) = (low.finished_at.unwrap(), st.clock.now());
+        assert!(st.store.retry_dead_build(low.id, at, now).await.unwrap());
+        compare_needy(&reg).await;
+        for (p, v) in [("dep", "2.0"), ("needy", "1.0")] {
+            assert_eq!(build_of(&reg, p, v).await.state, Queued, "{b:?} {p}");
+        }
+        let needy = build_of(&reg, "needy", "1.0").await;
+        assert_eq!(needy.priority, priority::BUILD, "the band of what wants it");
+        drop(st);
+        run_until_built(&reg, &runner, &["needy"]).await;
+        reg.stop().await;
+
+        // Never planned.
+        let (reg, runner, _work) = needy_and_a_new_dep(b, needs).await;
+        let k = build_of(&reg, "dep", "2.0").await.idempotency_key;
+        sql(&reg, "DELETE FROM build_waits WHERE cache_key = $1", &k).await;
+        sql(&reg, "DELETE FROM build_subjects WHERE cache_key = $1", &k).await;
+        sql(
+            &reg,
+            "DELETE FROM jobs WHERE kind = 'build' AND idempotency_key = $1",
+            &k,
+        )
+        .await;
+        compare_needy(&reg).await;
+        assert_eq!(build_of(&reg, "dep", "2.0").await.state, Queued, "{b:?}");
+        run_until_built(&reg, &runner, &["needy"]).await;
         reg.stop().await;
     }
 }
