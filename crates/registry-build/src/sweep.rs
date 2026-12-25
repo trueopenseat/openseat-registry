@@ -307,7 +307,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                         wants.retain(|(target, _), _| !full.contains(target));
                         if !wants.is_empty() {
                             plans += 1;
-                            match self.plan_wants(&repo, &d, &a, &wants, None).await {
+                            match self.plan_wants(&repo, &d, &a, wants, (None, 0)).await {
                                 Ok(mut o) => {
                                     // Tomorrow's walk looks again: nothing
                                     // to be told of meanwhile.

@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::sync::Mutex;
 
 /// A host with `echo`, `fail`, `charge` and `big`.
 struct TestHost;
@@ -398,21 +399,45 @@ fn a_runaway_that_started_late_is_still_stopped() {
     }
 }
 
+/// What is logged.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The system creates no thread (a process limit, no memory for the
 /// stack): the machine's fault, not the script's. A stack larger than any
 /// address space is refused at once and uses up nothing.
 #[test]
 fn a_thread_the_system_refuses_is_a_busy_machine_not_a_script_error() {
     let pool = Pool::new(1);
-    let out = on_thread_after(
-        &pool,
-        &limits(),
-        TestHost,
-        START_WAIT,
-        1 << 60,
-        || (),
-        |_| Ok(()),
-    );
+    let log = Log::default();
+    let to = log.clone();
+    let logs = tracing_subscriber::fmt()
+        .with_writer(move || to.clone())
+        .finish();
+    let out = tracing::subscriber::with_default(logs, || {
+        on_thread_after(
+            &pool,
+            &limits(),
+            TestHost,
+            START_WAIT,
+            1 << 60,
+            || (),
+            |_| Ok(()),
+        )
+    });
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("could not start a Starlark"), "{log}");
     assert!(
         matches!(&out.result, Err(Failure::Busy(m)) if m.contains("could not start")),
         "{:?}",
@@ -488,3 +513,5 @@ fn a_declared_integer_is_read_without_running_the_script() {
         );
     }
 }
+
+mod nesting;

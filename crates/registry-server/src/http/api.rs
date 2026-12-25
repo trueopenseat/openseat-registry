@@ -255,9 +255,22 @@ pub(super) async fn decision_json(
     });
     // A built binary's provenance (build-job.yaml `Provenance`).
     if d.derived_from.is_some()
-        && let Some(p) = state.builds.provenance(a.digest).await?
+        && let Some(p) = state
+            .builds
+            .provenance(d.repo_id, &a.filename, a.digest)
+            .await?
     {
         v["provenance"] = p;
+    }
+    // Story 6.5: why a source of a Bioconductor release is not built.
+    if d.derived_from.is_none() && d.state == registry_types::DecisionState::Published {
+        let missing = state.builds.missing_dependencies(d.repo_id, d.id).await?;
+        if !missing.is_empty() {
+            v["not_built"] = json!({
+                "reason": registry_build::coverage::NOT_IN_REPOSITORY,
+                "missing": missing,
+            });
+        }
     }
     // E06 story 6.4: an imported binary names the source it came from.
     if a.filename.contains("/imported/") {

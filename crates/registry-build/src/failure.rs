@@ -219,14 +219,28 @@ pub fn failure_of(s: &BuildSubject) -> Option<Failure> {
     })
 }
 
+/// What one version of a package replaces another for: its target, R
+/// minor and home. Two Bioconductor releases hold their own versions of a
+/// package, and neither supersedes the other's (story 6.5).
+type BuiltFor<'a> = (&'a str, &'a str, &'a str, Option<&'a str>);
+
+fn built_for(s: &BuildSubject) -> BuiltFor<'_> {
+    (
+        &s.package,
+        &s.target,
+        &s.r_minor,
+        crate::home::release_of(&s.cache_key),
+    )
+}
+
 /// The cache keys of the subjects a newer version of the same package
 /// supersedes on their target and R minor (by R's version order). The
 /// failure shares count each package's newest version only, as the
 /// coverage report does (story 6.3 review).
 pub fn superseded(subjects: &[BuildSubject]) -> HashSet<&str> {
-    let mut newest: BTreeMap<(&str, &str, &str), &str> = BTreeMap::new();
+    let mut newest: BTreeMap<BuiltFor<'_>, &str> = BTreeMap::new();
     for s in subjects {
-        let at = (s.package.as_str(), s.target.as_str(), s.r_minor.as_str());
+        let at = built_for(s);
         let newer = newest
             .get(&at)
             .is_none_or(|v| compare_r_versions(&s.version, v).is_gt());
@@ -237,7 +251,7 @@ pub fn superseded(subjects: &[BuildSubject]) -> HashSet<&str> {
     subjects
         .iter()
         .filter(|s| {
-            let at = (s.package.as_str(), s.target.as_str(), s.r_minor.as_str());
+            let at = built_for(s);
             newest
                 .get(&at)
                 .is_some_and(|v| compare_r_versions(&s.version, v).is_lt())
@@ -492,6 +506,17 @@ mod tests {
         // Story 6.3 review F428: the failure left out is counted apart.
         assert_eq!(st.superseded, 1);
         assert_eq!(st.to_json()["superseded"], 1);
+
+        // Story 6.5: each Bioconductor release holds its own version.
+        let key = |release: &str| format!("build:aa:4.5:u:x:i:-{release}");
+        for (newer, superseded) in [("", false), (":bioc-3.22", false), (":bioc-3.21", true)] {
+            let mut old = failed_key(&key(":bioc-3.21"), "compile");
+            let mut new = subject(&key(newer));
+            (old.version, new.version) = ("1.0".into(), "1.1".into());
+            new.package.clone_from(&old.package);
+            let f = failures(&[old, new], &[]);
+            assert_eq!(f[0].superseded, superseded, "{newer}");
+        }
     }
 
     /// A triage counts for the failure it was made on only: the same job

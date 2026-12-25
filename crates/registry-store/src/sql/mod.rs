@@ -886,8 +886,10 @@ pub(crate) async fn write_outbox(
     for job in others {
         jobs::enqueue(tx, job, now).await?;
     }
-    let new = jobs::enqueue_builds(tx, &builds, now).await?;
-    build::apply(tx, &outbox.builds, &new, now).await?;
+    // Boxed: most outboxes write neither, and every writer's future would
+    // hold the state of both.
+    let new = Box::pin(jobs::enqueue_builds(tx, &builds, now)).await?;
+    Box::pin(build::apply(tx, &outbox.builds, &new, now)).await?;
     Ok(seqs)
 }
 
@@ -1004,7 +1006,7 @@ mod tests {
             }
         }
         let chosen = [
-            ("build.rs", 9),
+            ("build.rs", 11),
             ("imports.rs", 1),
             ("jobs.rs", 1),
             ("lifecycle.rs", 14),
@@ -1018,8 +1020,9 @@ mod tests {
         );
     }
 
-    /// Story 6.5: what a build plan asks for each file, and the scheduler
-    /// on each tick, is served by an index whatever the store holds.
+    /// Story 6.5: what a build plan asks for each file, the scheduler on
+    /// each tick, and the scope pass for each page is served by an index
+    /// whatever the store holds.
     /// Neither may read all decisions of a repository, or all jobs.
     #[tokio::test]
     async fn frequent_queries_have_their_index() {
@@ -1033,6 +1036,15 @@ mod tests {
                 &["decisions_file_claim", "decisions_repo_state"][..],
             ),
             (jobs::expired_sql(), &["jobs_reap"][..]),
+            // The primary key, from the last id on.
+            (
+                build::plannable_sql(&[crate::PlannedSources {
+                    repo_type: "cran".to_owned(),
+                    dir: String::new(),
+                    all_of_proxies: false,
+                }]),
+                &["sqlite_autoindex_decisions_1 (id>?)"][..],
+            ),
         ] {
             let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "EXPLAIN QUERY PLAN {}",

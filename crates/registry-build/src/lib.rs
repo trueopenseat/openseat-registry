@@ -34,6 +34,7 @@
 pub mod coverage;
 pub mod deps;
 pub mod failure;
+pub mod home;
 pub mod import;
 pub mod key;
 pub mod releases;
@@ -62,6 +63,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+pub use home::{BIOCONDUCTOR, Family, Home};
 pub use releases::Releases;
 pub use target::{Image, Target};
 
@@ -209,6 +211,15 @@ pub struct BuildConfig {
     /// Story 6.4 (code review 6.4): how long an import source may send no
     /// byte of a file before the file is given up for this run.
     pub import_stall: std::time::Duration,
+    /// Story 6.5 crit 2 (R11): whether the software trees of Bioconductor
+    /// release repositories are built. Off by default until a node can tell
+    /// that no older one runs beside it (story 6.7's fleet floor): an older
+    /// one renders a release's listing without its binaries.
+    pub bioconductor: bool,
+    /// The most on-demand requests a day that a Bioconductor proxy's
+    /// published sources make ([`Builds::admit`]); not configurable, as
+    /// the `cran` proxies' ([`registry_repo::MAX_DEMAND_KEYS_PER_DAY`]).
+    pub proxy_requests_per_day: u32,
 }
 
 impl Default for BuildConfig {
@@ -232,6 +243,8 @@ impl Default for BuildConfig {
             coverage: None,
             import_max: import::IMPORT_MAX,
             import_stall: import::IMPORT_STALL,
+            bioconductor: false,
+            proxy_requests_per_day: registry_repo::MAX_DEMAND_KEYS_PER_DAY,
         }
     }
 }
@@ -266,14 +279,10 @@ pub struct TargetMetrics {
 }
 
 /// Whether binaries are built into `repo`: an active hosted or proxy
-/// `cran` repository (proxies from story 6.2: on demand and ranked).
+/// repository of type `cran` (proxies from story 6.2: on demand and
+/// ranked) or `bioconductor` (story 6.5).
 pub fn hosts_builds(repo: &Repository) -> bool {
-    takes_builds(repo) && repo.state == RepoState::Active
-}
-
-/// Whether `repo` is one binaries are built into while it is active.
-fn takes_builds(repo: &Repository) -> bool {
-    matches!(repo.kind, RepoKind::Hosted | RepoKind::Proxy) && repo.repo_type == CRAN
+    Home::of(repo).is_some() && repo.state == RepoState::Active
 }
 
 /// What an update of a repository writes for its builds (story 6.5, ruling
@@ -282,8 +291,13 @@ fn takes_builds(repo: &Repository) -> bool {
 /// skipped them while it was not active. Nothing for any other update.
 pub fn on_repository_update(before: &Repository, after: &Repository) -> Outbox {
     let mut ob = Outbox::new();
-    if before.state != RepoState::Active && hosts_builds(after) {
-        ob.build(BuildWrite::RestartScope);
+    if let Some(home) = Home::of(after)
+        && before.state != RepoState::Active
+        && after.state == RepoState::Active
+    {
+        ob.build(BuildWrite::RestartScope {
+            needs: home.family().needs(),
+        });
     }
     ob
 }
@@ -307,19 +321,34 @@ const STAGED_FOR_MS: registry_types::Millis = 300_000;
 /// repository is still not active.
 pub fn plan_on_publish(cfg: &BuildConfig, repo: &Repository, d: &Decision) -> Outbox {
     let mut ob = Outbox::new();
-    let source = !d.filename.contains('/') && d.filename == source_filename(&d.package, &d.version);
-    if !source || d.derived_from.is_some() || repo.repo_type != CRAN {
+    // A source that is not built itself (a release's data package) is
+    // planned too: packages may wait for it, or be built with it.
+    let source = |h: &Home| h.is_source(&d.package, &d.version, &d.filename);
+    let Some(home) = Home::of(repo).filter(source) else {
+        return ob;
+    };
+    if d.derived_from.is_some() {
         return ob;
     }
-    if d.state == DecisionState::Quarantined || (cfg.builds() && hosts_builds(repo)) {
+    let family = home.family();
+    if d.state == DecisionState::Quarantined || (cfg.builds_for(family) && hosts_builds(repo)) {
         ob.job(build_plan_job(repo.id, d.id));
-    } else if takes_builds(repo) {
+    } else {
         ob.build(BuildWrite::PlanIfScoped {
             repo: repo.id,
             decision: d.id,
+            needs: family.needs(),
         });
     }
     ob
+}
+
+/// The tier of the builds of a Bioconductor release repository (story 6.5).
+fn release_tier(kind: RepoKind) -> Tier {
+    match kind {
+        RepoKind::Hosted => Tier::Hosted,
+        _ => Tier::OnDemand,
+    }
 }
 
 /// The `build.demand` job of a binary demand record (E05), when the
@@ -333,7 +362,12 @@ pub fn demand_job_for(
     day: &str,
 ) -> Option<NewJob> {
     let (target, minor) = (wanted.get("target")?, wanted.get("r_minor")?);
-    (hosts_builds(repo) && cfg.in_scope(target, minor, Some(Tier::OnDemand)).is_some()).then(|| {
+    let wanted = Home::of(repo) == Some(Home::Cran)
+        && hosts_builds(repo)
+        && cfg
+            .in_scope(Family::Cran, target, minor, Some(Tier::OnDemand))
+            .is_some();
+    wanted.then(|| {
         registry_store::kinds::build_demand_job(repo.id, package, version, target, minor, day)
     })
 }
@@ -364,6 +398,7 @@ impl Graph {
     /// source's digest and what it links to.
     fn key_of(
         &self,
+        home: &Home,
         name: &str,
         t: &Target,
         minor: &str,
@@ -384,7 +419,14 @@ impl Graph {
             n.input.digest.parse().map_err(|_| {
                 Error::new(RegistryCode::StoreUnavailable, "a stored source digest")
             })?;
-        let key = key::cache_key(digest, minor, &t.distro, &t.arch, image_digest, &linking_to);
+        let key = home.key(key::cache_key(
+            digest,
+            minor,
+            &t.distro,
+            &t.arch,
+            image_digest,
+            &linking_to,
+        ));
         Ok((digest, key, linking_to))
     }
 }
@@ -394,6 +436,10 @@ impl Graph {
 struct Planning {
     /// The best band a build is asked for, whatever its tier.
     floor: Option<i64>,
+    /// The requests it records for the repository beside this plan's.
+    /// `None`: it asks for nothing, as a comparison ([`Builds::examine`]),
+    /// so a proxied release's daily requests are neither spent nor heeded.
+    requested: Option<usize>,
     /// Each failed key whose list was compared with those it failed with
     /// ([`Builds::reopens`]).
     compared: HashSet<String>,
@@ -402,11 +448,6 @@ struct Planning {
     room: Option<usize>,
     /// Where it stopped, unless it planned every pair: the last one planned.
     stopped: Option<(String, String)>,
-}
-
-/// The file name of a binary built here.
-fn binary_file(package: &str, version: &str, target: &str, minor: &str) -> String {
-    format!("{target}/{minor}/{}", source_filename(package, version))
 }
 
 /// The sources of the builds the key `key` blocks, nearest first, each
@@ -630,7 +671,7 @@ impl<S: Store + Send + Sync> Builds<S> {
         }
         let wants = self.wants(&repo, &a).await?;
         let Some(blocked) = Blocked::of(&job.payload) else {
-            ob.extend(self.plan_wants(&repo, &d, &a, &wants, None).await?);
+            ob.extend(self.plan_wants(&repo, &d, &a, wants, (None, 0)).await?);
             ob.drop_repeats();
             return Ok(ob);
         };
@@ -641,7 +682,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             if let Some(tier) = wants.get(&at) {
                 let wants = BTreeMap::from([(at, *tier)]);
                 ob.extend(
-                    self.plan_wants(&repo, &d, &a, &wants, Some(b.priority))
+                    self.plan_wants(&repo, &d, &a, wants, (Some(b.priority), 0))
                         .await?,
                 );
             }
@@ -720,7 +761,9 @@ impl<S: Store + Send + Sync> Builds<S> {
     }
 
     /// The decision `id` when it is the current, published, non-derived
-    /// decision of a source file in a repository that gets binaries, with
+    /// decision of a source file (of a Bioconductor release in any tree;
+    /// [`Self::wants`] is empty for one not built) in a repository that
+    /// gets binaries, with
     /// its repository and artifact. A source no longer published gets
     /// nothing, and is planned again when it is published again
     /// (`build.plan` re-arms; story 6.1 review F64).
@@ -740,10 +783,64 @@ impl<S: Store + Send + Sync> Builds<S> {
         let Some(a) = self.store.artifact(d.artifact_id).await? else {
             return Ok(None);
         };
-        if !hosts_builds(&repo) || a.filename != source_filename(&a.package, &a.version) {
+        let source = |h: &Home| h.is_source(&a.package, &a.version, &a.filename);
+        if !hosts_builds(&repo) || !Home::of(&repo).is_some_and(|h| source(&h)) {
             return Ok(None);
         }
         Ok(Some((d, repo, a)))
+    }
+
+    /// Takes out of `wants` what the source `a` (decision `d`) of a
+    /// proxied release is not built for today (story 6.5, scope section 6.5
+    /// rule 3). A proxy's published sources are wanted on demand with no
+    /// client asking for a binary, so each records a request per target
+    /// when it is first planned with every dependency there, up to
+    /// [`BuildConfig::proxy_requests_per_day`] a UTC day and repository;
+    /// `requested` are this run's others. The rest is planned after the
+    /// next midnight. The bound is read, not locked: plans that run at once
+    /// may each go past it by their own requests.
+    async fn admit(
+        &self,
+        repo: &Repository,
+        d: &Decision,
+        a: &registry_store::Artifact,
+        wants: &mut BTreeMap<(String, String), Tier>,
+        requested: usize,
+        ob: &mut Outbox,
+    ) -> Result<()> {
+        let had = self.store.build_requests(repo.id, &a.package).await?;
+        let midnight = registry_types::time::utc_midnight(self.clock.now());
+        let mut used = self.store.build_requests_since(repo.id, midnight).await?
+            + i64::try_from(requested).unwrap_or(i64::MAX);
+        let all = wants.len();
+        wants.retain(|(target, r_minor), tier| {
+            if had
+                .iter()
+                .any(|r| r.version == a.version && r.target == *target && r.r_minor == *r_minor)
+            {
+                return true;
+            }
+            if used >= i64::from(self.cfg.proxy_requests_per_day) {
+                return false;
+            }
+            used += 1;
+            ob.build(BuildWrite::Request(BuildRequest {
+                repo: repo.id,
+                package: a.package.clone(),
+                version: a.version.clone(),
+                target: target.clone(),
+                r_minor: r_minor.clone(),
+                tier: tier.as_str().to_owned(),
+            }));
+            true
+        });
+        if wants.len() < all {
+            tracing::info!(repo = %repo.id, package = %a.package, version = %a.version, used, event = "build.proxy_requests_spent", "the proxy's requests of today are used up; planned after midnight UTC");
+            let mut later = build_replan_job(repo.id, d.id);
+            later.not_before = Some(midnight + 86_400_000);
+            ob.job(later);
+        }
+        Ok(())
     }
 
     /// What to build of `a` in `repo`: (target, R minor) with the best tier
@@ -754,14 +851,33 @@ impl<S: Store + Send + Sync> Builds<S> {
         a: &registry_store::Artifact,
     ) -> Result<BTreeMap<(String, String), Tier>> {
         let mut wants: BTreeMap<(String, String), Tier> = BTreeMap::new();
+        let Some(home) = Home::of(repo).filter(|h| h.is_built(&a.package, &a.version, &a.filename))
+        else {
+            return Ok(wants);
+        };
+        let family = home.family();
         let mut want = |target: &str, minor: &str, tier: Tier| {
-            if self.cfg.in_scope(target, minor, Some(tier)).is_some() {
+            if self
+                .cfg
+                .in_scope(family, target, minor, Some(tier))
+                .is_some()
+            {
                 let e = wants
                     .entry((target.to_owned(), minor.to_owned()))
                     .or_insert(tier);
                 *e = (*e).min(tier);
             }
         };
+        if let Home::Release { r_minor, .. } = &home {
+            // Story 6.5 crit 2: the release's one R minor (no window; F36),
+            // on every target with an image for it. A proxy's sources are
+            // wanted on demand ([`Self::admit`] bounds how many a day).
+            let tier = release_tier(repo.kind);
+            for t in &self.cfg.targets {
+                want(&t.name, r_minor, tier);
+            }
+            return Ok(wants);
+        }
         if repo.kind == RepoKind::Hosted {
             // OQ-3: the window as of the version's first stage
             // installation-wide (the artifact row, shared by every
@@ -800,17 +916,21 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// are built. A closure the repository cannot resolve builds nothing:
     /// the missing names are watched (and, in a proxy, fetched). With a
     /// `floor` no job is asked for at a better band than it, whatever its
-    /// tier (a job queued already keeps its own when that is better).
+    /// tier (a job queued already keeps its own when that is better); a
+    /// proxied release's builds always have the backlog's, so that the
+    /// daily budget holds them (story 6.5, F643). `requested` counts the
+    /// requests that this run records for `repo` beside this plan's.
     async fn plan_wants(
         &self,
         repo: &Repository,
         d: &Decision,
         a: &registry_store::Artifact,
-        wants: &BTreeMap<(String, String), Tier>,
-        floor: Option<i64>,
+        wants: BTreeMap<(String, String), Tier>,
+        (floor, requested): (Option<i64>, usize),
     ) -> Result<Outbox> {
         let mut how = Planning {
             floor,
+            requested: Some(requested),
             ..Planning::default()
         };
         self.plan_keys(repo, d, a, wants, &mut how).await
@@ -822,13 +942,13 @@ impl<S: Store + Send + Sync> Builds<S> {
         repo: &Repository,
         d: &Decision,
         a: &registry_store::Artifact,
-        wants: &BTreeMap<(String, String), Tier>,
+        mut wants: BTreeMap<(String, String), Tier>,
         how: &mut Planning,
     ) -> Result<Outbox> {
         let mut ob = Outbox::new();
-        if wants.is_empty() {
+        let Some(home) = Home::of(repo).filter(|_| !wants.is_empty()) else {
             return Ok(ob);
-        }
+        };
         let g = self.graph(repo, a).await?;
         let watch_as = |ob: &mut Outbox, package: &str, missing: bool| {
             ob.build(BuildWrite::Watch {
@@ -873,6 +993,14 @@ impl<S: Store + Send + Sync> Builds<S> {
         if !g.cut.is_empty() || !g.unresolved.is_empty() {
             return Ok(ob);
         }
+        let mut floor = how.floor;
+        if repo.kind == RepoKind::Proxy && home.family() == Family::Bioconductor {
+            if let Some(requested) = how.requested {
+                self.admit(repo, d, a, &mut wants, requested, &mut ob)
+                    .await?;
+            }
+            floor = floor.max(Some(priority::BUILD_BACKLOG));
+        }
         // The packages of the closure with system requirements (few).
         let needing: Vec<(&str, &str)> = g
             .nodes
@@ -902,7 +1030,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             .map(|(file, _)| file)
             .collect();
         let mut last: Option<&(String, String)> = None;
-        for (pair @ (target, minor), tier) in wants {
+        for (pair @ (target, minor), tier) in &wants {
             if let (Some(room), Some(done)) = (how.room, last)
                 && ob.jobs.iter().filter(|j| j.kind == kind::BUILD).count() >= room
             {
@@ -912,7 +1040,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             last = Some(pair);
             let Some(scope::InScope {
                 target: t, image, ..
-            }) = self.cfg.in_scope(target, minor, Some(*tier))
+            }) = self.cfg.in_scope(home.family(), target, minor, Some(*tier))
             else {
                 tracing::info!(%target, %minor, tier = tier.as_str(), "a build wanted that is not in scope now");
                 continue;
@@ -925,7 +1053,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             // one it is most of a plan's time (story 6.5, F483).
             let mut named: HashMap<&str, (Digest, String, key::LinkingTo)> = HashMap::new();
             for name in &order {
-                named.insert(name, g.key_of(name, t, minor, &image.digest)?);
+                named.insert(name, g.key_of(&home, name, t, minor, &image.digest)?);
             }
             let asked: Vec<&str> = named.values().map(|(_, k, _)| k.as_str()).collect();
             let mut recorded: HashMap<String, BuildKey> = self
@@ -950,6 +1078,13 @@ impl<S: Store + Send + Sync> Builds<S> {
                 let Some((digest, key, key_linking_to)) = named.remove(name) else {
                     continue;
                 };
+                if !home.builds(&n.facts) {
+                    // A release's data or workflow package gets no binary:
+                    // its dependants install it from source, as from any
+                    // package that counts as built.
+                    keys.insert(name, (key, Some(BuildState::Built)));
+                    continue;
+                }
                 // F511: the package's requirements and those of everything
                 // sent with it, whose sources the runner installs first.
                 let installed =
@@ -977,9 +1112,10 @@ impl<S: Store + Send + Sync> Builds<S> {
                         // repository holds it already (story 6.2 review
                         // F204).
                         if published.insert(key.clone())
-                            && !held.contains(&binary_file(
-                                &k.package, &k.version, &k.target, &k.r_minor,
-                            ))
+                            && !held.contains(
+                                &home
+                                    .binary_filename(&k.package, &k.version, &k.target, &k.r_minor),
+                            )
                         {
                             match self.publish_key(&k).await {
                                 Ok(_) => {}
@@ -1026,7 +1162,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                         keys.insert(name, (key, Some(BuildState::Built)));
                         continue;
                     }
-                    None if held.contains(&binary_file(
+                    None if held.contains(&home.binary_filename(
                         &n.input.package,
                         &n.input.version,
                         &t.name,
@@ -1085,9 +1221,10 @@ impl<S: Store + Send + Sync> Builds<S> {
                             sysreqs: sys,
                             cpus: Some(self.cfg.cpus),
                         };
-                        let payload = serde_json::to_value(&payload).map_err(|e| {
+                        let mut payload = serde_json::to_value(&payload).map_err(|e| {
                             Error::new(RegistryCode::StoreUnavailable, e.to_string())
                         })?;
+                        home.seal(&mut payload);
                         if self.blocked_already(&key, &waits, &keys).await? {
                             // Planned again with the same failed
                             // dependency (the daily ranking): left dead as
@@ -1103,7 +1240,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                             &capability(&t.name, minor, &image.digest),
                             payload.clone(),
                             self.cfg.timeout_ms,
-                            tier.priority().max(how.floor.unwrap_or(i64::MIN)),
+                            tier.priority().max(floor.unwrap_or(i64::MIN)),
                             parked,
                         );
                         if let Some((k, tried)) = reopening {
@@ -1141,6 +1278,27 @@ impl<S: Store + Send + Sync> Builds<S> {
         Ok(ob)
     }
 
+    /// Whether the release `repo` holds a binary of `a` that `wants` names.
+    async fn holds_release_binary(
+        &self,
+        repo: &Repository,
+        a: &registry_store::Artifact,
+        wants: &BTreeMap<(String, String), Tier>,
+    ) -> Result<bool> {
+        if Home::of(repo).is_none_or(|h| h.family() == Family::Cran) {
+            return Ok(false);
+        }
+        for (target, minor) in wants.keys() {
+            if self
+                .holds_binary(repo, (&a.package, &a.version, target, minor))
+                .await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether the failed key `k` is built again now that its build would
     /// be sent `packages` (ruling F514): when that list (as a set) is none
     /// the key failed with, the last attempt's or an earlier one's
@@ -1174,6 +1332,24 @@ impl<S: Store + Send + Sync> Builds<S> {
         }
         let earlier = self.store.build_reopens(&k.cache_key).await?;
         Ok((!earlier.iter().any(|r| r.fingerprint == now)).then_some(tried))
+    }
+
+    /// Whether `repo` holds `k`'s binary file already (any state: a file
+    /// name keeps its first binary, INV-3).
+    async fn holds_binary(
+        &self,
+        repo: &Repository,
+        (package, version, target, minor): (&str, &str, &str, &str),
+    ) -> Result<bool> {
+        let Some(home) = Home::of(repo) else {
+            return Ok(false);
+        };
+        let file = home.binary_filename(package, version, target, minor);
+        Ok(self
+            .store
+            .current_decision_for_file(repo.id, package, version, &file)
+            .await?
+            .is_some())
     }
 
     /// Whether the build job of `key` is dead, blocked by one of the
@@ -1232,12 +1408,13 @@ impl<S: Store + Send + Sync> Builds<S> {
             tracing::warn!(job = %job.id, %package, %version, "build.demand without a package version");
             return Ok(ob);
         }
-        let Some(repo) = self.store.repository(repo_id).await?.filter(hosts_builds) else {
+        let cran = |r: &Repository| hosts_builds(r) && r.repo_type == CRAN;
+        let Some(repo) = self.store.repository(repo_id).await?.filter(cran) else {
             return Ok(ob);
         };
         if self
             .cfg
-            .in_scope(&target, &minor, Some(Tier::OnDemand))
+            .in_scope(Family::Cran, &target, &minor, Some(Tier::OnDemand))
             .is_none()
         {
             tracing::info!(%target, %minor, %package, "a binary was wanted for a target or R minor this installation does not build");
@@ -1259,7 +1436,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             && let Some((d, repo, a)) = self.published_source(d.id).await?
         {
             let wants = BTreeMap::from([((target, minor), Tier::OnDemand)]);
-            ob.extend(self.plan_wants(&repo, &d, &a, &wants, None).await?);
+            ob.extend(self.plan_wants(&repo, &d, &a, wants, (None, 0)).await?);
         } else {
             ob.job(build_requested_job(repo.id, Some(&package)));
         }
@@ -1437,21 +1614,25 @@ impl<S: Store + Send + Sync> Builds<S> {
         repo: &Repository,
         package: &str,
     ) -> Result<Option<(BuildInput, Value)>> {
+        let Some(home) = Home::of(repo) else {
+            return Ok(None);
+        };
         let files = self.store.open_member_files(repo.id, package).await?;
         Ok(files
             .into_iter()
             .filter(|f| {
                 let m = &f.membership;
-                !m.yanked && m.filename == source_filename(&m.package, &m.version)
+                !m.yanked && home.is_source(&m.package, &m.version, &m.filename)
             })
             .max_by(|a, b| compare_r_versions(&a.membership.version, &b.membership.version))
             .map(|f| {
                 let m = f.membership;
                 (
                     BuildInput {
+                        // The runner's name for it: no release tree.
+                        filename: source_filename(&m.package, &m.version),
                         package: m.package,
                         version: m.version,
-                        filename: m.filename,
                         digest: f.digest.to_string(),
                         size: u64::try_from(f.size).unwrap_or(0),
                         blob_url: None,
@@ -1504,7 +1685,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                 input: BuildInput {
                     package: a.package.clone(),
                     version: a.version.clone(),
-                    filename: a.filename.clone(),
+                    filename: source_filename(&a.package, &a.version),
                     digest: a.digest.to_string(),
                     size: u64::try_from(a.size).unwrap_or(0),
                     blob_url: None,
@@ -1522,16 +1703,15 @@ impl<S: Store + Send + Sync> Builds<S> {
     }
 
     /// Publishes a built key's binary into every active hosted or proxy
-    /// `cran` repository whose current decision of the source is `published`, as
-    /// `<target>/<r_minor>/<package>_<version>.tar.gz` derived from that
+    /// repository of the key's home (the `cran` ones, or one Bioconductor
+    /// release's: [`Home::takes`]) whose current decision of the source is
+    /// `published`, under the home's binary name, derived from that
     /// decision. A binary the repository type refuses turns the key
     /// `failed`. Returns how many repositories hold it now.
     pub async fn publish_key(&self, k: &BuildKey) -> Result<usize> {
         let (Some((binary, _)), BuildState::Built) = (k.binary, k.state) else {
             return Ok(0);
         };
-        let source_file = source_filename(&k.package, &k.version);
-        let filename = format!("{}/{}/{source_file}", k.target, k.r_minor);
         // Only where every dependency the binary was built with is
         // published too (story 6.1 review F91): elsewhere the repository
         // serves the source.
@@ -1543,15 +1723,20 @@ impl<S: Store + Send + Sync> Builds<S> {
             .iter()
             .filter_map(|d| d["digest"].as_str().and_then(|d| d.parse().ok()))
             .collect();
-        let (publishable, refused) = self.publishable(k.source_digest, &deps).await?;
+        let (publishable, refused) = self
+            .publishable(&k.cache_key, k.source_digest, &deps)
+            .await?;
         for repo in refused {
             tracing::info!(key = %k.cache_key, %repo, event = "build.reuse_refused", "a dependency the binary was built with is not published in this repository; it serves the source");
         }
         let mut held = 0;
         for (d, repo) in publishable {
-            if d.filename != source_file {
+            let Some(home) =
+                Home::of(&repo).filter(|h| h.is_built(&k.package, &k.version, &d.filename))
+            else {
                 continue;
-            }
+            };
+            let filename = home.binary_filename(&k.package, &k.version, &k.target, &k.r_minor);
             match self
                 .repos
                 .ingest_derived(&repo, &d, binary, (&k.package, &k.version, &filename))
@@ -1616,7 +1801,10 @@ impl<S: Store + Send + Sync> Builds<S> {
         let page = self.store.staged_derived(before, after, limit).await?;
         let mut resumed = 0;
         for (d, digest) in &page {
-            let done = match self.store.build_by_binary(*digest).await? {
+            let done = match self
+                .build_of_binary(d.repo_id, &d.filename, *digest)
+                .await?
+            {
                 Some(k) => self.publish_key(&k).await.map(drop),
                 None => Ok(()),
             };
@@ -1631,13 +1819,15 @@ impl<S: Store + Send + Sync> Builds<S> {
         Ok((resumed, page.last().map(|(d, _)| d.id).filter(|_| full)))
     }
 
-    /// The active hosted `cran` repositories whose current decision of
+    /// The active repositories that take a binary of `cache_key`
+    /// ([`Home::takes`]) whose current decision of
     /// `source` is `published` and in which every one of `deps` has a
     /// current `published` decision too (with that decision), and the
     /// repositories where the source is published but a dependency is not
     /// (story 6.1 review F69, F91).
     pub async fn publishable(
         &self,
+        cache_key: &str,
         source: Digest,
         deps: &[Digest],
     ) -> Result<(Vec<(Decision, Repository)>, Vec<RepoId>)> {
@@ -1664,7 +1854,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             let Some(repo) = self.store.repository(d.repo_id).await? else {
                 continue;
             };
-            if !hosts_builds(&repo) {
+            if !hosts_builds(&repo) || !Home::of(&repo).is_some_and(|h| h.takes(cache_key)) {
                 continue;
             }
             if with_deps.as_ref().is_some_and(|w| !w.contains(&repo.id)) {
@@ -1682,7 +1872,7 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// digests of the inputs not published where the source is, or `None`
     /// when some repository has them all.
     pub async fn unpublished_inputs(&self, job: &Job) -> Result<Option<Vec<String>>> {
-        let Ok(p) = serde_json::from_value::<BuildPayload>(job.payload.clone()) else {
+        let Ok(p) = serde_json::from_value::<BuildPayload>(home::payload(job)) else {
             return Ok(None);
         };
         let Ok(source) = p.source.digest.parse::<Digest>() else {
@@ -1693,7 +1883,9 @@ impl<S: Store + Send + Sync> Builds<S> {
             .iter()
             .filter_map(|d| d.digest.parse().ok())
             .collect();
-        let (ok, refused) = self.publishable(source, &deps).await?;
+        let (ok, refused) = self
+            .publishable(&job.idempotency_key, source, &deps)
+            .await?;
         if !ok.is_empty() {
             return Ok(None);
         }
@@ -1848,7 +2040,7 @@ impl<S: Store + Send + Sync> Builds<S> {
         let raw = result.ok_or_else(|| result_invalid("result", "required"))?;
         let r: BuildResult = serde_path_to_error::deserialize(raw)
             .map_err(|e| result_invalid(&e.path().to_string(), &e.inner().to_string()))?;
-        let p: BuildPayload = serde_json::from_value(job.payload.clone()).map_err(|e| {
+        let p: BuildPayload = serde_json::from_value(home::payload(job)).map_err(|e| {
             Error::new(
                 RegistryCode::StoreUnavailable,
                 format!("a stored build payload: {e}"),
@@ -2198,7 +2390,7 @@ impl<S: Store + Send + Sync> Builds<S> {
         let closure = c.snapshot.closure(c.top);
         let mut targets = Vec::new();
         for t in &self.cfg.targets {
-            let subjects = self.store.build_subjects(Some(&t.name)).await?;
+            let subjects = self.counted_subjects(&t.name).await?;
             let triages = self.store.build_triages(Some(&t.name)).await?;
             let binaries = self.store.published_binaries(&t.name).await?;
             targets.push(coverage::target_report(
@@ -2228,8 +2420,72 @@ impl<S: Store + Send + Sync> Builds<S> {
             } else {
                 Vec::new()
             },
+            releases: if ranks { self.releases().await? } else { None },
             targets,
         }))
+    }
+
+    /// The packages that the source decision `id` of a Bioconductor release
+    /// waits for: its repository holds no source of them. Empty while
+    /// releases are not built (story 6.5).
+    pub async fn missing_dependencies(&self, repo: RepoId, id: DecisionId) -> Result<Vec<String>> {
+        let Some(repository) = self.store.repository(repo).await? else {
+            return Ok(Vec::new());
+        };
+        let wanted = self.release_binaries(&repository);
+        let rows = self.store.missing_sources(repo, Some(id), &wanted).await?;
+        Ok(rows.into_iter().map(|r| r.missing).collect())
+    }
+
+    /// What the names of the binaries begin with that a package of the
+    /// release `repo` is built for now ([`Self::wants`]). Empty for a
+    /// repository of another type, and while releases are not built.
+    fn release_binaries(&self, repo: &Repository) -> Vec<String> {
+        let Some(Home::Release { r_minor, .. }) = Home::of(repo) else {
+            return Vec::new();
+        };
+        let tier = Some(release_tier(repo.kind));
+        self.cfg
+            .targets
+            .iter()
+            .filter_map(|t| {
+                self.cfg
+                    .in_scope(Family::Bioconductor, &t.name, &r_minor, tier)
+            })
+            .map(|s| registry_eco_r::bioc::binary_prefix(&s.target.name, &r_minor))
+            .collect()
+    }
+
+    /// Per active release repository, what is not built because it needs a
+    /// package that the repository does not hold. `None` while releases are
+    /// not built.
+    async fn releases(&self) -> Result<Option<Vec<coverage::Release>>> {
+        if !self.cfg.builds_for(Family::Bioconductor) {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        for repo in self.repos.repositories_of_type(BIOCONDUCTOR).await? {
+            let Some(Home::Release { release, .. }) =
+                Home::of(&repo).filter(|_| hosts_builds(&repo))
+            else {
+                continue;
+            };
+            let org = self
+                .store
+                .org(repo.org_id)
+                .await?
+                .map_or_else(|| repo.org_id.to_string(), |o| o.name);
+            out.push(coverage::Release::of(
+                format!("{org}/{}", repo.name),
+                release,
+                &self
+                    .store
+                    .missing_sources(repo.id, None, &self.release_binaries(&repo))
+                    .await?,
+            ));
+        }
+        out.sort_by(|a, b| a.repository.cmp(&b.repository));
+        Ok(Some(out))
     }
 
     /// Story 6.3: per enabled target, the coverage shares (with a snapshot)
@@ -2254,7 +2510,7 @@ impl<S: Store + Send + Sync> Builds<S> {
         }
         let mut out = Vec::new();
         for t in &self.cfg.targets {
-            let subjects = self.store.build_subjects(Some(&t.name)).await?;
+            let subjects = self.counted_subjects(&t.name).await?;
             let triages = self.store.build_triages(Some(&t.name)).await?;
             let f = failure::failures(&subjects, &triages);
             out.push(TargetMetrics {
@@ -2416,7 +2672,9 @@ impl<S: Store + Send + Sync> Builds<S> {
         let stamp = requirements::examined_stamp();
         let failed: Vec<&registry_store::BuildSubject> = subjects
             .iter()
-            .filter(|s| requirements::examinable(s) && self.builds_now(&s.target, &s.r_minor))
+            .filter(|s| {
+                requirements::examinable(s) && self.builds_now(&s.cache_key, &s.target, &s.r_minor)
+            })
             .collect();
         if failed.is_empty() {
             return Ok(());
@@ -2466,7 +2724,7 @@ impl<S: Store + Send + Sync> Builds<S> {
         let Some(k) = self.store.build_key(key).await? else {
             return Ok(ob);
         };
-        if k.state != BuildState::Failed || !self.builds_now(&k.target, &k.r_minor) {
+        if k.state != BuildState::Failed || !self.builds_now(&k.cache_key, &k.target, &k.r_minor) {
             // Not built by this node: not compared, so not stamped.
             return Ok(ob);
         }
@@ -2503,17 +2761,25 @@ impl<S: Store + Send + Sync> Builds<S> {
         done: &mut HashSet<RepoId>,
         ob: &mut Outbox,
     ) -> Result<bool> {
+        let mut sources = Vec::new();
         for (d, _) in self.store.current_for_digest(source).await? {
-            if done.contains(&d.repo_id) {
+            if !done.contains(&d.repo_id) {
+                sources.extend(self.published_source(d.id).await?);
+            }
+        }
+        // A hosted repository first: where a proxy holds the package too,
+        // the build comes back in the hosted band.
+        sources.sort_by_key(|(_, repo, _)| repo.kind != RepoKind::Hosted);
+        for (d, repo, a) in sources {
+            // The key is of a Bioconductor release, or of `cran`
+            // repositories: no other plans it (story 6.5).
+            if !Home::of(&repo).is_some_and(|h| h.takes(&k.cache_key)) {
                 continue;
             }
-            let Some((d, repo, a)) = self.published_source(d.id).await? else {
-                continue;
-            };
             let mut wants = self.wants(&repo, &a).await?;
             wants.retain(|(target, minor), _| *target == k.target && *minor == k.r_minor);
             let mut how = Planning::default();
-            let planned = self.plan_keys(&repo, &d, &a, &wants, &mut how).await?;
+            let planned = self.plan_keys(&repo, &d, &a, wants, &mut how).await?;
             if !how.compared.contains(&k.cache_key) {
                 continue;
             }
@@ -2597,16 +2863,21 @@ impl<S: Store + Send + Sync> Builds<S> {
         Ok(planned)
     }
 
-    /// Whether the configuration builds `r_minor` on `target`.
-    fn builds_now(&self, target: &str, r_minor: &str) -> bool {
-        self.cfg.in_scope(target, r_minor, None).is_some()
+    /// Whether the configuration builds `r_minor` on `target` for the
+    /// repositories of `cache_key`.
+    fn builds_now(&self, cache_key: &str, target: &str, r_minor: &str) -> bool {
+        self.cfg
+            .in_scope(Family::of_key(cache_key), target, r_minor, None)
+            .is_some()
     }
 
     /// Whether the dead build of `s` is still one a runner would lease:
     /// its target and R minor configured, with the image it was planned on,
     /// and not one only a sweep now switched off wanted.
     async fn still_configured(&self, s: &registry_store::BuildSubject) -> Result<bool> {
-        let (Some(id), Some(_)) = (s.job_id, self.cfg.in_scope(&s.target, &s.r_minor, None)) else {
+        let family = Family::of_key(&s.cache_key);
+        let wanted = self.cfg.in_scope(family, &s.target, &s.r_minor, None);
+        let (Some(id), Some(_)) = (s.job_id, wanted) else {
             return Ok(false);
         };
         let sweeps = self.cfg.policy.contains(&Tier::Sweep);
@@ -2614,7 +2885,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             (sweeps || j.priority < priority::BUILD_SWEEP)
                 && j.payload["image_digest"]
                     .as_str()
-                    .is_some_and(|d| self.cfg.image_in_scope(&s.target, &s.r_minor, d))
+                    .is_some_and(|d| self.cfg.image_in_scope(family, &s.target, &s.r_minor, d))
         }))
     }
 
@@ -2668,7 +2939,7 @@ impl<S: Store + Send + Sync> Builds<S> {
         }
         let page = self
             .store
-            .plannable_sources(CRAN, pass.after, SCOPE_PAGE)
+            .plannable_sources(&self.planned_sources(), pass.after, SCOPE_PAGE)
             .await?;
         let (mut handled, mut asked) = (0, 0);
         let mut at = pass.at.take();
@@ -2686,12 +2957,25 @@ impl<S: Store + Send + Sync> Builds<S> {
             if let Some((_, done)) = at.take_if(|(source, _)| source == id) {
                 wants.retain(|pair, _| *pair > done);
             }
+            if self.holds_release_binary(&repo, &a, &wants).await? {
+                // A node of a version before 6.5 renders the package
+                // without its binaries (the fleet upgraded, a pass lists
+                // them again).
+                ob.job(registry_store::kinds::render_job(repo.id, Some(&a.package)));
+                ob.job(registry_store::kinds::render_job(repo.id, None));
+            }
+            let requested = ob
+                .builds
+                .iter()
+                .filter(|w| matches!(w, BuildWrite::Request(r) if r.repo == repo.id))
+                .count();
             let mut how = Planning {
                 floor: Some(priority::BUILD_BACKLOG),
+                requested: Some(requested),
                 room: Some(SCOPE_RUN_BUILDS - asked),
                 ..Planning::default()
             };
-            match self.plan_keys(&repo, &d, &a, &wants, &mut how).await {
+            match self.plan_keys(&repo, &d, &a, wants, &mut how).await {
                 Ok(o) => {
                     ob.extend(o);
                     ob.drop_repeats();
@@ -2726,13 +3010,82 @@ impl<S: Store + Send + Sync> Builds<S> {
         Ok(ob)
     }
 
-    /// The provenance record of a built binary, by its digest.
-    pub async fn provenance(&self, binary: Digest) -> Result<Option<Value>> {
-        Ok(self
-            .store
-            .build_by_binary(binary)
-            .await?
-            .and_then(|k| k.provenance))
+    /// What a pass plans: the sources of `cran` repositories, and the
+    /// software trees of Bioconductor releases while they are built. A
+    /// `cran` proxy's only where a request names them.
+    fn planned_sources(&self) -> Vec<registry_store::PlannedSources> {
+        let mut out = vec![registry_store::PlannedSources {
+            repo_type: CRAN.to_owned(),
+            dir: String::new(),
+            all_of_proxies: false,
+        }];
+        if self.cfg.builds_for(Family::Bioconductor) {
+            out.push(registry_store::PlannedSources {
+                repo_type: BIOCONDUCTOR.to_owned(),
+                dir: format!("{}/", registry_eco_r::bioc::SOFTWARE),
+                all_of_proxies: true,
+            });
+        }
+        out
+    }
+
+    /// The build subjects of `target` that are counted: not those of
+    /// Bioconductor releases while they are switched off (story 6.5, scope
+    /// section 6.3).
+    async fn counted_subjects(&self, target: &str) -> Result<Vec<registry_store::BuildSubject>> {
+        let mut out = self.store.build_subjects(Some(target)).await?;
+        out.retain(|s| self.cfg.builds_for(Family::of_key(&s.cache_key)));
+        Ok(out)
+    }
+
+    /// The provenance record of the built binary `binary` that `repo` holds
+    /// as `filename`.
+    pub async fn provenance(
+        &self,
+        repo: RepoId,
+        filename: &str,
+        binary: Digest,
+    ) -> Result<Option<Value>> {
+        let mut key = self.build_of_binary(repo, filename, binary).await?;
+        if key.is_none() {
+            // Of no build this repository takes: a node of a version before
+            // 6.5 put a release's binary here. Its key says so.
+            key = self
+                .store
+                .builds_by_binary(binary)
+                .await?
+                .into_iter()
+                .next();
+        }
+        Ok(key.and_then(|k| k.provenance))
+    }
+
+    /// The built key of the binary `binary` that `repo` holds as
+    /// `filename`. Of several that gave the same bytes (for two targets, or
+    /// one of a release and one of a `cran` repository: story 6.5) it is
+    /// the one the file is named for and `repo` takes.
+    async fn build_of_binary(
+        &self,
+        repo: RepoId,
+        filename: &str,
+        binary: Digest,
+    ) -> Result<Option<BuildKey>> {
+        let mut keys = self.store.builds_by_binary(binary).await?;
+        if keys.len() > 1
+            && let Some(home) = self
+                .store
+                .repository(repo)
+                .await?
+                .as_ref()
+                .and_then(Home::of)
+        {
+            keys.retain(|k| {
+                home.takes(&k.cache_key)
+                    && home.binary_filename(&k.package, &k.version, &k.target, &k.r_minor)
+                        == filename
+            });
+        }
+        Ok(keys.into_iter().next())
     }
 
     /// The keys of a source (admin views and tests).
@@ -2856,6 +3209,7 @@ mod tests {
                 want.build(BuildWrite::PlanIfScoped {
                     repo: r.id,
                     decision: d.id,
+                    needs: None,
                 });
             }
             assert_eq!(plan_on_publish(cfg, &r, &d), want, "{state:?}");
@@ -2884,7 +3238,7 @@ mod tests {
             on_repository_update(&before, &after)
         };
         let mut restart = Outbox::new();
-        restart.build(BuildWrite::RestartScope);
+        restart.build(BuildWrite::RestartScope { needs: None });
         use RepoState::{Active, Archived, ReadOnly};
         for kind in [RepoKind::Hosted, RepoKind::Proxy] {
             for from in [ReadOnly, Archived] {
@@ -2902,6 +3256,17 @@ mod tests {
         for (kind, ty) in [(RepoKind::Virtual, CRAN), (RepoKind::Hosted, "pypi")] {
             assert_eq!(update(kind, ty, ReadOnly, Active), Outbox::new());
         }
+        // A Bioconductor release (story 6.5): while those are built.
+        let mut before = repo(ReadOnly);
+        before.repo_type = BIOCONDUCTOR.into();
+        before.config = serde_json::json!({ "params": { "release": "3.22", "r_minor": "4.5" } });
+        let mut after = before.clone();
+        after.state = Active;
+        let mut restart = Outbox::new();
+        restart.build(BuildWrite::RestartScope {
+            needs: Some(registry_store::BIOCONDUCTOR_SCOPE.to_owned()),
+        });
+        assert_eq!(on_repository_update(&before, &after), restart);
     }
 
     /// Story 6.5: the platform an engine string names against the target's.

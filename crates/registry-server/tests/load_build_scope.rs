@@ -124,9 +124,8 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Timings {
             struct Statement(String, f64);
             impl tracing::field::Visit for Statement {
                 fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
-                    if f.name() == "db.statement" {
-                        self.0 = format!("{v:?}");
-                    } else if f.name() == "summary" && self.0.len() < 3 {
+                    // The summary only for a statement with no text.
+                    if f.name() == "db.statement" || (f.name() == "summary" && self.0.len() < 3) {
                         self.0 = format!("{v:?}");
                     }
                 }
