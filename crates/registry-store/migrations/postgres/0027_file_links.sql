@@ -11,7 +11,7 @@
 -- `file_links`: one row per target the file names. `kind` says what the
 -- target is (`julia_artifact`: an artifact's tree hash); `meta` is JSON of
 -- the type's own (Julia: each entry's name, platform and `lazy`).
--- Additive: new tables a binary of an older schema ignores. Forward-only:
+-- Additive: new tables and an index a binary of an older schema ignores. Forward-only:
 -- never edit after a release contains it. The other backend's file of the
 -- same number holds the same logical schema (AD-27).
 CREATE TABLE file_link_scans (
@@ -30,3 +30,6 @@ CREATE TABLE file_links (
     PRIMARY KEY (artifact_id, kind, target)
 );
 CREATE INDEX file_links_target ON file_links (kind, target);
+-- From a file to the repositories that hold it: until now only found by
+-- repository.
+CREATE INDEX decisions_artifact ON decisions (artifact_id) WHERE current = 1;

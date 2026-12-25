@@ -296,7 +296,10 @@ os = "macos"
             ("tables", format!("a = {}", fill("{a="))),
             ("a dotted key", format!("{}a = 1", fill("a."))),
             ("a dotted header", format!("[{}a]", fill("a."))),
-            ("a dotted inline key", format!("a = {{ {}a = 1 }}", fill("a."))),
+            (
+                "a dotted inline key",
+                format!("a = {{ {}a = 1 }}", fill("a.")),
+            ),
         ] {
             let from = std::time::Instant::now();
             let a = read(&plain(text)).unwrap();

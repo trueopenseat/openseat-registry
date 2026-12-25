@@ -122,6 +122,8 @@ pub struct AppState {
     pub scheduler_fencing: AtomicI64,
     /// Scheduler ticks this process has finished while active.
     pub scheduler_ticks: AtomicU64,
+    /// E09 story 4: how far reading the links of older files has come.
+    pub link_backfill: tokio::sync::Mutex<scheduler::LinkBackfill>,
     /// Build sweep passes (dead-build retries and build metrics) this
     /// process has finished, off the scheduler loop (story 6.3 review
     /// F426).
@@ -775,9 +777,7 @@ pub async fn start_with_apis(
             names.get(ty).and_then(|t| t.normalise_name(n).ok())
         }))
         .publish_jobs(Arc::new(move |repo, d| {
-            registry_build::plan_job_for(&plan_cfg, repo, d)
-                .into_iter()
-                .collect()
+            registry_build::plan_on_publish(&plan_cfg, repo, d)
         }));
 
     policies_name_registered_adapters(&store, &lifecycle).await?;
@@ -956,6 +956,7 @@ pub async fn start_with_apis(
         scheduler_active: AtomicBool::new(false),
         scheduler_fencing: AtomicI64::new(0),
         scheduler_ticks: AtomicU64::new(0),
+        link_backfill: Default::default(),
         build_sweeps: AtomicU64::new(0),
         #[cfg(feature = "test-fixtures")]
         test_build_sweep_delay_ms: AtomicU64::new(0),

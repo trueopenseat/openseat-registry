@@ -223,6 +223,10 @@ pub mod kind {
     /// E09 story 4: reads what one stored file names, for a file taken in
     /// by a build that did not record it.
     pub const LINKS_SCAN: &str = "links.scan";
+    /// E06 story 6.5: plans the published sources again after the
+    /// configuration came to build more (a target, R minor or image added
+    /// or switched on again), page by page.
+    pub const BUILD_SCOPE: &str = "build.scope";
 }
 
 /// Job priority bands: lower runs first (AD-32).
@@ -236,12 +240,38 @@ pub mod priority {
     pub const BUILD: i64 = 60;
     /// E06 tier 2 (on demand: a client fell back to source); story 6.2.
     pub const BUILD_ON_DEMAND: i64 = 62;
+    /// E06 story 6.5 (ruling F482): what only the `build.scope` pass asks
+    /// for, whatever tier wants it: after new publications and requests,
+    /// before ranked builds. It can wait for good while hosted and
+    /// on-demand builds use the whole budget or hold every slot.
+    pub const BUILD_BACKLOG: i64 = 63;
     /// E06 tier 3 (demand-ranked top N plus closure), below hosted and on
-    /// demand; past `build.daily_cpu_hours` its band is not leased.
+    /// demand. Past `build.daily_cpu_hours` no band above
+    /// [`BUILD_ON_DEMAND`] is leased: neither this one nor the backlog's.
     pub const BUILD_RANKED: i64 = 66;
+    /// A build cancelled because it left the scope (E06 story 6.5, ruling
+    /// F482): above every build band, so the plan that queues it again
+    /// sets its band (an enqueue only ever raises a job). Never leased at
+    /// this band: the job is dead.
+    pub const BUILD_CANCELLED: i64 = 99;
     /// E06 story 6.4: binary imports and the scans of what they stage,
     /// between on-demand and ranked builds.
     pub const IMPORT: i64 = 64;
     pub const RESCAN: i64 = 80;
     pub const HOUSEKEEPING: i64 = 90;
+
+    /// Ruling F482: the backlog runs after what is asked for now and before
+    /// ranked builds, and a cancelled build is below every band.
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn build_bands_are_in_order() {
+            let bands = [BUILD, BUILD_ON_DEMAND, BUILD_BACKLOG, BUILD_RANKED];
+            assert_eq!(bands, [60, 62, 63, 66]);
+            assert!(bands.is_sorted());
+            assert!(bands.iter().all(|b| *b < BUILD_CANCELLED));
+        }
+    }
 }

@@ -77,10 +77,19 @@ pub async fn start_text(
     extra: &str,
     at: Option<i64>,
 ) -> (Reg, Arc<OffsetClock>, String) {
+    start_config(b, &format!("{extra}{}", build_section(minors, build)), at).await
+}
+
+/// As [`start_text`], with `sections` (its `[build]` included) as the
+/// config beyond the test's own.
+pub async fn start_config(
+    b: Backend,
+    sections: &str,
+    at: Option<i64>,
+) -> (Reg, Arc<OffsetClock>, String) {
     let dir = tempfile::tempdir().unwrap();
     let mut text = config_text_timed(b, dir.path(), &osv(dir.path()), FAST).await;
-    text.push_str(extra);
-    text.push_str(&build_section(minors, build));
+    text.push_str(sections);
     let clock = Arc::new(OffsetClock::at(
         at.unwrap_or_else(registry_types::time::now_ms),
     ));
@@ -197,6 +206,7 @@ pub async fn quiet(reg: &Reg) {
             "build.plan",
             "build.demand",
             "build.rank",
+            "build.scope",
             "proxy.fetch",
             "scan",
         ] {

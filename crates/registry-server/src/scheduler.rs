@@ -120,6 +120,19 @@ impl InternalHandler for BuildRankHandler {
     }
 }
 
+/// `build.scope` (E06 story 6.5): a page of the pass that plans the
+/// published sources again after the configured scope grew.
+struct BuildScopeHandler(registry_build::Builds<SqlStore>);
+
+impl InternalHandler for BuildScopeHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.scope_pass(job))
+    }
+}
+
 /// `build.import` (E06 story 6.4): a proxy's binary import from the
 /// enabled upstream sources, through the full gate. A run can be long: it
 /// ends when the scheduler's work here stops, and the job runs again.
@@ -131,6 +144,19 @@ impl InternalHandler for BuildImportHandler {
         job: &'a Job,
     ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
         Box::pin(self.0.import(job, self.1.clone()))
+    }
+}
+
+/// `links.scan` (E09 story 4): what one stored file names, for a file an
+/// older build took in.
+struct LinkScanHandler(Repos<SqlStore>);
+
+impl InternalHandler for LinkScanHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.scan_links(job))
     }
 }
 
@@ -395,9 +421,12 @@ where
     true
 }
 
-/// The build sweeps (story 6.3): dead builds retried and the build
-/// metrics computed. A pass that outlives this process's lease retries
-/// nothing twice: each retry is conditional on the dead instance it read
+/// The build sweeps: first (story 6.5) the configured scope is applied
+/// (what left it is cancelled, and a `build.scope` pass queued when it
+/// grew), then dead builds are retried and the build metrics computed
+/// (story 6.3). The first pass runs right after this process becomes the
+/// scheduler. A pass that outlives this process's lease retries nothing
+/// twice: each retry is conditional on the dead instance it read
 /// (`retry_dead_build` matches `finished_at`; conformance
 /// `build_subjects_triage_and_retry`).
 async fn build_sweeps(state: &AppState) {
@@ -408,6 +437,7 @@ async fn build_sweeps(state: &AppState) {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
     }
+    apply_build_scope(state).await;
     retry_dead_builds(state).await;
     report_build_metrics(state).await;
     state.build_sweeps.fetch_add(1, Ordering::SeqCst);
@@ -461,14 +491,47 @@ async fn housekeeping_on_loop(
         queue_proxy_syncs(state).await;
         queue_build_ranks(state).await;
         queue_build_imports(state).await;
+        queue_link_scans(state).await;
     }
     Ok(())
+}
+
+/// E06 story 6.5 (R11): queued builds the configuration no longer wants
+/// are cancelled, and the published sources planned again when it wants
+/// more than the last pass planned for. Cancelling needs no configured
+/// target: with every one switched off, everything queued is out of scope.
+/// Public for the tests.
+pub async fn apply_build_scope(state: &AppState) {
+    let fence = registry_store::Fence {
+        lease: LEASE,
+        fencing: state.scheduler_fencing.load(Ordering::SeqCst),
+    };
+    match state.builds.enter_scope(Some(fence)).await {
+        Ok((cancelled, planning)) => {
+            for (target, cancelled) in cancelled {
+                tracing::info!(
+                    %target,
+                    cancelled,
+                    event = "build.cancelled",
+                    "queued builds of a target, R minor or image no longer configured were cancelled"
+                );
+            }
+            if planning {
+                state.jobs.notify_enqueued();
+            }
+        }
+        // Another scheduler took over: its sweep does this.
+        Err(e) if fenced(&e) => {}
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "applying the configured build scope failed")
+        }
+    }
 }
 
 /// E06 story 6.3 crit 3: builds dead for infrastructure whose backoff is
 /// over are queued again, and what they blocked is planned again.
 async fn retry_dead_builds(state: &AppState) {
-    if state.builds.config().targets.is_empty() {
+    if !state.builds.config().builds() {
         return;
     }
     match state.builds.retry_dead().await {
@@ -502,7 +565,7 @@ async fn retry_dead_builds(state: &AppState) {
 /// `registry.build.infrastructure_attempts` of each enabled target.
 async fn report_build_metrics(state: &AppState) {
     let cfg = state.builds.config();
-    if cfg.targets.is_empty() {
+    if !cfg.builds() {
         return;
     }
     let m = &state.lease.metrics;
@@ -557,7 +620,7 @@ async fn report_build_metrics(state: &AppState) {
 /// tier is on (E06 story 6.2); keyed by the UTC day, so once a day.
 async fn queue_build_ranks(state: &AppState) {
     let cfg = state.builds.config();
-    if cfg.targets.is_empty() || !cfg.policy.contains(&registry_build::Tier::Ranked) {
+    if !cfg.builds() || !cfg.policy.contains(&registry_build::Tier::Ranked) {
         return;
     }
     let repos = match state.repos.repositories_of_type(registry_build::CRAN).await {
@@ -602,6 +665,59 @@ async fn queue_build_imports(state: &AppState) {
         },
         Err(e) => {
             tracing::warn!(code = %e.code, error = %e.message, "listing binary imports to queue failed")
+        }
+    }
+}
+
+/// How far the backfill of what stored files name has come (E09 story 4).
+#[derive(Default)]
+pub struct LinkBackfill {
+    /// Files not read yet at the last pass; `None` before the first.
+    unread: Option<i64>,
+    /// When to look again after a pass that found none.
+    next_at: i64,
+}
+
+/// How long the backfill rests once nothing is left to read: only a file an
+/// older process takes in meanwhile (a rolling upgrade, a rollback) makes
+/// work again, and looking reads every file's row.
+const LINK_BACKFILL_REST_MS: i64 = 600_000;
+
+/// Queues the reading of stored files whose links are not recorded, a
+/// bounded number at once, and says when none is left.
+async fn queue_link_scans(state: &AppState) {
+    let mut b = state.link_backfill.lock().await;
+    let now = state.clock.now();
+    if now < b.next_at {
+        return;
+    }
+    match state.repos.queue_link_scans().await {
+        Ok(s) => {
+            let (unread, incomplete) = (s.coverage.unread, s.coverage.incomplete);
+            if unread > 0 {
+                tracing::info!(
+                    unread,
+                    queued = s.queued,
+                    event = "links.backfill",
+                    "reading what files taken in earlier name"
+                );
+            } else {
+                b.next_at = now.saturating_add(LINK_BACKFILL_REST_MS);
+                if b.unread != Some(0) {
+                    tracing::info!(
+                        incomplete,
+                        event = "links.backfill_done",
+                        "what every stored file names has been read"
+                    );
+                }
+            }
+            b.unread = Some(unread);
+            if s.queued > 0 {
+                state.jobs.notify_enqueued();
+            }
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "queueing link scans failed")
         }
     }
 }
@@ -825,6 +941,8 @@ fn start_workers(
     let build_plan: Arc<dyn InternalHandler> = Arc::new(BuildPlanHandler(state.builds.clone()));
     let build_demand: Arc<dyn InternalHandler> = Arc::new(BuildDemandHandler(state.builds.clone()));
     let build_rank: Arc<dyn InternalHandler> = Arc::new(BuildRankHandler(state.builds.clone()));
+    let build_scope: Arc<dyn InternalHandler> = Arc::new(BuildScopeHandler(state.builds.clone()));
+    let link_scan: Arc<dyn InternalHandler> = Arc::new(LinkScanHandler(state.repos.clone()));
     let build_import: Arc<dyn InternalHandler> =
         Arc::new(BuildImportHandler(state.builds.clone(), rx.clone()));
     let mut handles = Vec::new();
@@ -840,7 +958,12 @@ fn start_workers(
         (kind::BUILD_DEMAND, "build-demand", build_demand),
         (kind::BUILD_RANK, "build-rank", build_rank),
         (kind::BUILD_IMPORT, "build-import", build_import),
+        (kind::LINKS_SCAN, "link-scan", link_scan),
+        (kind::BUILD_SCOPE, "build-scope", build_scope),
     ] {
+        // E09 story 4: a backfill reads whole archives and nobody waits
+        // for it: one at a time.
+        let n = if k == kind::LINKS_SCAN { 1 } else { n };
         for i in 0..n.max(1) {
             let jobs = state.jobs.clone();
             let handler = handler.clone();

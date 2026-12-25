@@ -5,6 +5,7 @@
 //! (INV-7) and no type can run package code in the server (INV-2). E04
 //! puts a Starlark type behind the same trait.
 
+pub use registry_store::{FileLink, FileLinks};
 use registry_types::{Error, RegistryCode};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -1748,6 +1749,23 @@ pub trait RepoType: Send + Sync + 'static {
         _archive: &ArchiveReader,
     ) -> Result<Vec<Sidecar>, TypeError> {
         Ok(Vec::new())
+    }
+    /// Native only (E09 story 4): whether files of the type name others by
+    /// a link the host records ([`RepoType::links`]). The scheduler then
+    /// also reads the files taken in before this was recorded.
+    fn has_links(&self) -> bool {
+        false
+    }
+    /// Whether a file of `package` can name any: one that cannot is
+    /// recorded as naming nothing without its archive being read.
+    fn names_links(&self, _package: &str) -> bool {
+        self.has_links()
+    }
+    /// What a file names, from the facts this build's [`RepoType::facts`]
+    /// gave of it (never stored ones, which an older build may have
+    /// written).
+    fn links(&self, _facts: &Value) -> FileLinks {
+        FileLinks::default()
     }
     /// Whether uploads are checked against the identities the repository's
     /// claimed files carry ([`RepoType::identity_conflict`]; story 9.1

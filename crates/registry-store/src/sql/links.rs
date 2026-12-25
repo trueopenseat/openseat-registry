@@ -1,7 +1,7 @@
 //! What stored files name (E09 story 4; migration 0027).
 
 use super::{SqlStore, get, map_error, parsed};
-use crate::model::{FileLink, FileLinks, LinkCoverage, UnreadFile};
+use crate::model::{FileLink, FileLinks, LinkCoverage};
 use crate::repo::{LinkRepo, StoreError, StoreResult};
 use registry_types::Millis;
 use registry_types::event::kind;
@@ -12,12 +12,16 @@ use sqlx::{Any, Transaction};
 /// transaction holds the event counter.
 const ROWS: usize = 200;
 
-/// The files repositories hold: `d` a current decision that is not
-/// `rejected`, `a` its artifact, `s` its scan row or NULL.
+/// The files of a type (`$1`) some repository holds (a current decision
+/// that is not `rejected`): `a` its artifact, `s` its scan row or NULL.
 const HELD: &str = "FROM artifacts a LEFT JOIN file_link_scans s ON s.artifact_id = a.id
-    WHERE a.repo_type = $1 AND EXISTS (
-        SELECT 1 FROM decisions d WHERE d.artifact_id = a.id AND d.current = 1
-            AND d.state <> 'rejected' AND ($2 = '' OR d.repo_id = $2))";
+    WHERE a.repo_type = $1 AND EXISTS (SELECT 1 FROM decisions d
+        WHERE d.artifact_id = a.id AND d.current = 1 AND d.state <> 'rejected')";
+
+/// As [`HELD`], of one repository (`$2`).
+const HELD_BY: &str = "FROM decisions d JOIN artifacts a ON a.id = d.artifact_id
+    LEFT JOIN file_link_scans s ON s.artifact_id = a.id
+    WHERE a.repo_type = $1 AND d.repo_id = $2 AND d.current = 1 AND d.state <> 'rejected'";
 
 /// Writes what `artifact` names, unless a complete record is there.
 pub(super) async fn write_links(
@@ -135,20 +139,17 @@ impl LinkRepo for SqlStore {
         repo_type: &str,
         retry_dead: Millis,
         limit: i64,
-    ) -> StoreResult<Vec<UnreadFile>> {
-        // A done job without a scan row (its file was read as nothing a
-        // repository held) is no reason to leave the file out.
+    ) -> StoreResult<Vec<ArtifactId>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT a.id AS id, a.repo_type AS repo_type, a.package AS package {HELD}
+            "SELECT a.id AS id {HELD}
                 AND s.artifact_id IS NULL
-                AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind = $3
-                    AND j.idempotency_key = $4 || a.id
+                AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind = $2
+                    AND j.idempotency_key = $3 || a.id
                     AND (j.state IN ('queued', 'leased', 'failed')
-                        OR (j.state = 'dead' AND j.finished_at > $5)))
-             ORDER BY a.id LIMIT $6"
+                        OR (j.state = 'dead' AND j.finished_at > $4)))
+             ORDER BY a.id LIMIT $5"
         )))
         .bind(repo_type.to_owned())
-        .bind(String::new())
         .bind(kind::LINKS_SCAN.to_owned())
         .bind(crate::kinds::LINKS_SCAN_KEY.to_owned())
         .bind(retry_dead)
@@ -156,15 +157,7 @@ impl LinkRepo for SqlStore {
         .fetch_all(&self.readers)
         .await
         .map_err(map_error)?;
-        rows.iter()
-            .map(|r| {
-                Ok(UnreadFile {
-                    artifact_id: parsed(r, "id")?,
-                    repo_type: get(r, "repo_type")?,
-                    package: get(r, "package")?,
-                })
-            })
-            .collect()
+        rows.iter().map(|r| parsed(r, "id")).collect()
     }
 
     async fn link_coverage(
@@ -172,15 +165,16 @@ impl LinkRepo for SqlStore {
         repo_type: &str,
         repo: Option<RepoId>,
     ) -> StoreResult<LinkCoverage> {
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let held = if repo.is_some() { HELD_BY } else { HELD };
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(CASE WHEN s.artifact_id IS NULL THEN 1 END) AS unread,
-                COUNT(CASE WHEN s.complete = 0 THEN 1 END) AS incomplete {HELD}"
+                COUNT(CASE WHEN s.complete = 0 THEN 1 END) AS incomplete {held}"
         )))
-        .bind(repo_type.to_owned())
-        .bind(repo.map(|r| r.to_string()).unwrap_or_default())
-        .fetch_one(&self.readers)
-        .await
-        .map_err(map_error)?;
+        .bind(repo_type.to_owned());
+        if let Some(r) = repo {
+            q = q.bind(r.to_string());
+        }
+        let row = q.fetch_one(&self.readers).await.map_err(map_error)?;
         Ok(LinkCoverage {
             unread: get(&row, "unread")?,
             incomplete: get(&row, "incomplete")?,

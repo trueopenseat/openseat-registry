@@ -134,7 +134,8 @@ pub struct Provenance {
     pub r_minor: String,
     pub image: String,
     pub image_digest: String,
-    /// The R version that built it (`Built:` of its DESCRIPTION).
+    /// The R version that built it (`Built:` of its DESCRIPTION); empty
+    /// with a failure, which left no binary to read it from.
     pub r_version: String,
     pub source_digest: String,
     pub deps: Vec<InstalledDep>,
@@ -145,7 +146,8 @@ pub struct Provenance {
     pub log: Output,
     /// The runner's worker name and version.
     pub runner: String,
-    /// The engine that ran the container (`podman 5.0.3, rootless`).
+    /// The engine that ran the container and, from story 6.5, the platform
+    /// it runs (`podman 5.0.3, rootless, linux/arm64`).
     pub engine: String,
 }
 
@@ -205,7 +207,10 @@ pub struct BuildResult {
     pub binary: Option<Output>,
     /// The build log, always.
     pub log: Output,
-    /// A `built` result's provenance.
+    /// What the build ran in: required of a `built` result. A `failed` one
+    /// carries it from story 6.5 (an older registry ignores it there), so
+    /// that the registry can check its `engine`'s platform; without it, a
+    /// failure is accepted for an x86_64 target only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Provenance>,
     /// A `failed` result's reason.

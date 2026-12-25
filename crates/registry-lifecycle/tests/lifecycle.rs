@@ -1901,3 +1901,130 @@ async fn a_verdict_answered_for_an_unannounced_scan_is_shared_without_a_scan() {
         scans().await
     );
 }
+
+/// E06 story 6.5 (ruling F481): an unyank writes what the `publish_jobs`
+/// hook gives for the decision as published, in its own commit; a yank and
+/// a derived file's unyank write nothing; a yanked file quarantined by
+/// policy is unyanked and quarantined in one commit that queues one job.
+#[tokio::test]
+async fn an_unyank_writes_what_a_publication_does() {
+    use registry_store::kinds::build_plan_job;
+    use registry_types::id::DecisionId;
+    type Calls = Arc<std::sync::Mutex<Vec<(DecisionId, DecisionState)>>>;
+    let (_dir, lc, blobs, repo) = setup().await;
+    let calls = Calls::default();
+    let seen = calls.clone();
+    let lc = lc.publish_jobs(Arc::new(move |repo, d| {
+        let mut calls = seen.lock().unwrap();
+        calls.push((d.id, d.state));
+        let mut ob = Outbox::new();
+        let mut job = build_plan_job(repo.id, d.id);
+        // Which calls the stored row went through.
+        job.payload["call"] = calls.len().into();
+        ob.job(job);
+        ob
+    }));
+    let take = || std::mem::take(&mut *calls.lock().unwrap());
+    let p = Principal::bootstrap_admin();
+    let (d, a) = staged(&lc, &blobs, &repo, "1.0", b"yanked").await;
+    lc.validated(&p, &repo, &d, &a, 10).await.unwrap();
+    lc.record_verdict(None, clean(a.digest)).await.unwrap();
+    assert_eq!(take(), [(d.id, DecisionState::Published)]);
+
+    let plan = async || {
+        let key = format!("build.plan:{}", d.id);
+        lc.store().job_by_key("build.plan", &key).await.unwrap()
+    };
+    // Its first plan ran: only a new enqueue queues it again.
+    let run = async || {
+        let q = registry_store::LeaseQuery {
+            kinds: vec!["build.plan".into()],
+            capabilities: vec![],
+            max: 10,
+            holder: "test".into(),
+            ttl: 60_000,
+            pools: None,
+            cap: None,
+        };
+        let now = registry_types::time::now_ms();
+        let got = lc.store().lease_jobs(&q, now).await.unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        let j = &got[0];
+        let key = &j.idempotency_key;
+        lc.store()
+            .complete_job(j.id, j.fencing, key, None, Outbox::new(), now)
+            .await
+            .unwrap();
+    };
+    run().await;
+    let admin = async |t: Transition| {
+        let d = lc.store().decision(d.id).await.unwrap().unwrap();
+        lc.transition(&p, d.id, t, d.revision, None).await.unwrap()
+    };
+    admin(Transition::Yank).await;
+    assert_eq!(take(), [], "a yank plans nothing");
+    assert_eq!(plan().await.unwrap().state, registry_types::JobState::Done);
+    admin(Transition::Unyank).await;
+    assert_eq!(take(), [(d.id, DecisionState::Published)]);
+    assert_eq!(
+        plan().await.unwrap().state,
+        registry_types::JobState::Queued,
+        "queued by the unyank's commit"
+    );
+
+    // A file derived from it: no hook, whatever its moves.
+    let st = blobs
+        .stage(bytes_stream(Bytes::from_static(b"derived")), 1 << 20)
+        .await
+        .unwrap();
+    let blob = blobs.promote(st, None).await.unwrap();
+    let binary = NewArtifact {
+        repo_type: "stub".into(),
+        package: "pkg".into(),
+        version: "1.0".into(),
+        filename: "linux/pkg-1.0.tar.gz".into(),
+        media_type: MEDIA.into(),
+        purl: "pkg:generic/pkg@1.0".into(),
+        script_digest: None,
+    };
+    let Staged::New(derived, _) = lc
+        .stage_derived(&p, &repo, binary, &blob, serde_json::json!({}), d.id)
+        .await
+        .unwrap()
+    else {
+        panic!("new");
+    };
+    let derived = lc.publish_derived(&repo, &derived).await.unwrap();
+    let y = lc
+        .transition(&p, derived.id, Transition::Yank, derived.revision, None)
+        .await
+        .unwrap();
+    lc.transition(&p, derived.id, Transition::Unyank, y.revision, None)
+        .await
+        .unwrap();
+    assert_eq!(take(), []);
+
+    // Yanked, then found malicious: unyanked and quarantined at once.
+    run().await;
+    admin(Transition::Yank).await;
+    let mut malicious = clean(a.digest);
+    malicious.verdict = "malicious".into();
+    malicious.adapter_version = "2".into();
+    lc.record_verdict(None, malicious).await.unwrap();
+    let now = lc.store().decision(d.id).await.unwrap().unwrap();
+    assert_eq!(now.state, DecisionState::Quarantined);
+    assert_eq!(
+        take(),
+        [
+            (d.id, DecisionState::Published),
+            (d.id, DecisionState::Quarantined)
+        ]
+    );
+    let queued = lc
+        .store()
+        .list_jobs(None, Some("build.plan"), None, 100)
+        .await
+        .unwrap();
+    assert_eq!(queued.len(), 1, "one key, one job: {queued:?}");
+    assert_eq!(queued[0].state, registry_types::JobState::Queued);
+}
