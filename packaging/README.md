@@ -544,6 +544,20 @@ daily_cpu_hours`, and each failure shows its `retries`. A build of a
 target, R minor or image no longer configured is not retried. The builds such a build blocked are
 planned again by every sweep until their plan has re-armed them.
 
+Package failures are kept: such a build is not tried again until an input
+changes. One of its inputs is its list of system requirements, resolved from
+the `SystemRequirements` of the package and of every package it installs
+(`Depends`, `Imports` and `LinkingTo`, directly or not: a runner installs
+them from source). A failed build whose list is one it never failed with is
+queued again, once per list, whatever its class: the log says
+`build.failure_reopened` with both lists, the failure leaves the listing and
+its `retries` counts the round. That happens when a dependency's new version
+needs something else, after an upgrade that ships other rules, and, for
+builds failed under a release that sent the package's own requirements only,
+after the upgrade: each sweep compares at most 100 failed builds not
+compared yet (`build.failures_examined`). A failure that stays keeps its
+triage note. Built binaries are never built again for this.
+
 ### Lease losses
 
 A build whose lease ran out (its runner died or could not heartbeat) is an
