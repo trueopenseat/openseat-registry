@@ -8,7 +8,8 @@ use super::{Backend, Reg, Resp, config_text_timed, start_text_clocked};
 use registry_eco_r::fixture::source_package;
 use registry_runner::Runner;
 use registry_runner::fake::FakeEngine;
-use registry_types::time::OffsetClock;
+use registry_store::LeaseRepo;
+use registry_types::time::{Clock, OffsetClock};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -284,4 +285,49 @@ pub fn binary_path(repo: &str, minor: &str, package: &str, version: &str) -> Str
 /// The PPM-compatible source path (a binary for R's `User-Agent`).
 pub fn ppm_path(repo: &str, package: &str, version: &str) -> String {
     format!("/default/{repo}/__linux__/noble/latest/src/contrib/{package}_{version}.tar.gz")
+}
+
+fn clock_now(reg: &Reg) -> i64 {
+    reg.state().clock.now()
+}
+
+/// Takes the scheduler's lease for another process, which holds it until
+/// [`resume`], and waits until this one's internal workers are stopped.
+pub async fn stand_down(reg: &Reg) -> registry_store::Lease {
+    let state = reg.state();
+    // Taken over in one statement, as if the lease had run out a day from
+    // now: released first, this scheduler's next renewal could get it back
+    // each time.
+    let store = &state.store;
+    let newer = store
+        .acquire_lease("scheduler", "newer", 3_600_000, clock_now(reg) + DAY_MS)
+        .await
+        .unwrap()
+        .expect("the lease");
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while state
+        .scheduler_active
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        assert!(std::time::Instant::now() < until, "never stood down");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    newer
+}
+
+/// Gives the lease of [`stand_down`] back: this process's workers go on.
+pub async fn resume(reg: &Reg) {
+    use std::sync::atomic::Ordering;
+    let state = reg.state();
+    let now = clock_now(reg);
+    let store = &state.store;
+    store
+        .release_lease("scheduler", "newer", now)
+        .await
+        .unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while !state.scheduler_active.load(Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < until, "never took it back");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

@@ -330,6 +330,11 @@ jobs:
       # feed entry on the bytes it replaced.
       - name: R rebuilds supersede binaries (story 6.7) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test build_supersede --locked
+      # Story 6.7 (E06 R2, R3; rulings F779-F788): the planner builds again
+      # what an input, an image or a quarantine changed, inside the budget,
+      # and replaces the binary.
+      - name: R rebuilds are planned (story 6.7) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test build_rebuild --locked
       # Story 6.7 (rulings F535-F539): the fleet floor: node records, raises
       # against starts and looks (advisory locks: Postgres only), and a node
       # that stops itself.

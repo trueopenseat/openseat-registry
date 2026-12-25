@@ -1217,6 +1217,110 @@ async fn a_rebuild_keeps_the_built_binarys_place_beside_an_import() {
     }
 }
 
+/// The table of the scope's section 1.5, by the planner itself: another image
+/// digest and a quarantined dependency each want the built binary again.
+/// While the import serves, nothing is built. The source quarantined, nothing
+/// either. The built binary first, it is replaced and keeps its place; held,
+/// it is replaced too, and the import never steps in.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_planner_rebuilds_behind_no_import() {
+    use common::build::{image, wait_text};
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("appd", "1.0", "");
+        up.add_package("appr", "1.0", "Imports: appd\n");
+        let src = ImportUpstream::start().await;
+        let imported = src.add_binary(&r_universe_dir("4.5"), "appr", "1.0", "4.5.1");
+        let (reg, _clock, text) = sched::start_text(b, &["4.5"], POLICY, "", None).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        fetch_sources(&reg, "cran", &["appd".into(), "appr".into()]).await;
+        reg.get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
+            .await;
+        sched::wait_builds(&reg, 60, |j| sched::of(j, "appr").len() == 1).await;
+        enable(&reg, "ru", "r-universe", &src.url, 10).await;
+        import_now(&reg).await;
+        let build = async |reg: &Reg, r: &str| {
+            let fake = FakeEngine::new().r_version("4.5", r);
+            let (runner, _work) = sched::runner(reg, &fake, &["4.5"]).await;
+            while sched::run_one(reg, &runner).await.is_some() {}
+            sched::quiet(reg).await;
+            reg.settle().await;
+        };
+        build(&reg, "4.5.1").await;
+        let live = binary_path("cran", "4.5", "appr", "1.0");
+        let file = format!("{TARGET}/4.5/appr_1.0.tar.gz");
+        let id = async |reg: &Reg, name: &str| {
+            let d = decision_of(reg, "cran", "appr", name).await.unwrap();
+            d["id"].as_str().unwrap().to_owned()
+        };
+        let moved = async |reg: &Reg, id: &str, t: &str, state: &str| {
+            let r = reg.transition(id, t).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+            reg.wait_state(id, state).await;
+            sched::quiet(reg).await;
+            reg.settle().await;
+        };
+        let serves = async |reg: &Reg, bytes: &[u8]| {
+            let got = reg.get(&live).await;
+            assert_eq!(got.status, StatusCode::OK);
+            assert!(got.body == bytes, "{b:?}: other bytes");
+            let md5 = md5_hex(bytes);
+            let t = wait_text(reg, &bin_index("cran"), 30, |t| t.contains(&md5)).await;
+            assert_eq!(t.matches("Package: appr\n").count(), 1, "{t}");
+        };
+        let builds = async |reg: &Reg| sched::of(&reg.jobs("build").await, "appr").len();
+        let first = id(&reg, &file).await;
+        serves(&reg, &imported).await;
+
+        // Another image: `appd` alone is built again, whose binary serves.
+        let again = text.replace(
+            image("4.5"),
+            &format!("registry.invalid/fake-r@sha256:{:064}", 99),
+        );
+        let reg = reg.restart(&again).await;
+        sched::wait_builds(&reg, 60, |j| sched::of(j, "appd").len() == 2).await;
+        sched::quiet(&reg).await;
+        assert_eq!(builds(&reg).await, 1, "{b:?}: the import serves");
+        let reg = reg.restart(&text).await;
+        sched::quiet(&reg).await;
+
+        // Not serving, for its source is quarantined: nothing is planned.
+        let source = id(&reg, "appr_1.0.tar.gz").await;
+        let appd = decision_of(&reg, "cran", "appd", "appd_1.0.tar.gz").await;
+        let appd = appd.unwrap()["id"].as_str().unwrap().to_owned();
+        moved(&reg, &source, "quarantine", "quarantined").await;
+        up.add_package("appd", "1.1", "");
+        reg.wait_text(&ppm_path("cran", "appd", "1.1"), |_| true)
+            .await;
+        moved(&reg, &appd, "quarantine", "quarantined").await;
+        assert_eq!(builds(&reg).await, 1, "{b:?}: its source is quarantined");
+        assert_eq!(id(&reg, &file).await, first);
+        assert_ne!(reg.get(&live).await.status, StatusCode::OK);
+        moved(&reg, &appd, "clear", "published").await;
+        moved(&reg, &source, "clear", "published").await;
+        serves(&reg, &imported).await;
+
+        // The import left and came back: the built binary is first. Held, it
+        // is built again and takes its own place, not the import.
+        let import = id(&reg, &imported_name("appr", "1.0")).await;
+        moved(&reg, &import, "quarantine", "quarantined").await;
+        moved(&reg, &import, "clear", "published").await;
+        let built = reg.get(&live).await.body;
+        assert_ne!(built, imported);
+        moved(&reg, &appd, "quarantine", "quarantined").await;
+        assert_eq!(reg.get(&live).await.status, StatusCode::FORBIDDEN);
+        sched::wait_builds(&reg, 30, |j| sched::of(j, "appr").len() == 2).await;
+        build(&reg, "4.5.2").await;
+        let second = reg.get(&live).await.body;
+        assert!(second != built && second != imported, "{b:?}");
+        serves(&reg, &second).await;
+        assert_ne!(id(&reg, &file).await, first);
+        assert_eq!(id(&reg, &imported_name("appr", "1.0")).await, import);
+        reg.stop().await;
+        up.stop();
+    }
+}
+
 /// Ruling F451 (and the defect it found): a built binary held for a
 /// dependency next to a published import. While the import is the
 /// key's first member, it is listed and served (the listing and the path

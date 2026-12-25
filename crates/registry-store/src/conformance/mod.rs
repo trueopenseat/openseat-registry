@@ -12,6 +12,7 @@ pub mod federation;
 pub mod identity;
 pub mod imports;
 pub mod jobs;
+pub mod rebuild;
 pub mod reopen;
 pub mod signin_logs;
 pub mod supersede;
@@ -132,6 +133,9 @@ where
     supersede::a_verdict_in_between_is_seen(&open().await).await;
     supersede::a_move_between_two_pages_is_not_missed(&open().await).await;
     supersede::one_name_two_rebuilds(&open().await).await;
+    rebuild::a_built_key_commits_its_plans(&open().await).await;
+    rebuild::what_holds_a_binary(&open().await).await;
+    rebuild::a_refusal_is_told_once(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
     concurrency::concurrent_leases_grant_each_job_once(&open().await).await;

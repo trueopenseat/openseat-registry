@@ -567,10 +567,11 @@ async fn crit3_failures_propagate_instead_of_retrying() {
 
 /// Crit 4 (R2): binaries of `linker` (LinkingTo `rcpplike`) and
 /// `importer` (Imports it) exist; `rcpplike` 1.1 is published: `linker`
-/// gets a new cache key, `importer` does not. Where its file name holds a
-/// binary already the new key is not built (INV-3; story 6.2 review F243,
-/// until story 6.7 supersedes it: owner decision F244) and a dependant counts it as built; where the name is
-/// free (a second repository) it is built and published.
+/// gets a new cache key and is built again, in the last band, where its file
+/// name holds the binary of the old one (story 6.7, owner decision F244,
+/// which ended F243); `importer` does not. A dependant does not wait for the
+/// rebuild. The build is shared: a second repository, where the name is free,
+/// publishes it.
 #[tokio::test(flavor = "multi_thread")]
 async fn crit4_only_linking_to_changes_rebuild_reverse_dependencies() {
     for b in backends() {
@@ -613,19 +614,20 @@ async fn crit4_only_linking_to_changes_rebuild_reverse_dependencies() {
         wait_builds(&reg, 30, |j| of(j, "rcpplike").len() == 2).await;
         quiet(&reg).await;
         let jobs = reg.jobs("build").await;
-        // Story 6.2 review F243: internal-r holds linker's binary under its
-        // file name, which keeps its first binary (INV-3): the new key
-        // would never be served there, so it is not built there.
-        assert_eq!(of(&jobs, "linker").len(), 1, "{jobs:#?}");
+        // Story 6.7 (F244): it is to take the name of linker's binary over,
+        // which is served meanwhile, so it comes after everything else.
+        let linker = of(&jobs, "linker");
+        assert_eq!(linker.len(), 2, "{jobs:#?}");
+        let new = linker.iter().find(|j| j["idempotency_key"] != linker_key);
+        assert_eq!(new.unwrap()["priority"], priority::BUILD_REBUILD);
         assert_eq!(
             of(&jobs, "importer").len(),
             1,
             "an Imports dependant is not rebuilt"
         );
-        // A dependant published now: the skipped key counts as built for
-        // it (its dependencies install from source), so it waits only on
-        // rcpplike 1.1, not blocked by a key nobody builds; it is built
-        // below.
+        // A dependant published now: the served binary counts as built for
+        // it (its dependencies install from source), so it does not wait for
+        // the rebuild (F779); it is built below.
         publish(&reg, "internal-r", "linkuser", "1.0", "Imports: linker\n").await;
         let jobs = wait_builds(&reg, 30, |j| of(j, "linkuser").len() == 1).await;
         quiet(&reg).await;
@@ -639,8 +641,7 @@ async fn crit4_only_linking_to_changes_rebuild_reverse_dependencies() {
         assert!(user["result"].is_null(), "{user}");
 
         // Where the file name is free (a second repository holding the
-        // same sources), linker is built under the new cache key and
-        // published.
+        // same sources), the same build is wanted, now for a client.
         hosted(&reg, "second-r").await;
         publish(&reg, "second-r", "rcpplike", "1.1", "").await;
         publish(&reg, "second-r", "linker", "1.0", "LinkingTo: rcpplike\n").await;
@@ -666,8 +667,15 @@ async fn crit4_only_linking_to_changes_rebuild_reverse_dependencies() {
         assert!(built.contains(&"linkuser".to_owned()), "{built:?}");
         let canonical = binary_path("second-r", "4.5", "linker", "1.0");
         wait_text(&reg, &canonical, 30, |_| true).await;
-        // INV-3: internal-r keeps its first binary.
+        // One binary holds the name in internal-r too: the new one.
         assert_eq!(binaries(&reg, "internal-r", "linker").await.len(), 1);
+        quiet(&reg).await;
+        assert_eq!(
+            reg.admin_get(&binary_path("internal-r", "4.5", "linker", "1.0"))
+                .await
+                .body,
+            reg.admin_get(&canonical).await.body
+        );
         reg.stop().await;
     }
 }

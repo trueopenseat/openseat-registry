@@ -3,10 +3,16 @@
 
 use super::Reg;
 use super::build::TARGET;
+use registry_lifecycle::policy::{
+    BoxFuture, CheckError, DecideRunner, DecideScript, ScriptAnswer, ScriptFault,
+};
 use registry_lifecycle::{SupersedeCause, Supersession};
 use registry_store::{Decision, LifecycleRepo};
 use registry_types::{Digest, Result};
+use serde_json::Value;
 use sqlx::Connection;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub fn why(cause: SupersedeCause) -> Supersession {
     Supersession {
@@ -100,4 +106,44 @@ pub async fn supersede(
     st.repos
         .supersede_derived(&r, old, digest(bytes), &why(cause))
         .await
+}
+
+/// A `[decide]` runner that answers what it was last told, counting.
+pub struct Told {
+    pub answer: Mutex<Result<ScriptAnswer, ScriptFault>>,
+    pub asked: AtomicUsize,
+}
+
+impl DecideRunner for Told {
+    fn check<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<i64, CheckError>> {
+        Box::pin(async { Ok(1) })
+    }
+    fn decide<'a>(
+        &'a self,
+        _: &'a DecideScript,
+        _: Value,
+    ) -> BoxFuture<'a, Result<ScriptAnswer, ScriptFault>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { self.answer.lock().unwrap().clone() })
+    }
+}
+
+impl Told {
+    pub fn that(answer: Result<ScriptAnswer, ScriptFault>) -> Arc<Self> {
+        Arc::new(Self {
+            answer: Mutex::new(answer),
+            asked: AtomicUsize::new(0),
+        })
+    }
+}
+
+/// The policy of `repo` has a `[decide]` script, which allows everything.
+pub async fn asks_a_script(reg: &Reg, repo: &str) {
+    let toml = "api = 1\n[decide]\nscript = '''\npolicy(api = 1)\n\ndef decide(ctx):\n    return allow\n'''\n";
+    let url = format!("{}/api/v1/orgs/default/repos/{repo}/policy", reg.base);
+    let put = reg.http.put(url).bearer_auth(&reg.token);
+    let r = reg
+        .send(put.header("content-type", "application/toml").body(toml))
+        .await;
+    assert!(r.status.is_success(), "{}", r.json());
 }
