@@ -78,9 +78,9 @@ fn no_file() -> Error {
 }
 
 /// A member of a virtual repository, with its settings.
-struct Member {
-    repo: Repository,
-    settings: RepoSettings,
+pub(crate) struct Member {
+    pub(crate) repo: Repository,
+    pub(crate) settings: RepoSettings,
 }
 
 /// A virtual as its dated views resolve it (see [`Repos::virtual_at`]).
@@ -1062,7 +1062,7 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     /// The members of a virtual, in order. A member that no longer exists
     /// or does not parse is skipped.
-    async fn members(&self, repo: &Repository) -> Result<Vec<Member>> {
+    pub(crate) async fn members(&self, repo: &Repository) -> Result<Vec<Member>> {
         let mut out = Vec::new();
         for id in self.store.virtual_members(repo.id).await? {
             let Some(r) = self.store.repository(id).await? else {

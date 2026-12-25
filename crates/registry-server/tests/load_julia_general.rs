@@ -24,7 +24,7 @@
 mod common;
 
 use common::julia_upstream::FakePkgServer;
-use common::replica::{HaCluster, Replica, hand_to_nobody};
+use common::replica::{BIN, HaCluster, Replica, hand_to_nobody};
 use common::{Backend, Reg};
 use registry_eco_julia::fixture::GENERAL_UUID;
 use registry_eco_julia::fixture::general::{FIGURES, Generator, Scale};
@@ -76,7 +76,14 @@ struct Limits {
 struct Runs {
     profiles: Vec<String>,
     reads: Vec<String>,
+    /// The profiles whose `proxy` read is measured on another build too
+    /// ([`BASE`]), just before this one's.
+    compare: Vec<String>,
 }
+
+/// Names the server binary of the commit to compare with: a test build, as
+/// this one, so that it counts the same.
+const BASE: &str = "REGISTRY_LOAD_BASE_BIN";
 
 fn dur(text: &str) -> Duration {
     registry_types::time::parse_duration(text).unwrap()
@@ -403,7 +410,7 @@ struct Install {
     _cluster: Option<HaCluster>,
 }
 
-async fn install(profile: &str) -> Install {
+async fn install(profile: &str, bin: &Path) -> Install {
     let env = [
         ("OPENSEAT_LOG", "info,registry_repo::phases=debug"),
         ("OPENSEAT_COUNT_STORE", "1"),
@@ -444,7 +451,7 @@ async fn install(profile: &str) -> Install {
     let (config, log) = (home.join("server.toml"), home.join("server.log"));
     std::fs::write(&config, json_logs(text)).unwrap();
     hand_to_nobody(home);
-    let replica = Replica::spawn_with("server", &config, "serve,scheduler", &log, &env);
+    let replica = Replica::spawn_bin(bin, "server", &config, "serve,scheduler", &log, &env);
     let follow = Follow::start(&log, replica.pid());
     let token = token.unwrap_or_else(|| {
         let file = match backend {
@@ -561,11 +568,17 @@ fn rows(phases: &[PhaseSeen]) -> Vec<Value> {
 }
 
 /// One cold read on a fresh install: its row of the report.
-async fn one_run(file: &RunFile, up: &Upstream, profile: &str, read: &str) -> (Value, Verdict) {
+async fn one_run(
+    file: &RunFile,
+    up: &Upstream,
+    bin: &Path,
+    profile: &str,
+    read: &str,
+) -> (Value, Verdict) {
     let load_average = load_average();
     let server = FakePkgServer::start().await;
     server.serve_packed(GENERAL_UUID, &up.hash, up.tarball.clone());
-    let mut i = install(profile).await;
+    let mut i = install(profile, bin).await;
     let pid = i.replica.pid();
     let reg = &i.reg;
     let is_virtual = match read {
@@ -750,6 +763,63 @@ fn cell(v: &Value) -> String {
     }
 }
 
+/// A count of the row's sync. A phase says what it counted as it ends, so
+/// that of a sync cut off leaves out the phase it was in, which can be
+/// nearly all of it.
+fn counted(row: &Value, field: &str) -> String {
+    let (sync, n) = (&row["sync"], cell(&row["sync"][field]));
+    let last = sync["phases"].as_array().and_then(|p| p.last());
+    match last {
+        Some(p) if sync["finished"] != true => {
+            format!("{n} until `{}` ended, not counted since", cell(&p["phase"]))
+        }
+        _ => n,
+    }
+}
+
+/// The rows measured on the base build, each over this build's own.
+fn compared(out: &mut String, doc: &Value) {
+    let base = doc["base"].as_array().map_or(&[][..], Vec::as_slice);
+    if base.is_empty() {
+        return;
+    }
+    out.push_str("\nAgainst the base, on this machine, the base first:\n\n| profile | build | served after (ms) | sync (ms) | observe | package_render | documents checked | documents written | peak RSS (kB) |\n|---|---|---|---|---|---|---|---|---|\n");
+    for b in base {
+        let head = doc["runs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|h| h["profile"] == b["profile"] && h["read"] == b["read"]);
+        for (name, r) in [("base", Some(b)), ("this", head)] {
+            let Some(r) = r else { continue };
+            let phase = |name: &str| {
+                let ps = r["sync"]["phases"].as_array().into_iter().flatten();
+                let p = ps.into_iter().find(|p| p["phase"] == name);
+                p.map_or_else(|| "not ended".to_owned(), |p| cell(&p["ms"]))
+            };
+            let _ = writeln!(
+                out,
+                "| {} | {name} | {} | {} | {} | {} | {} | {} | {} |",
+                cell(&r["profile"]),
+                r["served_ms"].as_u64().map_or_else(
+                    || format!("not served ({})", cell(&r["gate"])),
+                    |n| n.to_string()
+                ),
+                if r["sync"]["finished"] == true {
+                    cell(&r["sync"]["ms"])
+                } else {
+                    "not finished".to_owned()
+                },
+                phase("observe"),
+                phase("package_render"),
+                counted(r, "blob_checks"),
+                counted(r, "blob_writes"),
+                cell(&r["peak_rss_kb"]),
+            );
+        }
+    }
+}
+
 /// The report as a page (the job's summary).
 fn page(doc: &Value) -> String {
     let mut out = String::from("## Julia General-scale first sync\n\n");
@@ -774,12 +844,12 @@ fn page(doc: &Value) -> String {
         cell(&doc["gate"]["hold"]),
         doc["gate"]["enforced"],
     );
-    out.push_str("| profile | read | first answer | served after (ms) | gate | sync (ms) | statements by the server | transactions | documents written | other root renders | next root render (ms) | peak RSS (kB) |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+    out.push_str("| profile | read | first answer | served after (ms) | gate | sync (ms) | statements by the server | transactions | documents checked | documents written | other root renders | next root render (ms) | peak RSS (kB) |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     for r in doc["runs"].as_array().into_iter().flatten() {
         let a = &r["answers"][0];
         let _ = writeln!(
             out,
-            "| {} | {} | {} at {} ms | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} at {} ms | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             cell(&r["profile"]),
             cell(&r["read"]),
             cell(&a["status"]),
@@ -793,9 +863,10 @@ fn page(doc: &Value) -> String {
             } else {
                 "not finished".to_owned()
             },
-            cell(&r["sync"]["statements"]),
-            cell(&r["sync"]["transactions"]),
-            cell(&r["sync"]["blob_writes"]),
+            counted(r, "statements"),
+            counted(r, "transactions"),
+            counted(r, "blob_checks"),
+            counted(r, "blob_writes"),
             r["other_root_renders"].as_array().map_or(0, Vec::len),
             if r["next_root_render_state"] == "finished" {
                 cell(&r["next_root_render"]["ms"])
@@ -805,6 +876,7 @@ fn page(doc: &Value) -> String {
             cell(&r["peak_rss_kb"]),
         );
     }
+    compared(&mut out, doc);
     out.push_str("\nMilliseconds per phase of the sync:\n\n");
     for r in doc["runs"].as_array().into_iter().flatten() {
         let phases: Vec<String> = r["sync"]["phases"]
@@ -831,8 +903,8 @@ fn page(doc: &Value) -> String {
 
 /// What the numbers do and do not say, kept with them.
 const NOTES: [&str; 6] = [
-    "Statements, transactions and blob counts are the server process's while each phase ran, everything else it did then included: the renders at the proxy's creation, a virtual's, and the render jobs the sync queued. BEGIN, COMMIT and the connection pool's liveness pings are not among the statements.",
-    "Documents written are index documents (every alias, part and root) put as blobs. package_render holds each package's own store reads and writes; store holds the root's documents only. blob_time_ms sums concurrent writers.",
+    "Statements, transactions and blob counts are of the phases that ended: of a sync not finished they leave out the phase it was in. They are the server process's while each phase ran, everything else it did then included: the renders at the proxy's creation, a virtual's, and the render jobs the sync queued. BEGIN, COMMIT and the connection pool's liveness pings are not among the statements.",
+    "Documents checked are index documents (every alias, part and root) as a render stores them, documents written those not stored before: a document checked twice was rendered twice. package_render holds each package's own store reads and writes; store holds the root's documents only. blob_time_ms sums concurrent writers.",
     "The upstream is generated and served from 127.0.0.1 on the same machine: index_fetch holds no real network, and its shapes are General's figures of the day named under `general`, not General.",
     "postgres-s3 is SeaweedFS on the same machine, without a network's latency: against a real object store, count the blob checks and writes.",
     "One sample per row, the profiles one after another on one machine and one Postgres: the report says nothing of the spread.",
@@ -854,7 +926,36 @@ fn panic_text(e: tokio::task::JoinError) -> String {
         .collect()
 }
 
-async fn run_all(file: &RunFile, report: &str) -> (Value, Vec<(String, Verdict)>) {
+/// [`one_run`] on a task of its own: a run that panics is a row too, and
+/// those after it still run.
+async fn row_of(
+    file: &RunFile,
+    up: &Arc<Upstream>,
+    bin: &Path,
+    profile: &str,
+    read: &str,
+) -> (Value, Verdict) {
+    let (f, u, b) = (file.clone(), up.clone(), bin.to_owned());
+    let (p, r) = (profile.to_owned(), read.to_owned());
+    let run = tokio::spawn(async move { one_run(&f, &u, &b, &p, &r).await }).await;
+    let (row, verdict) = run.unwrap_or_else(|e| {
+        let why = panic_text(e);
+        let v = Verdict::Broken(why);
+        (
+            json!({ "profile": profile, "read": read, "gate": v.text() }),
+            v,
+        )
+    });
+    eprintln!("{} {profile} {read}: {row:#}", bin.display());
+    (row, verdict)
+}
+
+/// Every run of `file`; `base`: the build to compare with.
+async fn run_all(
+    file: &RunFile,
+    base: Option<&Path>,
+    report: &str,
+) -> (Value, Vec<(String, Verdict)>) {
     assert_eq!(file.repo_type, "julia");
     assert_eq!(
         registry_server::app::type_registry()
@@ -881,6 +982,7 @@ async fn run_all(file: &RunFile, report: &str) -> (Value, Vec<(String, Verdict)>
         },
         "notes": NOTES,
         "runs": [],
+        "base": [],
     });
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("conformance");
     std::fs::create_dir_all(&out).unwrap();
@@ -891,20 +993,15 @@ async fn run_all(file: &RunFile, report: &str) -> (Value, Vec<(String, Verdict)>
     let mut verdicts = Vec::new();
     for profile in &file.runs.profiles {
         for read in &file.runs.reads {
-            // On a task of its own: a run that panics is a row too, and
-            // those after it still run.
-            let (f, u) = (file.clone(), up.clone());
-            let (p, r) = (profile.clone(), read.clone());
-            let run = tokio::spawn(async move { one_run(&f, &u, &p, &r).await }).await;
-            let (row, verdict) = run.unwrap_or_else(|e| {
-                let why = panic_text(e);
-                let v = Verdict::Broken(why);
-                (
-                    json!({ "profile": profile, "read": read, "gate": v.text() }),
-                    v,
-                )
-            });
-            eprintln!("{profile} {read}: {row:#}");
+            if let Some(bin) = base
+                && read == "proxy"
+                && file.runs.compare.contains(profile)
+            {
+                // Judged by nobody: it is there to compare with.
+                let (row, _) = row_of(file, &up, bin, profile, read).await;
+                doc["base"].as_array_mut().unwrap().push(row);
+            }
+            let (row, verdict) = row_of(file, &up, Path::new(BIN), profile, read).await;
             doc["runs"].as_array_mut().unwrap().push(row);
             verdicts.push((format!("{profile} {read}"), verdict));
             // After each run: one that fails keeps those before it.
@@ -927,7 +1024,8 @@ async fn run_all(file: &RunFile, report: &str) -> (Value, Vec<(String, Verdict)>
 #[ignore = "a load run of minutes, on the gate's runner: the workflow load-julia-general.yml"]
 async fn general_scale_first_sync() {
     let file = run_file();
-    let (_, verdicts) = run_all(&file, "load-julia-general-report").await;
+    let base = std::env::var_os(BASE).map(PathBuf::from);
+    let (_, verdicts) = run_all(&file, base.as_deref(), "load-julia-general-report").await;
     for (run, v) in verdicts.iter().filter(|(_, v)| *v != Verdict::Met) {
         // A line GitHub shows on the run.
         println!(
@@ -960,7 +1058,12 @@ async fn the_harness_measures_a_small_first_sync() {
     // So few packages can be all rendered before the read is served, with
     // no root render left to wait for.
     file.limits.second_render_within = "2s".to_owned();
-    let (doc, verdicts) = run_all(&file, "load-julia-general-small").await;
+    // The comparison too, here with this build itself.
+    file.runs.compare = vec!["sqlite-fs".to_owned()];
+    let (doc, verdicts) = run_all(&file, Some(Path::new(BIN)), "load-julia-general-small").await;
+    let base = doc["base"].as_array().unwrap();
+    assert_eq!(base.len(), 1, "{doc:#}");
+    assert_eq!(base[0]["sync"]["finished"], true, "{doc:#}");
     assert!(
         verdicts
             .iter()
@@ -1129,7 +1232,7 @@ async fn a_broken_run_is_a_row_and_the_rest_still_run() {
     file.limits.second_render_within = "1s".to_owned();
     file.runs.profiles = vec!["no-such-store".to_owned(), "sqlite-fs".to_owned()];
     file.runs.reads = vec!["proxy".to_owned()];
-    let (doc, verdicts) = run_all(&file, "load-julia-general-broken").await;
+    let (doc, verdicts) = run_all(&file, None, "load-julia-general-broken").await;
     let runs = doc["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 2, "{doc:#}");
     assert!(
@@ -1152,8 +1255,12 @@ fn the_page_shows_a_miss() {
         "runs": [{ "profile": "sqlite-fs", "read": "proxy", "gate": "missed",
                    "answers": [{ "status": 503, "answered_ms": 30_001 }],
                    "served_ms": null, "next_root_render_state": "the read was not served",
-                   "sync": { "finished": false, "phases": [{ "phase": "parse", "ms": 7 }] } },
+                   "sync": { "finished": false, "statements": 41,
+                             "phases": [{ "phase": "parse", "ms": 7 }] } },
                  { "profile": "postgres-fs", "read": "proxy", "gate": "broken: x" }],
+        "base": [{ "profile": "sqlite-fs", "read": "proxy", "gate": "missed", "served_ms": 9_000,
+                   "sync": { "finished": true, "ms": 8_000, "blob_checks": 12,
+                             "phases": [{ "phase": "observe", "ms": 77 }] } }],
     });
     let text = page(&doc);
     for want in [
@@ -1162,6 +1269,9 @@ fn the_page_shows_a_miss() {
         "missed",
         "not finished",
         "parse 7",
+        "41 until `parse` ended, not counted since",
+        "| sqlite-fs | base | 9000 | 8000 | 77 | not ended | 12 |",
+        "| sqlite-fs | this | not served (missed) | not finished |",
         "broken: x",
     ] {
         assert!(text.contains(want), "{want}: {text}");

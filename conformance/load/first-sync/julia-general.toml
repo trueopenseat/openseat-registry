@@ -43,3 +43,8 @@ profiles = ["sqlite-fs", "postgres-fs", "postgres-s3"]
 # `proxy`: the proxy's own `/registries`. `virtual`: that of a virtual over
 # a hosted repository and the never-synced proxy.
 reads = ["proxy", "virtual"]
+# Whose `proxy` read is measured on the base commit's server too, just before
+# this one's and on the same machine, when the workflow names that binary
+# (REGISTRY_LOAD_BASE_BIN). Runners differ in their CPU by half and more, so a
+# change is judged by this pair and not against another run's report.
+compare = ["sqlite-fs", "postgres-fs"]

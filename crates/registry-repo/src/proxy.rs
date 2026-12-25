@@ -764,6 +764,83 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// [`Repos::sync_index`], and whether it rendered the root itself
     /// (the first sync does).
     async fn sync_index_rendered(&self, repo: &Repository) -> Result<(bool, bool)> {
+        if self.synced(repo).await? {
+            return self.sync_index_as(repo, false).await;
+        }
+        // The first sync is one for every node (E09 story 3): another waits
+        // for it, and finds it done or takes it up where it was left.
+        let turn = crate::turn::Turn::take(
+            &self.store,
+            &self.clock,
+            format!("proxy.first_sync:{}", repo.id),
+        )
+        .await?;
+        let done = match self.synced(repo).await {
+            Ok(false) => self.sync_index_as(repo, true).await,
+            Ok(true) => Ok((true, true)),
+            Err(e) => Err(e),
+        };
+        turn.end().await;
+        done
+    }
+
+    /// Whether a sync of the proxy's index ever ended.
+    async fn synced(&self, repo: &Repository) -> Result<bool> {
+        let at = self.store.upstream_checked_at(repo.id, SYNC_KEY).await?;
+        Ok(at.is_some())
+    }
+
+    /// The packages of a proxy whose observation a first sync cannot leave
+    /// to the root's render, which renders those that never were: one with
+    /// documents, of an upstream it had before, or with an open file (its
+    /// render can be running now, on what was known before). `None`: every
+    /// package, as an import of the repository follows its packages'
+    /// render jobs.
+    async fn rendered_before(
+        &self,
+        repo: &Repository,
+        t: &dyn crate::types::RepoType,
+    ) -> Result<Option<std::collections::BTreeSet<String>>> {
+        let any = self.store.snapshot_import_at(repo.id, "9999-12-31").await?;
+        if any.is_some() {
+            return Ok(None);
+        }
+        let mut names = self.stored_packages(repo, t).await?;
+        names.extend(self.open_names(repo).await?);
+        Ok(Some(names))
+    }
+
+    /// The renders a virtual over the proxy needs after its first sync: of
+    /// each of `listed` that another member has too, since which member's
+    /// files it shows may have changed, and of its root, which renders the
+    /// packages the virtual did not have.
+    async fn virtual_renders(
+        &self,
+        repo: &Repository,
+        listed: &std::collections::BTreeSet<String>,
+        ob: &mut Outbox,
+    ) -> Result<()> {
+        for v in self.store.virtuals_with_member(repo.id).await? {
+            let Some(over) = self.store.repository(v).await? else {
+                continue;
+            };
+            let mut shared = std::collections::BTreeSet::new();
+            for m in self.members(&over).await? {
+                if m.repo.id != repo.id {
+                    let theirs = self.package_names(&m.repo).await?;
+                    shared.extend(theirs.into_iter().filter(|n| listed.contains(n)));
+                }
+            }
+            for name in shared {
+                ob.job(registry_store::kinds::render_job(v, Some(&name)));
+            }
+            ob.job(registry_store::kinds::render_job(v, None));
+        }
+        Ok(())
+    }
+
+    /// The sync itself; `first`: none has ended yet.
+    async fn sync_index_as(&self, repo: &Repository, first: bool) -> Result<(bool, bool)> {
         let mut phases = crate::phases::Phases::begin("sync", repo.id, &self.blobs);
         let s = self.settings(repo)?;
         let t = self.repo_type(repo)?;
@@ -930,11 +1007,13 @@ impl<S: Store + Send + Sync> Repos<S> {
             known.entry(f.package.clone()).or_default().push(entry(f));
         }
         phases.end("load_known", &self.blobs);
-        let first = self
-            .store
-            .upstream_checked_at(repo.id, SYNC_KEY)
-            .await?
-            .is_none();
+        // A first sync queues no render job for a package: it renders its
+        // root, and that renders every package that never was, once.
+        let queue_for = if first {
+            self.rendered_before(repo, t.as_ref()).await?
+        } else {
+            None
+        };
         if first {
             // The sync record first, without counting the sync as done: the
             // root's render reads the identity it keeps. Before any package:
@@ -1006,9 +1085,10 @@ impl<S: Store + Send + Sync> Repos<S> {
                     changed = true;
                     if was.is_empty() {
                         new_files += after.len();
+                        let queued = queue_for.as_ref().is_none_or(|n| n.contains(&name));
                         new.push(registry_store::NewUpstream {
                             files: files(after),
-                            jobs: vec![render(&name)],
+                            jobs: queued.then(|| render(&name)).into_iter().collect(),
                             package: name,
                         });
                     } else {
@@ -1023,8 +1103,8 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .observe_new_upstream(repo.id, &std::mem::take(&mut new), self.clock.now())
                     .await?;
                 // Observed since the snapshot: by another replica's sync
-                // of the same index, whose write queued the render, or by
-                // a refresh of the package, whose files are merged with.
+                // of the same index, which has it rendered, or by a refresh
+                // of the package, whose files are merged with.
                 again.extend(there.into_iter().filter_map(|(name, now)| {
                     let mut now: Vec<UpstreamEntry> = now.into_iter().map(entry).collect();
                     now.sort_by_key(sort_key);
@@ -1056,7 +1136,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
         }
         // Not read again: its memory is the root render's to use.
-        drop(index);
+        let listed: std::collections::BTreeSet<String> = index.into_keys().collect();
         phases.end("observe", &self.blobs);
         // The first sync renders the root before it counts as done (story
         // 9.2): a read that finds the proxy synced finds what the sync
@@ -1073,9 +1153,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             self.render_docs_in(repo, None, &mut phases).await?;
             // What the root's render job would do after it: the virtuals
             // over this proxy follow its root.
-            for v in self.store.virtuals_with_member(repo.id).await? {
-                ob.job(registry_store::kinds::render_job(v, None));
-            }
+            self.virtual_renders(repo, &listed, &mut ob).await?;
         } else {
             ob.job(registry_store::kinds::render_job(repo.id, None));
         }

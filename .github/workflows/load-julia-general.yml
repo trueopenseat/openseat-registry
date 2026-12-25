@@ -53,11 +53,12 @@ env:
 
 jobs:
   # One job, so that one machine measures every profile. Its worst case is
-  # six reads given up after 10 min each, or served late and followed by
-  # 2 min of waiting for a render.
+  # six reads, and two of the base's, given up after 10 min each, or served
+  # late and followed by 2 min of waiting for a render; and two release
+  # builds.
   first-sync:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 170
     services:
       postgres:
         image: postgres:16
@@ -82,6 +83,10 @@ jobs:
       REGISTRY_LOAD_RUNNER: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The commit and what it is compared with, its first parent: of a
+          # pull request's merge commit, the base branch.
+          fetch-depth: 2
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - name: S3-compatible service (SeaweedFS)
@@ -93,6 +98,16 @@ jobs:
             sleep 1
           done
           curl -fsS -X PUT http://127.0.0.1:8333/registry-test
+      # Built in the same target directory, for the dependencies it shares,
+      # and before this commit's build, which replaces the binary.
+      - name: The base commit's server
+        run: |
+          git worktree add --detach ../base HEAD^1
+          (cd ../base && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
+            cargo build --release -p registry-server --features test-fixtures --bin openseat-registry --locked)
+          cp target/release/openseat-registry ../base-openseat-registry
+          echo "REGISTRY_LOAD_BASE_BIN=$(realpath ../base-openseat-registry)" >>"$GITHUB_ENV"
+          git -C ../base log -1 --format='base: %H %s'
       # The harness on a registry of 40 packages, here with all three store
       # profiles (elsewhere it runs without the S3 one).
       - name: The harness
