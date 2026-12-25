@@ -131,6 +131,29 @@ fn upstream_from(r: &AnyRow) -> StoreResult<UpstreamFile> {
 }
 
 impl SqlStore {
+    /// The statement of `upstream_files_by_url`, for the test that explains
+    /// it. The sync record is the observation of the reserved name "". Its
+    /// URL without what follows the last `/` is the directory: the
+    /// characters after it are trimmed, being any but `/`. The index holds
+    /// a URL's start (migration 0028).
+    ///
+    /// It sorts nothing: for an order by package SQLite, which has no
+    /// statistics, reads every file of the repository through the index
+    /// that has that order.
+    #[doc(hidden)]
+    pub fn upstream_files_by_url_sql() -> String {
+        format!(
+            "WITH wanted AS (
+                SELECT rtrim(url, replace(url, '/', '')) || $2 AS url FROM upstream_files
+                WHERE repo_id = $1 AND package = '' AND version = '' AND filename = '')
+             SELECT {UPSTREAM_COLS} FROM upstream_files
+             WHERE repo_id = $1 AND package <> ''
+                AND substr(url, 1, 512) = (SELECT substr(url, 1, 512) FROM wanted)
+                AND url = (SELECT url FROM wanted)
+             LIMIT $3"
+        )
+    }
+
     /// Records one package's observed files, as `what` says, and whether
     /// any is known then.
     async fn observe(
@@ -398,28 +421,20 @@ impl UpstreamRepo for SqlStore {
         path: &str,
         most: usize,
     ) -> StoreResult<Vec<UpstreamFile>> {
-        // The sync record is the observation of the reserved name "". Its
-        // URL without what follows the last `/` is the directory: the
-        // characters after it are trimmed, being any but `/`. The index
-        // holds a URL's start (migration 0028).
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "WITH wanted AS (
-                SELECT rtrim(url, replace(url, '/', '')) || $2 AS url FROM upstream_files
-                WHERE repo_id = $1 AND package = '' AND version = '' AND filename = '')
-             SELECT {UPSTREAM_COLS} FROM upstream_files
-             WHERE repo_id = $1 AND package <> ''
-                AND substr(url, 1, 512) = (SELECT substr(url, 1, 512) FROM wanted)
-                AND url = (SELECT url FROM wanted)
-             ORDER BY package, version, filename
-             LIMIT $3"
-        )))
-        .bind(repo.to_string())
-        .bind(path.to_owned())
-        .bind(i64::try_from(most).unwrap_or(i64::MAX))
-        .fetch_all(&self.readers)
-        .await
-        .map_err(map_error)?;
-        rows.iter().map(upstream_from).collect()
+        let rows = sqlx::query(sqlx::AssertSqlSafe(Self::upstream_files_by_url_sql()))
+            .bind(repo.to_string())
+            .bind(path.to_owned())
+            .bind(i64::try_from(most).unwrap_or(i64::MAX))
+            .fetch_all(&self.readers)
+            .await
+            .map_err(map_error)?;
+        let files: StoreResult<Vec<UpstreamFile>> = rows.iter().map(upstream_from).collect();
+        let mut files = files?;
+        files.sort_by(|a, b| {
+            let key = |f: &UpstreamFile| (f.package.clone(), f.version.clone(), f.filename.clone());
+            key(a).cmp(&key(b))
+        });
+        Ok(files)
     }
 
     async fn upstream_file(

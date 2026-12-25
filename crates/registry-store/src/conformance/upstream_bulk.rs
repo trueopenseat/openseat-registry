@@ -540,7 +540,7 @@ pub async fn an_observed_file_is_found_by_its_url<S: Store>(s: &S) {
         .await
         .unwrap();
     assert_eq!(find(r.id, "shared", 9).await, ["a 9", "pkg 2", "pkg 3"]);
-    assert_eq!(find(r.id, "shared", 2).await, ["a 9", "pkg 2"]);
+    assert_eq!(find(r.id, "shared", 2).await.len(), 2, "any two");
     assert!(find(other.id, &long, 9).await.is_empty());
     for no in [near.as_str(), "", "registries", "ared"] {
         assert!(find(r.id, no, 9).await.is_empty(), "{no}");

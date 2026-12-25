@@ -346,6 +346,60 @@ async fn a_fetched_files_alias_is_stored_and_survives_a_quarantine() {
     }
 }
 
+/// The registry keeps the tree a version was fetched with, whatever its
+/// upstream says since: the path of the new tree is unknown, and is not
+/// answered with the bytes of the old one; nor refused, once the version is
+/// quarantined. On the proxy and through a virtual.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_given_another_tree_is_not_served_under_it() {
+    let _turn = turn().await;
+    for b in backends() {
+        let g = general().await;
+        let tree = g.tree("Example", "0.2.0").to_owned();
+        let other = "c".repeat(40);
+        let (reg, _clock) = scanning(b, registry_types::time::now_ms()).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::proxy(&reg, "general", &g.up.url, json!({})).await;
+        julia::virtual_of(&reg, "all", &["general"]).await;
+        julia::wait_registries(&reg, "/default/all", |r| r.len() == 1).await;
+        let path = |repo: &str, tree: &str| format!("/default/{repo}/package/{EX}/{tree}");
+        let r = settled(&reg, &path("general", &tree)).await;
+        assert_eq!(r.status, StatusCode::OK, "{b:?}");
+        let d = reg
+            .wait_file_state("general", "Example", "0.2.0", "published")
+            .await;
+        let mut files = g.up.registry_files();
+        let versions = files.get_mut("E/Example/Versions.toml").unwrap();
+        let text = String::from_utf8(versions.clone()).unwrap();
+        *versions = text.replace(&tree, &other).into_bytes();
+        g.up.serve_registry_files(files);
+        let repo = repository(&reg, "general").await;
+        assert!(reg.state().repos.sync_index(&repo).await.unwrap());
+        reg.settle().await;
+        let regs = julia::registries_at(&reg, "/default/general", &reg.token).await;
+        let listed = regs.unwrap()[0].tree_of("Example", "0.2.0");
+        assert_eq!(listed.as_deref(), Some(tree.as_str()), "{b:?}");
+        for repo in ["general", "all"] {
+            let r = reg.get(&path(repo, &other)).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{b:?} {repo}");
+            let r = reg.get(&path(repo, &tree)).await;
+            assert_eq!(r.status, StatusCode::OK, "{b:?} {repo}");
+        }
+        let q = reg
+            .transition(d["id"].as_str().unwrap(), "quarantine")
+            .await;
+        assert!(q.status.is_success(), "{}", q.json());
+        for repo in ["general", "all"] {
+            let r = reg.get(&path(repo, &other)).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{b:?} {repo}");
+            let r = reg.get(&path(repo, &tree)).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{b:?} {repo}");
+        }
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
 /// A path nobody knows costs at most two reads for each member, beside
 /// those that say which members there are; no upstream request, no write
 /// and no job. A malformed one costs no more.

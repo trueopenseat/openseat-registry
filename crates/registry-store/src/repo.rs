@@ -560,12 +560,11 @@ pub trait UpstreamRepo: Send + Sync {
         packages: &[NewUpstream],
         now: Millis,
     ) -> impl Future<Output = StoreResult<Vec<(String, Vec<UpstreamFile>)>>> + Send;
-    /// The one observed file of the repository at the upstream URL `url`;
     /// The observed files whose URL is `path` in the directory of the
     /// index the last sync read (E09 story 3), ordered by package, version
-    /// and filename, `most` of them at most; none before a first sync. Two
-    /// files can have one URL: General names one tree in two versions of a
-    /// package. The index's URL is the sync record's, which rows and
+    /// and filename; none before a first sync. Of more than `most` files
+    /// any `most` are given. Two files can have one URL: General names one
+    /// tree in two versions of a package. The index's URL is the sync record's, which rows and
     /// lookups so share whatever the repository's upstream is set to now.
     /// One statement: a path nobody knows costs one read.
     fn upstream_files_by_url(

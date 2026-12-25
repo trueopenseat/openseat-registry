@@ -12,11 +12,11 @@
 //!
 //! Nothing here asks an upstream, writes, or queues a job.
 
-use crate::types::{ALIAS_VARIANT, RepoType};
+use crate::types::{ALIAS_VARIANT, MemberFileView, RepoType};
 use crate::views::{Upstream, View};
 use crate::{Repos, Result};
 use registry_store::{Repository, Store, UpstreamFile};
-use registry_types::RepoKind;
+use registry_types::{DecisionState, RepoKind};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -90,6 +90,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         if matches!(view, View::Live) && !listed.is_empty() {
             return Ok(listed.into_iter().next());
         }
+        // In a dated view also what is refused now: the day may have it.
         let mut all = listed;
         for r in self.refused_under(repo, &t, key, &known).await? {
             if all.iter().all(|a| a.package == r.package) && !all.contains(&r) {
@@ -166,9 +167,13 @@ impl<S: Store + Send + Sync> Repos<S> {
             .collect())
     }
 
-    /// The files `key` names that are claimed and not listed: the gate
-    /// refuses them, and their download says why. Of the repository that
-    /// answers for the package; highest version first.
+    /// The files `key` names that the repository has, or holds back, and does
+    /// not list: the gate refuses them, and their download says why. Of the
+    /// repository that answers for the package; highest version first.
+    ///
+    /// Which path a file has is told by what it was when it was fetched, not
+    /// by what its upstream lists under its name now: a version given
+    /// another tree since has no path of that tree.
     async fn refused_under(
         &self,
         repo: &Repository,
@@ -195,20 +200,16 @@ impl<S: Store + Send + Sync> Repos<S> {
                 files.extend(self.stored_alias_of(&k.repo, key, package).await?);
             }
             for f in files {
+                if out.contains(&f) || !self.is_refused(&k.repo, t, key, &f).await? {
+                    continue;
+                }
                 let answers = repo.kind != RepoKind::Virtual
                     || self
                         .virtual_live_files(repo, &f.package, Upstream::Recorded, &mut false)
                         .await?
                         .1
                         .is_some_and(|m| m.id == k.repo.id);
-                if answers
-                    && !out.contains(&f)
-                    && self
-                        .store
-                        .claimed_filenames(k.repo.id, &f.package)
-                        .await?
-                        .contains(&f.filename)
-                {
+                if answers {
                     out.push(f);
                 }
             }
@@ -218,6 +219,50 @@ impl<S: Store + Send + Sync> Repos<S> {
             return Ok(Vec::new());
         }
         Ok(out)
+    }
+
+    /// Whether the gate refuses the file and the bytes it has are those
+    /// that `key` names.
+    async fn is_refused(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        key: &str,
+        f: &AliasTarget,
+    ) -> Result<bool> {
+        let Some(decision) = self
+            .store
+            .current_decision_for_file(repo.id, &f.package, &f.version, &f.filename)
+            .await?
+            .filter(|d| {
+                // Published, it is not refused: the view leaves it out for
+                // another reason. Rejected, it never was the repository's.
+                !matches!(
+                    d.state,
+                    DecisionState::Published | DecisionState::Yanked | DecisionState::Rejected
+                )
+            })
+        else {
+            return Ok(false);
+        };
+        let Some(artifact) = self.store.artifact(decision.artifact_id).await? else {
+            return Ok(false);
+        };
+        let file = MemberFileView {
+            version: artifact.version,
+            filename: artifact.filename,
+            digest: Some(artifact.digest),
+            size: artifact.size,
+            yanked: false,
+            facts: artifact.facts,
+            uploaded_at: None,
+            yank_reason: None,
+            yanked_at: None,
+            provenance: false,
+            tags: Vec::new(),
+            deprecated: None,
+        };
+        Ok(!t.files_under_alias(key, &[file]).is_empty())
     }
 
     /// The file a stored alias names, by the one package that has it.

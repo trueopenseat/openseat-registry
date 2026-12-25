@@ -480,7 +480,6 @@ impl UpstreamCodec for PkgServer {
         Some(Box::new(TreeCheck::new(want)))
     }
 
-    /// An artifact is named by its tree hash alone.
     /// `package/<uuid>/<tree hash>`, beside `registries`: what a version's
     /// entry says relative to the registry's own URL.
     fn alias_url(&self, key: &str) -> Option<String> {
@@ -489,6 +488,7 @@ impl UpstreamCodec for PkgServer {
         canonical.then(|| key.to_owned())
     }
 
+    /// An artifact is named by its tree hash alone.
     fn synthesize(&self, base: &str, package: &str) -> Option<Vec<UpstreamEntry>> {
         let hash = name::artifact_hash(package)?;
         Some(vec![UpstreamEntry {
