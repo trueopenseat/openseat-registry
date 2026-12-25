@@ -49,14 +49,22 @@
   failure was kept as if it were the package's own. A build is now sent the
   system requirements of the package and of everything it installs.
   Affected builds were recorded as failed and are retried without action:
-  within minutes of the upgrade the scheduler compares the failed builds
-  (at most 100 a minute) with the requirements they would be sent now and
-  builds those whose list is new, whatever their recorded class, and then
-  the packages they blocked. Each list is tried once, at the build's usual
-  priority and within `[build] max_concurrent` and `daily_cpu_hours`: expect
-  more builds after the upgrade. During a rolling upgrade a node of the
-  earlier release can still plan a build the old way; the repair is complete
-  once every node runs this release. Binaries already built are sound and
+  the scheduler has each failed build compared once with the requirements it
+  would be sent now (at most 100 a minute) and builds those whose list is
+  new, whatever their recorded class, and then the packages they blocked.
+  Each list is tried once, at the build's usual priority. Expect more builds
+  after the upgrade: they stay within `[build] max_concurrent`, but
+  `daily_cpu_hours` holds back ranked builds only. Reopened hosted and
+  on-demand builds run past it, as such builds always do, and count in it.
+  During a rolling upgrade nodes of the earlier release compare nothing and
+  cannot take the comparisons of this one; what they still plan the old way
+  fails and is compared afterwards. So the repair ends some time after the
+  last of them is gone, once the failed builds left were compared and built.
+  A comparison whose job went dead is asked for again after `retry_after`.
+  Known gap: if a target is switched off while a new version of a dependency
+  adds a requirement, the failed build may not be compared again when the
+  target is switched on, until its package is published or asked for again.
+  Binaries already built are sound and
   are not built again; the provenance of one built before this release lists
   the package's own system requirements only, which is what was installed.
   Runners need no upgrade.

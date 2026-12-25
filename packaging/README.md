@@ -542,7 +542,7 @@ are not capped (decision F427): a build that fails for infrastructure
 every time is retried at most once a day, its cost bounded by `[build]
 daily_cpu_hours`, and each failure shows its `retries`. A build of a
 target, R minor or image no longer configured is not retried. The builds such a build blocked are
-planned again by every sweep until their plan has re-armed them.
+planned again until their plan has re-armed them (below).
 
 Package failures are kept: such a build is not tried again until an input
 changes. One of its inputs is its list of system requirements, resolved from
@@ -551,12 +551,30 @@ the `SystemRequirements` of the package and of every package it installs
 them from source). A failed build whose list is one it never failed with is
 queued again, once per list, whatever its class: the log says
 `build.failure_reopened` with both lists, the failure leaves the listing and
-its `retries` counts the round. That happens when a dependency's new version
+its `retries` counts the round. (Not a build whose binary was refused where
+it was published: it built.) That happens when a dependency's new version
 needs something else, after an upgrade that ships other rules, and, for
 builds failed under a release that sent the package's own requirements only,
-after the upgrade: each sweep compares at most 100 failed builds not
-compared yet (`build.failures_examined`). A failure that stays keeps its
-triage note. Built binaries are never built again for this.
+after the upgrade. Each failed build is compared once, by an internal job
+(`build.examine`) that the sweep queues, at most 100 waiting at a time
+(`build.failures_examined`); one that went dead is queued again after
+`retry_after`. Nodes of an earlier release do not take these jobs, so in a
+rolling upgrade failed builds are compared by the upgraded nodes, and the
+last ones after every node is upgraded. A build of a target or R minor not
+configured now is compared when it is configured again. A failure that stays
+keeps its triage note. Built binaries are never built again for this.
+
+Reopened builds run at the priority of what wants them: `max_concurrent`
+holds for all of them, `daily_cpu_hours` holds back the ranked ones only
+(hosted and on-demand builds go on past it and count in it).
+
+A build blocked by one that was retried or reopened is planned again until
+its plan re-arms it. One that nothing wants any more stays blocked: its
+re-plans back off from 5 minutes, doubling, and end after eight.
+
+A runner keeps one local image per list of system requirements, now also for
+the lists of whole closures, until its base image leaves the runner's
+configuration: watch its disk.
 
 ### Lease losses
 
