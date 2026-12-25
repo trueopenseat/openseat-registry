@@ -95,7 +95,7 @@ async fn the_dead_scan_sweep_quarantines_what_still_waits() {
                 break d;
             }
             assert!(
-                started.elapsed() < Duration::from_secs(10),
+                started.elapsed() < LONG,
                 "the sweep never quarantined it: {d}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -133,7 +133,7 @@ async fn the_staging_sweep_removes_only_old_staging() {
         }
         set_mtime(&old, day_ago);
         set_mtime(&old_part, day_ago);
-        eventually(Duration::from_secs(10), "old staging removed", async || {
+        eventually(LONG, "old staging removed", async || {
             !old.exists() && !old_part.exists()
         })
         .await;
@@ -171,7 +171,7 @@ tick = "200ms"
         )
         .await;
         let state = reg.state();
-        eventually(Duration::from_secs(5), "the scheduler active", async || {
+        eventually(LONG, "the scheduler active", async || {
             state.scheduler_active.load(Ordering::SeqCst)
         })
         .await;
@@ -219,11 +219,9 @@ tick = "200ms"
             .unwrap()
             .expect("the newer holder takes the expired lease");
         assert_eq!(newer.fencing, fencing + 1);
-        eventually(
-            Duration::from_secs(5),
-            "the deposed scheduler stood down",
-            async || !state.scheduler_active.load(Ordering::SeqCst),
-        )
+        eventually(LONG, "the deposed scheduler stood down", async || {
+            !state.scheduler_active.load(Ordering::SeqCst)
+        })
         .await;
         // Its ticks reaped nothing: the expired job lease is as it was.
         tokio::time::sleep(Duration::from_millis(1_000)).await;
@@ -274,7 +272,7 @@ tick = "1h"
         .await;
         let state = reg.state();
         eventually(
-            Duration::from_secs(5),
+            LONG,
             "the scheduler active, its first tick done",
             async || {
                 state.scheduler_active.load(Ordering::SeqCst)
@@ -352,7 +350,7 @@ tick = "200ms"
     let reg = start_external(common::Backend::Postgres, timings).await;
     reg.repo("h").await;
     let state = reg.state();
-    eventually(Duration::from_secs(5), "the scheduler active", async || {
+    eventually(LONG, "the scheduler active", async || {
         state.scheduler_active.load(Ordering::SeqCst)
     })
     .await;
@@ -365,7 +363,7 @@ tick = "200ms"
         .unwrap();
     let render = registry_store::kinds::render_job(repo.id, Some("pkg"));
     // The registry's own renders are done: only the one below is leased.
-    eventually(Duration::from_secs(5), "no render pending", async || {
+    eventually(LONG, "no render pending", async || {
         store
             .list_jobs(None, Some("index.render"), None, 100)
             .await
@@ -395,7 +393,7 @@ tick = "200ms"
     store.write_outbox(ob, now_ms()).await.unwrap();
     state.jobs.notify_enqueued();
     let mut probe = common::writable_db(&reg).await;
-    eventually(Duration::from_secs(5), "a lease commit held", async || {
+    eventually(LONG, "a lease commit held", async || {
         sqlx::query(
             "SELECT COUNT(*) AS n FROM pg_locks
              WHERE locktype = 'advisory' AND NOT granted AND objid::bigint = $1",
@@ -470,7 +468,7 @@ async fn a_proxy_sync_stays_due_until_it_is_queued() {
         let text = config_text_timed(b, dir.path(), EXTERNAL_STUB_SCANNER, timings).await;
         let reg: Reg = common::start_text(b, dir, &text).await;
         let state = reg.state();
-        eventually(Duration::from_secs(5), "the first tick done", async || {
+        eventually(LONG, "the first tick done", async || {
             state.scheduler_ticks.load(Ordering::SeqCst) >= 1
         })
         .await;
