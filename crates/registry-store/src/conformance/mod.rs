@@ -12,6 +12,7 @@ pub mod federation;
 pub mod identity;
 pub mod imports;
 pub mod jobs;
+pub mod reopen;
 pub mod signin_logs;
 pub mod trust;
 pub mod upstream;
@@ -62,6 +63,7 @@ where
     trust::announcements_runs_and_exemptions(&open().await).await;
     trust::announced_runs_keep_their_history(&open().await).await;
     trust::attestations_and_sboms_are_keyed_by_file(&open().await).await;
+    trust::a_write_holds_only_while_it_is_judged_the_same(&open().await).await;
     identity::users_bindings_and_tokens(&open().await).await;
     identity::leases_filter_by_pool(&open().await).await;
     identity::expired_tokens_are_swept_by_kind(&open().await).await;
@@ -93,6 +95,11 @@ where
     build::build_ranked_requests_are_pruned(&open().await).await;
     build::build_lease_caps_hold_concurrently(&open().await).await;
     build::build_subjects_triage_and_retry(&open().await).await;
+    reopen::failed_keys_are_reopened_once(&open().await).await;
+    reopen::running_and_built_keys_are_not_reopened(&open().await).await;
+    reopen::an_examined_failure_stays_the_same(&open().await).await;
+    reopen::a_source_published_meanwhile_is_not_missed(&open().await).await;
+    reopen::replans_and_examinations_are_kept(&open().await).await;
     build::builds_never_cross_architectures(&open().await).await;
     build::build_target_caps_hold(&open().await).await;
     build::builds_out_of_scope_are_cancelled(&open().await).await;

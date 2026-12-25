@@ -320,7 +320,7 @@ pub struct Job {
 }
 
 /// A job to enqueue.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewJob {
     pub kind: String,
     pub idempotency_key: String,
@@ -613,6 +613,75 @@ pub enum BuildWrite {
     /// recorded. A repository set active again (story 6.5, ruling F481):
     /// a pass skipped its sources while it was not. `needs` as above.
     RestartScope { needs: Option<String> },
+    /// Plan `decision` again when a source of `package` newer than `seen`
+    /// is published in `repo` (ruling F516: a dependency of a build left
+    /// failed). `seen` is the repository's `head_seq` from before the plan
+    /// read its sources: one published since, and before this is written,
+    /// found no watch to fire, so the re-plan is queued at once instead.
+    WatchSince {
+        repo: RepoId,
+        package: String,
+        decision: DecisionId,
+        seen: i64,
+    },
+    /// The failed key `cache_key` is built again, with another system
+    /// requirement list than any it failed with (ruling F514). Only the
+    /// failure read (`failed_at`, the key's `updated_at`) and only a key
+    /// that has no binary and whose build job is not leased: its row is
+    /// deleted, with `fingerprint` (the list it failed with) and the
+    /// failure kept in `build_reopens`; its build job is queued as `job`
+    /// says; one retry is counted, so the retry sweep plans what it blocked
+    /// again.
+    Reopen {
+        cache_key: String,
+        failed_at: Millis,
+        fingerprint: String,
+        job: Box<NewJob>,
+    },
+    /// The failed key `cache_key` (its failure of `failed_at`) was compared
+    /// with what it would be built with now, in every repository that wants
+    /// it, and stays failed; `stamp` names the rules compared with (rulings
+    /// F515, F519). Written by the comparison itself, never by who asks for
+    /// it. The failure stays the same one.
+    Examined {
+        cache_key: String,
+        failed_at: Millis,
+        stamp: String,
+    },
+    /// The retry sweep queued a re-plan of the build of `cache_key`, blocked
+    /// (dead since `finished_at`) by one that goes on: counted in its
+    /// job's result (`replans`, `replanned_at`), so that a build nothing
+    /// wants any more is not planned again for ever.
+    Replanned {
+        cache_key: String,
+        finished_at: Millis,
+    },
+}
+
+/// The last `build.examine` job of a failed key (ruling F519).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildExamination {
+    pub cache_key: String,
+    pub state: JobState,
+    pub finished_at: Option<Millis>,
+    /// The rules of the node that asked for it.
+    pub stamp: String,
+}
+
+/// The member of a failed key's `failure` naming the rules it was last
+/// examined with ([`BuildWrite::Examined`]).
+pub const SYSREQS_EXAMINED: &str = "sysreqs_examined";
+
+/// A list a build key failed with before it was reopened
+/// ([`BuildWrite::Reopen`]; `build_reopens`, migration 0027).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildReopen {
+    pub cache_key: String,
+    pub fingerprint: String,
+    /// The failed key's failure as it was.
+    pub failure: Value,
+    pub failed_at: Millis,
+    pub reopened_at: Millis,
 }
 
 /// A dependency key a parked build waits on.
@@ -711,6 +780,10 @@ impl Outbox {
                 }
                 // It may delete one: a watch after it is a new one.
                 BuildWrite::Unwatch { .. } => watches.clear(),
+                // It queues the key's job anew: a wait after it counts.
+                BuildWrite::Reopen { cache_key, .. } => {
+                    waits.remove(cache_key);
+                }
                 _ => {}
             }
             builds.push(w);
@@ -951,6 +1024,23 @@ pub struct TransitionWrite {
     pub extra: DecisionExtra,
 }
 
+/// What a caller judged bytes by before publishing them unscanned (a built
+/// binary), compared again in the commit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Judged {
+    /// Every stored verdict of the bytes, of any status.
+    pub verdicts: std::collections::BTreeSet<VerdictId>,
+    /// The `active` exemptions of the bytes in the repository they are
+    /// published in.
+    pub exemptions: std::collections::BTreeSet<RowId>,
+    /// The policy sets of that repository and of its organisation, each at
+    /// its revision.
+    pub policy: std::collections::BTreeSet<(RowId, i64)>,
+    /// Each announced adapter's (name, version, data epoch): which of its
+    /// verdicts is its latest follows it.
+    pub epochs: std::collections::BTreeSet<(String, String, String)>,
+}
+
 /// What a transition sets beside the state (E03 story 3.2). A write may
 /// keep the state (`from == to`): a policy-revision move, a flag change, a
 /// min_age timer or an approval that does not complete a review.
@@ -973,6 +1063,11 @@ pub struct DecisionExtra {
     /// E03 (story 3.3 review F9): the required adapters in force, written
     /// with the basis (whenever the basis is).
     pub published_required: Option<Vec<String>>,
+    /// The write is made only while what the bytes were judged by is
+    /// unchanged; otherwise it is a conflict, and the caller judges again.
+    /// For a decision that leaves `staged`, which no evaluation of the
+    /// digest looks at.
+    pub judged: Option<Judged>,
 }
 
 /// A finding behind the `flagged` annotation (AD-68).

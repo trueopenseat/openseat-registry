@@ -148,6 +148,19 @@ pub fn blocked(s: &BuildSubject) -> bool {
             .is_some_and(|e| e.starts_with(BUILD_BLOCKED_BY))
 }
 
+/// Whether the build job `j` is dead for a reason that only a new plan ends:
+/// blocked by another build, cancelled because it left the configuration, or
+/// its inputs were not published. (Any other is infrastructure's, which the
+/// retry sweep queues again.)
+pub(crate) fn only_planned(j: &registry_store::Job) -> bool {
+    let starts = |e: &str| {
+        [BUILD_BLOCKED_BY, BUILD_OUT_OF_SCOPE, INPUTS_UNPUBLISHED]
+            .iter()
+            .any(|p| e.starts_with(p))
+    };
+    j.state == JobState::Dead && j.last_error.as_deref().is_some_and(starts)
+}
+
 /// Whether `s` counts as an attempted build: a key was recorded for it, or
 /// a runner leased it, and it is not blocked now (blocked dependants are
 /// never attempted builds).

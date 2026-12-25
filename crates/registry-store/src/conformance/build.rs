@@ -2083,6 +2083,28 @@ pub async fn release_sources_are_planned_and_found<S: Store>(s: &S) {
         let watched = s.build_watches(hosted.id, package).await.unwrap();
         assert_eq!(watched.is_empty(), held, "{package}");
     }
+    // The same for a dependency of a build left failed: a source newer than
+    // the plan's reading is found in any tree (ruling F516).
+    for (package, seen, newer) in [
+        ("ann", 0, true),
+        ("soft", 0, true),
+        ("ann", i64::MAX, false),
+        ("built", 0, false),
+    ] {
+        let decision = registry_types::id::DecisionId::new();
+        let mut ob = Outbox::new();
+        ob.build(BuildWrite::WatchSince {
+            repo: hosted.id,
+            package: package.into(),
+            decision,
+            seen,
+        });
+        s.write_outbox(ob, T0 + 1).await.unwrap();
+        let replan = crate::kinds::build_replan_job(hosted.id, decision);
+        let queued = s.job_by_key(&replan.kind, &replan.idempotency_key);
+        assert_eq!(queued.await.unwrap().is_some(), newer, "{package} {seen}");
+    }
+
     // What a source waits for: names the repository holds no source of.
     let one = ["bioc/ubuntu-24.04-x86_64+4.5+".to_owned()];
     let two = [one[0].clone(), "bioc/rhel-9-arm64+4.5+".to_owned()];

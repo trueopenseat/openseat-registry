@@ -20,12 +20,13 @@ mod common;
 use common::bioc_upstream::BiocUpstream;
 use common::sched::{self, of, one, parked, publish_bytes, quiet, wait_builds};
 use common::{Reg, Resp, backends, build};
-use registry_build::Family;
+use registry_build::{Builds, Family};
 use registry_eco_r::fixture::{binary_package, source_package};
 use registry_runner::Runner;
 use registry_runner::config::RunnerConfig;
 use registry_runner::fake::FakeEngine;
-use registry_store::JobRepo;
+use registry_store::{BuildRepo, BuildState, BuildWrite, JobRepo, LifecycleRepo, Outbox};
+use registry_types::JobState;
 use registry_types::event::priority;
 use registry_worker_kit::build::BuildPayload;
 use registry_worker_kit::{
@@ -293,6 +294,8 @@ async fn a_releases_binaries_are_its_own() {
                     let d = reg.decision(f["id"].as_str().unwrap()).await;
                     let key = d["provenance"]["cache_key"].as_str().unwrap();
                     assert!(key.ends_with(end), "{repo}: {key}");
+                    let of = &d["provenance"]["target"];
+                    assert!(name.contains(of.as_str().unwrap()), "{name}: {of}");
                     binaries += 1;
                 }
             }
@@ -361,6 +364,50 @@ async fn a_releases_binaries_are_its_own() {
             let dir = bin(&format!("{repo}@{day}"), "3.22", NOBLE);
             listed(&reg, &dir, "appBio", "1.0").await;
             assert!(has(&reg, &dir, "appBio").await, "{repo}");
+        }
+
+        // Publications cut off (taken up by the scheduler's sweep): the three
+        // builds of one source gave the same bytes, and each repository's
+        // file is published again as its own build's.
+        let plain = [
+            bin("bioc-new", "3.22", NOBLE),
+            bin("bioc-old", "3.21", NOBLE),
+            cran_bin("internal-r", NOBLE),
+        ]
+        .map(|dir| format!("{dir}/plainBio_1.0.tar.gz"));
+        let body = reg.get(&plain[0]).await.body;
+        for path in &plain[1..] {
+            assert!(reg.get(path).await.body == body, "{path}");
+        }
+        let mut conn = common::writable_db(&reg).await;
+        for repo in ["bioc-new", "bioc-old", "internal-r"] {
+            for f in reg.files(repo, "plainBio").await {
+                let name = f["artifact"]["filename"].as_str().unwrap();
+                if !name.contains(NOBLE) {
+                    continue;
+                }
+                for sql in [
+                    "DELETE FROM membership WHERE decision_id = $1",
+                    "UPDATE decisions SET state = 'staged', publish_basis = NULL,
+                        published_required = NULL WHERE id = $1",
+                ] {
+                    let id = f["id"].as_str().unwrap().to_owned();
+                    let done = sqlx::query(sql).bind(id).execute(&mut conn).await;
+                    assert_eq!(done.unwrap().rows_affected(), 1);
+                }
+            }
+        }
+        sqlx::Connection::close(conn).await.unwrap();
+        for path in &plain {
+            assert_ne!(reg.get(path).await.status, StatusCode::OK, "{path}");
+        }
+        clock.set(registry_types::time::Clock::now(&*clock) + 3_600_000);
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        for path in &plain {
+            while reg.get(path).await.status != StatusCode::OK {
+                assert!(std::time::Instant::now() < end, "{path}: never published");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
 
         // A dependency held in one release holds that release's binary.
@@ -546,6 +593,154 @@ async fn a_proxied_release_is_built_on_demand_and_bounded() {
         reg.stop().await;
         up.stop();
     }
+}
+
+/// Rulings F511 to F520 for releases: what an earlier planner sent without
+/// the requirements of a dependency, and failed, is compared and built
+/// again. By its own repositories alone, only while releases are built, and
+/// for a proxied one in the backlog's band, with no request of the day.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_releases_failed_builds_are_compared_in_their_release() {
+    for b in backends() {
+        let up = BiocUpstream::start().await;
+        let lib = "SystemRequirements: libuv\n";
+        let uses = "Imports: libBio\n";
+        up.add_package("3.21", "bioc", "libBio", "1.0", lib);
+        up.add_package("3.21", "bioc", "appBio", "1.0", uses);
+        let (reg, _, _) = sched::start_config(b, &targets(ON), None).await;
+        // The registry's own planner sends a package's own requirements
+        // only, as a version before those rulings, and compares nothing.
+        reg.state().builds.set_own_requirements_only(true);
+        hosted(&reg, "bioc", "3.22", "4.5").await;
+        sched::hosted(&reg, "internal-r").await;
+        let config = json!({ "params": params("3.21", "4.5"),
+            "upstream": { "url": up.release_url("3.21") } });
+        create(&reg, "mirror", "proxy", "bioconductor", config).await;
+        // The same bytes in the hosted release and in the `cran` repository.
+        soft(&reg, "bioc", "3.22", "libBio", "1.0", lib).await;
+        soft(&reg, "bioc", "3.22", "appBio", "1.0", uses).await;
+        sched::publish(&reg, "internal-r", "libBio", "1.0", lib).await;
+        sched::publish(&reg, "internal-r", "appBio", "1.0", uses).await;
+        let app = "/default/mirror/packages/3.21/bioc/src/contrib/appBio_1.0.tar.gz";
+        reg.wait_text(app, |_| true).await;
+        wait_builds(&reg, 60, |j| j.len() == 12).await;
+        quiet(&reg).await;
+        let fake = FakeEngine::new().needs("libBio", &["libuv1-dev"]);
+        let (r, _work) = runner(&reg, &fake).await;
+        run(&r, 12).await;
+        let jobs = reg.jobs("build").await;
+        let failed_key = |package: &str, end: &str| {
+            let j = keyed(&jobs, package, end);
+            let on = |j: &&&Value| j["payload"]["target"] == NOBLE;
+            key(j.iter().find(on).unwrap()).to_owned()
+        };
+        let homes = [":bioc-3.22", ":bioc-3.21", ":-"];
+        let store = reg.state().store.clone();
+        for end in homes {
+            let k = store.build_key(&failed_key("appBio", end)).await.unwrap();
+            assert_eq!(k.unwrap().state, BuildState::Failed, "{end}");
+        }
+
+        // Two other nodes of this version, releases switched on and off.
+        let node = |bioconductor: bool| {
+            let st = reg.state();
+            let mut cfg = st.builds.config().clone();
+            cfg.bioconductor = bioconductor;
+            Builds::new(st.store.clone(), st.repos.clone(), cfg, st.clock.clone())
+        };
+        let (on, off) = (node(true), node(false));
+        let mut job = store
+            .list_jobs(None, Some("build.plan"), None, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        let mut examine = |key: &str| {
+            job.payload = json!({ "cache_key": key });
+            job.clone()
+        };
+        let reopens = |ob: &Outbox| {
+            let is = |w: &&BuildWrite| matches!(w, BuildWrite::Reopen { .. });
+            ob.builds.iter().filter(is).count()
+        };
+
+        // Switched off, a release's failed keys are neither asked for nor
+        // compared nor stamped as compared; the `cran` ones are.
+        for (n, keys) in [(&on, 6), (&off, 2)] {
+            let (_, ob) = n.retry_dead().await.unwrap();
+            let asked = ob.jobs.iter().filter(|j| j.kind == "build.examine");
+            assert_eq!(asked.count(), keys);
+        }
+        for (end, n) in [(":bioc-3.22", 0), (":bioc-3.21", 0), (":-", 1)] {
+            let job = examine(&failed_key("appBio", end));
+            let ob = off.examine(&job).await.unwrap();
+            assert_eq!(reopens(&ob), n, "{end}");
+            assert_eq!(ob.builds.is_empty(), n == 0, "{end}: {ob:#?}");
+        }
+
+        // What another home's keys say does not matter: here they cannot
+        // even be read.
+        for (end, other) in [(":-", ":bioc-3.22"), (":bioc-3.22", ":-")] {
+            let broken = failed_key("libBio", other);
+            let good = provenance(&reg, &broken, Some("{")).await;
+            assert!(store.build_key(&broken).await.is_err());
+            let ob = on.examine(&examine(&failed_key("appBio", end))).await;
+            provenance(&reg, &broken, good.as_deref()).await;
+            assert_eq!(reopens(&ob.unwrap()), 1, "{end}");
+        }
+
+        // The proxied release has no request for it today: none is spent.
+        let mut conn = common::writable_db(&reg).await;
+        sqlx::query("DELETE FROM build_requests")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::Connection::close(conn).await.unwrap();
+        for (end, band) in [
+            (":bioc-3.21", priority::BUILD_BACKLOG),
+            (":bioc-3.22", priority::BUILD),
+        ] {
+            let k = failed_key("appBio", end);
+            let ob = on.examine(&examine(&k)).await.unwrap();
+            assert_eq!(reopens(&ob), 1, "{end}");
+            let asks = |w: &BuildWrite| matches!(w, BuildWrite::Request(_));
+            assert!(!ob.builds.iter().any(asks), "{ob:#?}");
+            let now = reg.state().clock.now();
+            store.write_outbox(ob, now).await.unwrap();
+            assert!(store.build_key(&k).await.unwrap().is_none(), "reopened");
+            let j = store.job_by_key("build", &k).await.unwrap().unwrap();
+            assert_eq!((j.state, j.priority), (JobState::Queued, band), "{end}");
+            // Nor does an older node read the job of a reopened build.
+            assert!(j.payload["cache_key"].is_null(), "{}", j.payload);
+            let system = &j.payload["sysreqs"]["packages"];
+            assert_eq!(system, &json!(["libuv1-dev"]));
+        }
+        reg.state().jobs.notify_enqueued();
+        run(&r, 2).await;
+        listed(&reg, &bin("bioc", "3.22", NOBLE), "appBio", "1.0").await;
+        listed(&reg, &bin("mirror", "3.21", NOBLE), "appBio", "1.0").await;
+        assert!(!has(&reg, &cran_bin("internal-r", NOBLE), "appBio").await);
+        drop((on, off, store));
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// Sets the stored provenance of `key`; returns what it was.
+async fn provenance(reg: &Reg, key: &str, to: Option<&str>) -> Option<String> {
+    let mut conn = common::writable_db(reg).await;
+    let was = sqlx::query_scalar("SELECT provenance FROM build_keys WHERE cache_key = $1")
+        .bind(key.to_owned())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE build_keys SET provenance = $1 WHERE cache_key = $2")
+        .bind(to.map(str::to_owned))
+        .bind(key.to_owned())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::Connection::close(conn).await.unwrap();
+    was
 }
 
 const RANKING: &str = "# source: fixture (story 6.5 test)\n# date: 2026-12-01\npackage,count\n\
