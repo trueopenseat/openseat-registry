@@ -60,6 +60,25 @@ fn git_tree(tarball: &[u8]) -> String {
     run(&["git", "write-tree"], &tree).trim().to_owned()
 }
 
+/// An upload whose paths go thousands of directories deep is a bad
+/// tarball like any other, and the server goes on (hashing such a tree
+/// used to end the process).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uploaded_tree_of_a_deep_path_is_refused() {
+    use registry_eco_julia::fixture::file;
+    for b in backends() {
+        let (reg, _scan) = julia::start(b, "").await;
+        julia::repo(&reg, "internal-jl", "public").await;
+        let deep = file(&format!("{}f.jl", "a/".repeat(20_000)), "");
+        let p = core("0.1.0").with(deep);
+        let r = julia::upload(&reg, "internal-jl", &reg.token, &p).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{b:?}: {}", text(&r));
+        assert!(text(&r).contains("longer than 4096 bytes"), "{}", text(&r));
+        julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
+        reg.stop().await;
+    }
+}
+
 /// Crit 1: an upload becomes a registry entry with the server's tree hash
 /// (git's), Deps and Compat, under a registry UUID that does not change;
 /// a bad project is refused, a second 0.3.0 with other bytes is 409.

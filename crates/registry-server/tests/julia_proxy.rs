@@ -988,6 +988,100 @@ async fn review_a_tree_the_walker_refuses_is_rejected_under_its_own_code() {
     }
 }
 
+/// A fetched tarball whose paths go thousands of directories deep is
+/// refused as any other bad tarball is, and the server goes on (hashing
+/// such a tree used to end the process).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetched_tree_of_a_deep_path_is_refused() {
+    for b in backends() {
+        let g = general().await;
+        let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
+        julia::wait_registries(&reg, "/default/general-proxy", |r| r.len() == 1).await;
+        let tree = g.tree("Dep", "0.1.0").to_owned();
+        let deep = file(&format!("{}f.jl", "a/".repeat(20_000)), "");
+        let p = Pkg::new("Dep", DEP, "0.1.0").with(deep);
+        g.up.swap(&tree, p.tarball());
+        let path = format!("/default/general-proxy/package/{DEP}/{tree}");
+        let r = get_settled(&reg, &path).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{b:?}");
+        let d = reg
+            .wait_file_state("general-proxy", "Dep", "0.1.0", "rejected")
+            .await;
+        assert_eq!(d["reason"], "artifact.invalid", "{b:?}: {d}");
+        let other = format!(
+            "/default/general-proxy/package/{EX}/{}",
+            g.tree("Example", "0.2.0")
+        );
+        assert_eq!(get_settled(&reg, &other).await.status, StatusCode::OK);
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// An upstream registry past the bounds (a few lines that stand for every
+/// dependency in every version) is refused with the reason: a proxy that
+/// has synced goes on serving its last good registry, one that has not
+/// answers an error, and both sync once the upstream is good again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registry_past_its_bounds_leaves_the_last_good_one() {
+    for b in backends() {
+        let g = general().await;
+        let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
+        let before = julia::wait_registries(&reg, "/default/general-proxy", |r| r.len() == 1).await;
+        let good = g.up.registry_files();
+        let mut files = good.clone();
+        let big = "11111111-2222-4333-8444-666666666666";
+        let mut text = String::from_utf8(files["Registry.toml"].clone()).unwrap();
+        text.push_str(&format!(
+            "\"{big}\" = {{ name = \"Big\", path = \"B/Big\" }}\n"
+        ));
+        files.insert("Registry.toml".into(), text.into_bytes());
+        let tree = "0123456789abcdef0123456789abcdef01234567";
+        let versions: String = (0..1_500)
+            .map(|i| format!("[\"1.0.{i}\"]\ngit-tree-sha1 = \"{tree}\"\n"))
+            .collect();
+        let deps: String = (0..1_500).map(|i| format!("D{i} = \"{big}\"\n")).collect();
+        files.insert("B/Big/Versions.toml".into(), versions.into_bytes());
+        files.insert(
+            "B/Big/Deps.toml".into(),
+            format!("[\"*\"]\n{deps}").into_bytes(),
+        );
+        g.up.serve_registry_files(files);
+        julia::proxy(&reg, "new-proxy", &g.up.url, json!({})).await;
+        for name in ["general-proxy", "new-proxy"] {
+            let repo = repository(&reg, name).await;
+            let e = reg.state().repos.sync_index(&repo).await.unwrap_err();
+            let detail = e.detail.clone().unwrap_or_default();
+            assert_eq!(detail["type_code"], "julia.bad_registry", "{b:?}: {e}");
+            assert!(
+                detail["type_message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("too large")),
+                "{b:?}: {detail}"
+            );
+        }
+        reg.settle().await;
+        let after = julia::registries_at(&reg, "/default/general-proxy", &reg.token)
+            .await
+            .unwrap();
+        assert_eq!(after[0].hash, before[0].hash, "{b:?}: nothing changed");
+        let r = reg.get("/default/new-proxy/registries").await;
+        assert!(r.status.is_server_error(), "{b:?}: {}", r.status);
+        g.up.serve_registry_files(good);
+        for name in ["general-proxy", "new-proxy"] {
+            let repo = repository(&reg, name).await;
+            reg.state().repos.sync_index(&repo).await.unwrap();
+            julia::wait_registries(&reg, &format!("/default/{name}"), |r| r.len() == 1).await;
+        }
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
 /// Code review 9.2 F344, amended: General re-points a fetched version at
 /// another tree and edits its compat, then yanks it. The live mirror
 /// follows the compat and the yank but keeps the tree the stored bytes

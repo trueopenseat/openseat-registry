@@ -19,7 +19,13 @@
 //! `archive.git_tree_hash` the target's: code review 9.1 F128); and two
 //! paths that differ only by case or Unicode normalisation (one file on
 //! macOS and Windows, so a tree hash those clients cannot reproduce: F143).
+//!
+//! A tree is hashed, compared and freed by recursion, so how deep a path
+//! goes is bounded before anything is kept of it; so are the memory its
+//! names and directories take in all, and what the tar reader reads into
+//! memory by itself (`bounds`).
 
+use crate::bounds::Meter;
 use flate2::read::MultiGzDecoder;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -31,6 +37,13 @@ pub const MAX_UNPACKED: u64 = 1 << 30;
 /// Largest `Project.toml` read.
 pub const MAX_PROJECT: u64 = 256 << 10;
 const MAX_LINK: usize = 4096;
+/// Longest path read, in bytes and in directories (Linux opens no path
+/// longer than 4096 bytes).
+pub const MAX_PATH: usize = 4096;
+pub const MAX_DEPTH: usize = 128;
+/// Most bytes of paths and most directories of a package tarball in all.
+pub const MAX_PATHS: usize = 16 << 20;
+pub const MAX_DIRS: usize = 50_000;
 
 /// Git object modes.
 pub const MODE_FILE: u32 = 0o100_644;
@@ -96,6 +109,9 @@ fn blob_of(r: &mut dyn Read, size: u64, keep: u64) -> Result<([u8; 20], Option<V
 /// trailing `/` dropped); `Err` for one Pkg could unpack elsewhere or
 /// hash otherwise. `Ok(None)` for the archive's root itself.
 fn member_path(raw: &[u8]) -> Result<Option<String>, String> {
+    if raw.len() > MAX_PATH {
+        return Err(format!("a path is longer than {MAX_PATH} bytes"));
+    }
     let text = std::str::from_utf8(raw).map_err(|_| "a member name is not UTF-8".to_owned())?;
     let mut t = text;
     while let Some(rest) = t.strip_prefix("./") {
@@ -107,6 +123,9 @@ fn member_path(raw: &[u8]) -> Result<Option<String>, String> {
     }
     if t.starts_with('/') {
         return Err(format!("`{text}` is an absolute path"));
+    }
+    if t.split('/').count() > MAX_DEPTH {
+        return Err(format!("a path is deeper than {MAX_DEPTH} directories"));
     }
     for seg in t.split('/') {
         match seg {
@@ -120,26 +139,57 @@ fn member_path(raw: &[u8]) -> Result<Option<String>, String> {
     Ok(Some(t.to_owned()))
 }
 
-fn insert(root: &mut BTreeMap<String, Node>, path: &str, node: Node) -> Result<(), String> {
-    let mut segs: Vec<&str> = path.split('/').collect();
-    let leaf = segs.pop().unwrap_or_default();
-    let mut dir = root;
-    for s in segs {
-        let next = dir
-            .entry(s.to_owned())
-            .or_insert_with(|| Node::Dir(BTreeMap::new()));
-        dir = match next {
-            Node::Dir(d) => d,
-            Node::Blob(..) => return Err(format!("`{path}` is under a file")),
-        };
+/// The tree being built, and what its names take.
+#[derive(Default)]
+struct Tree {
+    root: BTreeMap<String, Node>,
+    dirs: usize,
+    paths: usize,
+}
+
+impl Tree {
+    /// The directory `path` names (`""`: the root), made when it is not
+    /// there; `None` when a file is in its place.
+    fn dir(&mut self, path: &str) -> Option<&mut BTreeMap<String, Node>> {
+        let mut dir = &mut self.root;
+        for s in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.entry(s.to_owned()).or_insert_with(|| {
+                self.dirs += 1;
+                Node::Dir(BTreeMap::new())
+            });
+            dir = match next {
+                Node::Dir(d) => d,
+                Node::Blob(..) => return None,
+            };
+        }
+        Some(dir)
     }
-    if dir.contains_key(leaf) {
-        return Err(format!(
-            "`{path}` is in the tarball twice or is both file and directory"
-        ));
+
+    fn insert(&mut self, path: &str, node: Node) -> Result<(), String> {
+        self.paths += path.len();
+        let (dir, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+        let dir = self
+            .dir(dir)
+            .ok_or_else(|| format!("`{path}` is under a file"))?;
+        if dir.contains_key(leaf) {
+            return Err(format!(
+                "`{path}` is in the tarball twice or is both file and directory"
+            ));
+        }
+        dir.insert(leaf.to_owned(), node);
+        Ok(())
     }
-    dir.insert(leaf.to_owned(), node);
-    Ok(())
+
+    /// Refuses more names than a package tarball may have (one member adds
+    /// at most a path's).
+    fn within(&self) -> Result<(), String> {
+        if self.paths > MAX_PATHS || self.dirs > MAX_DIRS {
+            return Err(format!(
+                "the tarball has more than {MAX_DIRS} directories or {MAX_PATHS} bytes of paths"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The id of a tree: entries in git's order (a directory sorts as
@@ -179,12 +229,12 @@ fn tree_id(entries: &BTreeMap<String, Node>) -> Option<[u8; 20]> {
 pub fn tree_of_files<'a>(
     files: impl IntoIterator<Item = (&'a str, u32, &'a [u8])>,
 ) -> Result<String, String> {
-    let mut root = BTreeMap::new();
+    let mut tree = Tree::default();
     for (path, mode, bytes) in files {
         let p = member_path(path.as_bytes())?.ok_or("an empty path")?;
-        insert(&mut root, &p, Node::Blob(mode, blob_id(bytes)))?;
+        tree.insert(&p, Node::Blob(mode, blob_id(bytes)))?;
     }
-    tree_id(&root)
+    tree_id(&tree.root)
         .map(hex::encode)
         .ok_or_else(|| "the tree holds no file".to_owned())
 }
@@ -252,21 +302,24 @@ fn case_twins(dir: &BTreeMap<String, Node>, at: &str) -> Result<(), String> {
 
 /// Walks a `.tar.gz`: its tree hash and root project file.
 pub fn walk(reader: impl Read) -> Result<Walked, String> {
-    let mut ar = tar::Archive::new(MultiGzDecoder::new(reader));
-    let mut root: BTreeMap<String, Node> = BTreeMap::new();
+    let (meter, reader) = Meter::new(MultiGzDecoder::new(reader), MAX_ENTRIES, MAX_UNPACKED);
+    let mut ar = tar::Archive::new(reader);
+    let mut tree = Tree::default();
     // Every regular file's blob and size, for hard links to copy.
     let mut blobs: BTreeMap<String, (u32, [u8; 20], u64)> = BTreeMap::new();
     let (mut julia_project, mut project) = (None, None);
     let (mut files, mut unpacked, mut entries) = (0usize, 0u64, 0usize);
-    let it = ar
+    let mut it = ar
         .entries()
         .map_err(|e| format!("not a gzipped tarball: {e}"))?;
-    for e in it {
+    let mut unread = 0;
+    while let Some(e) = meter.next(&mut it, unread) {
         let mut e = e.map_err(|e| format!("not a gzipped tarball: {e}"))?;
         entries += 1;
         if entries > MAX_ENTRIES {
             return Err(format!("the tarball has more than {MAX_ENTRIES} members"));
         }
+        unread = e.size();
         let kind = e.header().entry_type();
         if matches!(kind, tar::EntryType::XGlobalHeader) {
             // `git archive`'s pax global header (the commit id): no member.
@@ -281,18 +334,8 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
             tar::EntryType::Directory => {
                 if let Some(p) = path {
                     // A directory may hold files; on its own it adds nothing.
-                    let mut dir = &mut root;
-                    for s in p.split('/') {
-                        let next = dir
-                            .entry(s.to_owned())
-                            .or_insert_with(|| Node::Dir(BTreeMap::new()));
-                        dir = match next {
-                            Node::Dir(d) => d,
-                            Node::Blob(..) => {
-                                return Err(format!("`{p}` is both file and directory"));
-                            }
-                        };
-                    }
+                    tree.dir(&p)
+                        .ok_or_else(|| format!("`{p}` is both file and directory"))?;
                 }
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
@@ -302,6 +345,7 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                 add_unpacked(&mut unpacked, size)?;
                 let wanted = matches!(p.as_str(), "Project.toml" | "JuliaProject.toml");
                 let (id, kept) = blob_of(&mut e, size, if wanted { MAX_PROJECT } else { 0 })?;
+                unread = 0;
                 if wanted {
                     let text = kept
                         .and_then(|b| String::from_utf8(b).ok())
@@ -313,7 +357,7 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                     }
                 }
                 let m = file_mode(mode);
-                insert(&mut root, &p, Node::Blob(m, id))?;
+                tree.insert(&p, Node::Blob(m, id))?;
                 blobs.insert(p, (m, id, size));
                 files += 1;
             }
@@ -324,7 +368,7 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                     .map(|t| t.into_owned())
                     .filter(|t| !t.is_empty() && t.len() <= MAX_LINK)
                     .ok_or_else(|| format!("`{p}` is a link without a usable target"))?;
-                insert(&mut root, &p, Node::Blob(MODE_LINK, blob_id(&target)))?;
+                tree.insert(&p, Node::Blob(MODE_LINK, blob_id(&target)))?;
                 files += 1;
             }
             tar::EntryType::Link => {
@@ -347,7 +391,7 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                 }
                 // Unpacked as a copy: its bytes count again.
                 add_unpacked(&mut unpacked, size)?;
-                insert(&mut root, &p, Node::Blob(m, id))?;
+                tree.insert(&p, Node::Blob(m, id))?;
                 blobs.insert(p, (m, id, size));
                 files += 1;
             }
@@ -357,10 +401,11 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                 ));
             }
         }
+        tree.within()?;
     }
 
-    case_twins(&root, "")?;
-    let tree = tree_id(&root).ok_or("the tarball holds no file")?;
+    case_twins(&tree.root, "")?;
+    let tree = tree_id(&tree.root).ok_or("the tarball holds no file")?;
     Ok(Walked {
         tree_hash: hex::encode(tree),
         project: julia_project.or(project),
@@ -396,6 +441,14 @@ mod tests {
     fn paths_that_read_otherwise_are_refused() {
         for bad in ["/x", "a/../b", "a//b", "a/./b", ".git/config", "src/.git"] {
             assert!(member_path(bad.as_bytes()).is_err(), "{bad}");
+        }
+        for (path, taken) in [
+            ("a".repeat(MAX_PATH), true),
+            ("a".repeat(MAX_PATH + 1), false),
+            ("a/".repeat(MAX_DEPTH), true),
+            ("a/".repeat(MAX_DEPTH + 1), false),
+        ] {
+            assert_eq!(member_path(path.as_bytes()).is_ok(), taken, "{path}");
         }
         assert_eq!(
             member_path(b"./src/A.jl").unwrap().as_deref(),

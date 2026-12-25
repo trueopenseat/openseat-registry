@@ -12,7 +12,7 @@
 //! tree hash is checked against the one it was observed under before it
 //! is kept. Pure, as every codec is: the host does the HTTP.
 
-use crate::{name, tarball_name, tree};
+use crate::{bounds, name, tarball_name, tree};
 use registry_repo::types::{
     FetchCheck, FetchRefusal, IndexRedirects, TypeError, UpstreamCodec, UpstreamEntry,
     UpstreamIndex,
@@ -23,16 +23,104 @@ use std::io::Read;
 
 /// The largest registry tarball read (General's is a few MiB gzipped).
 pub const MAX_REGISTRY: u64 = 128 << 20;
-/// The most bytes and members a registry tarball unpacks to.
-pub const MAX_REGISTRY_UNPACKED: u64 = 1 << 30;
-pub const MAX_REGISTRY_MEMBERS: usize = 1_000_000;
+/// The most bytes and members a registry tarball unpacks to (General's:
+/// 30 MB and 80 000 in December 2026), and for a small one the most in
+/// proportion to its size (General's: 2.5 bytes per byte).
+pub const MAX_REGISTRY_UNPACKED: u64 = 128 << 20;
+const MIN_UNPACKED: u64 = 64 << 20;
+const UNPACKED_PER_BYTE: u64 = 16;
+pub const MAX_REGISTRY_MEMBERS: usize = 500_000;
+/// Most bytes of the paths read of it (General's: 1.4 MB).
+const MAX_REGISTRY_PATHS: usize = 16 << 20;
+/// Largest `Registry.toml`, and most values and tables in it (General's:
+/// 1.4 MB, 90 521 and 15 088).
+const MAX_REGISTRY_TOML: usize = 8 << 20;
+const MAX_REGISTRY_VALUES: usize = 500_000;
+const MAX_REGISTRY_TABLES: usize = 100_000;
+/// Largest file of a package, and most values in it (General's: 46 KB and
+/// 4 485).
+const MAX_FILE: usize = 512 << 10;
+const MAX_FILE_VALUES: usize = 32_768;
+/// Most bytes and values parsed of packages' files in all, a file counted
+/// as often as a package names it (General's: 27 MB and 3.2 million).
+const MAX_PARSED: usize = 256 << 20;
+const MAX_VALUES: usize = 16_000_000;
+/// Most comparisons of a version with a range, and entries written for one
+/// (General's: 12.2 million).
+const MAX_STEPS: usize = 100_000_000;
+/// The memory a parsed registry's entries may take, about: a dependency
+/// is written once for a range of versions and kept for each, so a few
+/// lines can stand for gigabytes. In all (General's: 0.9 GiB), and for a
+/// small registry in proportion to its tarball (General's: 78 bytes per
+/// byte).
+const MAX_KEPT: usize = 2 << 30;
+const MIN_KEPT: usize = 64 << 20;
+const KEPT_PER_BYTE: usize = 256;
+/// What a version and one entry of it take besides their text, about.
+const VERSION_SIZE: usize = 2048;
+const ENTRY_SIZE: usize = 128;
 
 /// The codec of the `julia` type.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PkgServer;
 
 fn bad(m: impl Into<String>) -> TypeError {
-    TypeError::new("julia.bad_registry", m)
+    // The message is kept with the proxy: no more of the upstream's text
+    // than says what is wrong.
+    let m: String = m.into();
+    TypeError::new(
+        "julia.bad_registry",
+        m.chars().take(500).collect::<String>(),
+    )
+}
+
+/// What is still allowed of one registry.
+struct Budget {
+    parsed: usize,
+    values: usize,
+    steps: usize,
+    kept: usize,
+}
+
+fn spend(left: &mut usize, n: usize, what: &str) -> Result<(), TypeError> {
+    *left = left
+        .checked_sub(n)
+        .ok_or_else(|| bad(format!("the registry is too large: {what}")))?;
+    Ok(())
+}
+
+impl Budget {
+    fn new(body: usize) -> Self {
+        Self {
+            parsed: MAX_PARSED,
+            values: MAX_VALUES,
+            steps: MAX_STEPS,
+            kept: MAX_KEPT.min(MIN_KEPT.saturating_add(body.saturating_mul(KEPT_PER_BYTE))),
+        }
+    }
+
+    /// One file of a package, parsed.
+    fn parse(&mut self, path: &str, text: &str) -> Result<toml::Table, TypeError> {
+        spend(&mut self.parsed, text.len(), "its packages' files")?;
+        spend(
+            &mut self.values,
+            bounds::marks(text),
+            "the values in its packages' files",
+        )?;
+        bounds::toml(text, MAX_FILE_VALUES).map_err(|e| bad(format!("{path}: {e}")))
+    }
+
+    fn work(&mut self, n: usize) -> Result<(), TypeError> {
+        spend(&mut self.steps, n, "the ranges of its packages' versions")
+    }
+
+    fn keep(&mut self, n: usize) -> Result<(), TypeError> {
+        spend(
+            &mut self.kept,
+            n,
+            "what it says of every version of its packages",
+        )
+    }
 }
 
 /// A bound of a registry range as Pkg's `VersionBound` reads it: up to
@@ -89,32 +177,56 @@ fn json_of(v: &toml::Value) -> Value {
     }
 }
 
+/// The bytes of a value's text and about what holds it.
+fn size_of(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len(),
+        Value::Array(a) => a.iter().map(|v| ENTRY_SIZE / 2 + size_of(v)).sum(),
+        _ => 0,
+    }
+}
+
 /// One range-keyed registry file (`Deps.toml`, `Compat.toml`, …)
 /// uncompressed: per version, every entry of every range holding it, as
 /// Pkg reads the file (a later range's entry replaces an earlier one).
 fn uncompress(
+    path: &str,
     text: Option<&String>,
     versions: &[(String, [u64; 3])],
+    budget: &mut Budget,
 ) -> Result<BTreeMap<String, Map<String, Value>>, TypeError> {
     let mut out: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     let Some(text) = text else {
         return Ok(out);
     };
-    let t: toml::Table = text
-        .parse()
-        .map_err(|e| bad(format!("a registry file: {e}")))?;
-    for (key, entries) in &t {
+    for (key, entries) in &budget.parse(path, text)? {
         let Some(r) = range(key) else {
             continue;
         };
         let Some(entries) = entries.as_table() else {
             continue;
         };
+        budget.work(versions.len())?;
+        let entries: Vec<(&String, Value, usize)> = entries
+            .iter()
+            .map(|(dep, v)| {
+                let v = json_of(v);
+                let size = size_of(&v);
+                (dep, v, size)
+            })
+            .collect();
         for (v, n) in versions {
             if in_range(*n, &r) {
+                budget.work(entries.len())?;
                 let m = out.entry(v.clone()).or_default();
-                for (dep, value) in entries {
-                    m.insert(dep.clone(), json_of(value));
+                for (dep, value, size) in &entries {
+                    if let Some(was) = m.get_mut(*dep) {
+                        budget.keep(size.saturating_sub(size_of(was)))?;
+                        *was = value.clone();
+                    } else {
+                        budget.keep(ENTRY_SIZE + dep.len() + size)?;
+                        m.insert((*dep).clone(), value.clone());
+                    }
                 }
             }
         }
@@ -122,20 +234,38 @@ fn uncompress(
     Ok(out)
 }
 
-/// The text files of a gzipped registry tarball by path (`./` dropped).
+/// The files a registry is read from.
+fn is_read(path: &str) -> bool {
+    path == "Registry.toml"
+        || path.rsplit_once('/').is_some_and(|(_, f)| {
+            matches!(
+                f,
+                "Versions.toml" | "Deps.toml" | "Compat.toml" | "WeakDeps.toml" | "WeakCompat.toml"
+            )
+        })
+}
+
+/// The text files of a gzipped registry tarball that are read, by path
+/// (`./` dropped).
 fn unpack(body: &[u8]) -> Result<BTreeMap<String, String>, TypeError> {
-    let mut ar = tar::Archive::new(flate2::read::MultiGzDecoder::new(body));
+    let most = MAX_REGISTRY_UNPACKED
+        .min(MIN_UNPACKED.saturating_add((body.len() as u64).saturating_mul(UNPACKED_PER_BYTE)));
+    let gz = flate2::read::MultiGzDecoder::new(body);
+    let (meter, reader) = bounds::Meter::new(gz, MAX_REGISTRY_MEMBERS, most);
+    let mut ar = tar::Archive::new(reader);
     let mut out = BTreeMap::new();
-    let (mut size, mut members) = (0u64, 0usize);
-    let entries = ar
+    let (mut size, mut members, mut paths) = (0u64, 0usize, 0usize);
+    let mut unread = 0;
+    let mut entries = ar
         .entries()
         .map_err(|e| bad(format!("not a registry tarball: {e}")))?;
-    for e in entries {
+    while let Some(e) = meter.next(&mut entries, unread) {
         let mut e = e.map_err(|e| bad(format!("not a registry tarball: {e}")))?;
         members += 1;
         if members > MAX_REGISTRY_MEMBERS {
             return Err(bad("the registry tarball has too many members"));
         }
+        unread = e.size();
         if !matches!(
             e.header().entry_type(),
             tar::EntryType::Regular | tar::EntryType::Continuous
@@ -143,16 +273,35 @@ fn unpack(body: &[u8]) -> Result<BTreeMap<String, String>, TypeError> {
             continue;
         }
         size = size.saturating_add(e.size());
-        if size > MAX_REGISTRY_UNPACKED {
+        if size > most {
             return Err(bad("the registry tarball unpacks too large"));
         }
         let path = String::from_utf8_lossy(&e.path_bytes()).into_owned();
-        let path = path.trim_start_matches("./").to_owned();
-        let mut text = String::new();
-        if e.read_to_string(&mut text).is_err() {
+        let path = path.trim_start_matches("./");
+        if !is_read(path) {
             continue;
         }
-        out.insert(path, text);
+        paths += path.len();
+        if path.len() > tree::MAX_PATH || paths > MAX_REGISTRY_PATHS {
+            return Err(bad("the paths of the registry tarball are too long"));
+        }
+        let largest = if path == "Registry.toml" {
+            MAX_REGISTRY_TOML
+        } else {
+            MAX_FILE
+        };
+        if e.size() > largest as u64 {
+            return Err(bad(format!(
+                "the registry is too large: {path} is of more than {largest} bytes"
+            )));
+        }
+        unread = 0;
+        let mut text = Vec::with_capacity(e.size() as usize);
+        e.read_to_end(&mut text)
+            .map_err(|e| bad(format!("not a registry tarball: {e}")))?;
+        if let Ok(text) = String::from_utf8(text) {
+            out.insert(path.to_owned(), text);
+        }
     }
     Ok(out)
 }
@@ -199,11 +348,17 @@ pub fn parse_registry_pinned(
     pinned: Option<&Value>,
 ) -> Result<(UpstreamIndex, Value), TypeError> {
     let files = unpack(body)?;
-    let reg: toml::Table = files
+    let reg = files
         .get("Registry.toml")
-        .ok_or_else(|| bad("the registry tarball has no Registry.toml"))?
-        .parse()
-        .map_err(|e| bad(format!("Registry.toml: {e}")))?;
+        .ok_or_else(|| bad("the registry tarball has no Registry.toml"))?;
+    if bounds::tables(reg) > MAX_REGISTRY_TABLES {
+        return Err(bad(format!(
+            "the registry is too large: Registry.toml holds more than {MAX_REGISTRY_TABLES} tables"
+        )));
+    }
+    let reg =
+        bounds::toml(reg, MAX_REGISTRY_VALUES).map_err(|e| bad(format!("Registry.toml: {e}")))?;
+    let mut budget = Budget::new(body.len());
     let id = identity(&reg)?;
     if let Some(was) = pinned.and_then(|p| p["registry"]["uuid"].as_str())
         && id["uuid"].as_str() != Some(was)
@@ -231,22 +386,31 @@ pub fn parse_registry_pinned(
             continue;
         }
         let path = path.trim_end_matches('/');
-        let file = |f: &str| files.get(&format!("{path}/{f}"));
-        let Some(versions) = file("Versions.toml") else {
+        let file = |f: &str| {
+            let path = format!("{path}/{f}");
+            let text = files.get(&path);
+            (path, text)
+        };
+        let (path, Some(versions)) = file("Versions.toml") else {
             continue;
         };
-        let versions: toml::Table = versions
-            .parse()
-            .map_err(|e| bad(format!("{path}/Versions.toml: {e}")))?;
+        let versions = budget.parse(&path, versions)?;
         let listed: Vec<(String, [u64; 3])> = versions
             .keys()
             .filter_map(|v| numbers(v).map(|n| (v.clone(), n)))
             .filter(|(v, _)| name::upstream_version(v).is_some())
             .collect();
-        let deps = uncompress(file("Deps.toml"), &listed)?;
-        let compat = uncompress(file("Compat.toml"), &listed)?;
-        let weakdeps = uncompress(file("WeakDeps.toml"), &listed)?;
-        let weakcompat = uncompress(file("WeakCompat.toml"), &listed)?;
+        for (v, _) in &listed {
+            budget.keep(VERSION_SIZE + 4 * v.len() + pname.len())?;
+        }
+        let mut of_versions = |f: &str| {
+            let (path, text) = file(f);
+            uncompress(&path, text, &listed, &mut budget)
+        };
+        let deps = of_versions("Deps.toml")?;
+        let compat = of_versions("Compat.toml")?;
+        let weakdeps = of_versions("WeakDeps.toml")?;
+        let weakcompat = of_versions("WeakCompat.toml")?;
         let mut entries = Vec::new();
         for (v, _) in &listed {
             let info = &versions[v];
@@ -424,12 +588,11 @@ impl UpstreamCodec for PkgServer {
     fn index_redirects(&self, url: &str, body: &[u8]) -> Option<IndexRedirects> {
         let base = url.strip_suffix("/registries")?;
         let text = String::from_utf8_lossy(body);
-        let lines: Vec<&str> = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.starts_with("/registry/"))
-            .collect();
-        let listed = lines.len();
+        let lines = || {
+            let trimmed = text.lines().map(str::trim);
+            trimmed.filter(|l| l.starts_with("/registry/"))
+        };
+        let listed = lines().count();
         // A `registries` naming no registry (empty, or an error page served
         // as 200) names no index; its body is no registry tarball (code
         // review 9.2 F365).
@@ -437,7 +600,7 @@ impl UpstreamCodec for PkgServer {
             hrefs: Vec::new(),
             listed,
         };
-        let Some(line) = lines.first() else {
+        let Some(line) = lines().next() else {
             return Some(none);
         };
         let mut segs = line.trim_start_matches("/registry/").split('/');
