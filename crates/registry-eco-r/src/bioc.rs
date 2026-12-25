@@ -87,14 +87,6 @@ pub fn binary_of(package: &str, version: &str, filename: &str) -> Option<(String
     }
 }
 
-/// The tree a stored file of either kind is in.
-fn in_tree(filename: &str) -> Option<&'static str> {
-    TREES
-        .iter()
-        .copied()
-        .find(|t| filename.strip_prefix(t).is_some_and(|r| r.starts_with('/')))
-}
-
 /// The key of the software tree's binary `PACKAGES` of a target and R
 /// minor (placeholders in the manifest).
 fn binary_packages_key(target: &str, r_minor: &str) -> String {
@@ -497,11 +489,12 @@ impl RepoType for BioconductorType {
         filename: &str,
         claimed: &[String],
     ) -> Option<TypeError> {
-        let here = in_tree(filename);
+        let tree = |f: &str| f.rsplit_once('/').map(|(t, _)| t.to_owned());
+        let here = tree(filename);
         let other = claimed
             .iter()
-            .filter_map(|f| in_tree(f))
-            .find(|t| Some(*t) != here)?;
+            .filter_map(|f| tree(f))
+            .find(|t| Some(t) != here.as_ref())?;
         Some(refuse(
             "bioconductor.tree_conflict",
             format!(
