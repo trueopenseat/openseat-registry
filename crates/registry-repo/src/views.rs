@@ -149,17 +149,26 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// when the import picks versions and when a picked package renders.
     pub(crate) async fn render_import(&self, id: registry_types::id::RowId) -> Result<Outbox> {
         let ob = Outbox::new();
+        // Its place first, as every render's.
+        let render = self.store.begin_render(self.clock.now()).await?;
         let Some(import) = self.store.snapshot_import(id).await? else {
             return Ok(ob);
         };
         let Some(repo) = self.store.repository(import.repo_id).await? else {
             return Ok(ob);
         };
-        let seq = self.store.last_seq().await?;
         let t = self.repo_type(&repo)?;
         let view = View::Imported(import.clone());
         let ctx = self.view_ctx(&repo, &view).await?;
-        let key = format!("i:{}:{seq}:{}", import.id, ctx_tag(&ctx));
+        // A key per render: which versions an import picks changes without
+        // an event, and a view document stored under a key is kept.
+        let key = format!(
+            "i:{}:{}.{}:{}",
+            import.id,
+            render.seq,
+            render.order,
+            ctx_tag(&ctx)
+        );
         let mut names = Vec::new();
         let mut parts = crate::Parts::new();
         for package in self.import_packages(&import).await? {
@@ -189,7 +198,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         self.render_view(&repo, &t, &ctx, &key, Input::Root(names, parts, None))
             .await?;
         self.store
-            .set_import_view_key(import.id, &key, seq, self.clock.now())
+            .set_import_view_key(import.id, &key, render, self.clock.now())
             .await?;
         Ok(ob)
     }
@@ -720,10 +729,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
     }
 
-    /// Evicts live virtual view docs (`v:` keys) unused for `idle`: the
+    /// Evicts view docs nothing points at, unused for `idle`: the
     /// scheduler's tick step, at most `limit` rows per call. Live virtual
-    /// documents are pre-rendered into `index_docs` now, so only rows
-    /// rendered on demand before that are left to go. Returns how many
+    /// ones (`v:` keys) are pre-rendered into `index_docs` now, so only
+    /// rows rendered on demand before that are left to go; an import's
+    /// (`i:` keys) are those of a render that failed. Returns how many
     /// were removed; their blobs are left to blob garbage collection.
     pub async fn evict_view_docs(&self, idle: std::time::Duration, limit: i64) -> Result<u64> {
         let idle = i64::try_from(idle.as_millis()).unwrap_or(i64::MAX);
@@ -1378,8 +1388,20 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .into_iter()
                 .filter(|(n, _)| allows(n))
                 .collect();
+            let mut ctx = self.view_ctx(&m.repo, &View::Live).await?;
+            if ctx.upstream_index.is_some()
+                && self
+                    .store
+                    .upstream_checked_at(m.repo.id, "")
+                    .await?
+                    .is_none()
+            {
+                // Its first sync has recorded which registry it is and may
+                // not have listed it all yet: as one that never synced.
+                ctx.upstream_index = Some(serde_json::Value::Null);
+            }
             out.push(MemberRoot {
-                ctx: self.view_ctx(&m.repo, &View::Live).await?,
+                ctx,
                 assembled: member_assembled(&t.manifest().aggregates, &parts),
                 claimed,
                 proxy: m.repo.kind == RepoKind::Proxy,
