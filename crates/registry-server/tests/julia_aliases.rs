@@ -215,8 +215,13 @@ async fn generated(b: Backend, packages: usize) {
     let repo = repository(&reg, "general").await;
     reg.state().repos.sync_index(&repo).await.unwrap();
     for name in ["general", "all"] {
+        // At General's size a virtual's root takes longer than a read waits.
+        let repo = repository(&reg, name).await;
+        reg.state().repos.render_root(&repo).await.unwrap();
+        let started = std::time::Instant::now();
         let (paths, shared) = every_path_is_found(&reg, &format!("/default/{name}"), name).await;
-        println!("{b:?} {name}: {paths} paths found, {shared} of several versions");
+        let took = started.elapsed();
+        println!("{b:?} {name}: {paths} paths found in {took:?}, {shared} of several versions");
         let count = |v: &serde_json::Value| usize::try_from(v.as_u64().unwrap()).unwrap();
         let repeats = count(&r.figures["shared_trees"]["versions"]);
         assert_eq!(
@@ -353,6 +358,8 @@ async fn a_fetched_files_alias_is_stored_and_survives_a_quarantine() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_version_given_another_tree_is_not_served_under_it() {
     let _turn = turn().await;
+    // Of every backend, before any fails the test.
+    let mut wrong = Vec::new();
     for b in backends() {
         let g = general().await;
         let tree = g.tree("Example", "0.2.0").to_owned();
@@ -381,7 +388,9 @@ async fn a_version_given_another_tree_is_not_served_under_it() {
         assert_eq!(listed.as_deref(), Some(tree.as_str()), "{b:?}");
         for repo in ["general", "all"] {
             let r = reg.get(&path(repo, &other)).await;
-            assert_eq!(r.status, StatusCode::NOT_FOUND, "{b:?} {repo}");
+            if r.status != StatusCode::NOT_FOUND {
+                wrong.push(format!("{b:?}: {repo} {}", r.status));
+            }
             let r = reg.get(&path(repo, &tree)).await;
             assert_eq!(r.status, StatusCode::OK, "{b:?} {repo}");
         }
@@ -391,13 +400,16 @@ async fn a_version_given_another_tree_is_not_served_under_it() {
         assert!(q.status.is_success(), "{}", q.json());
         for repo in ["general", "all"] {
             let r = reg.get(&path(repo, &other)).await;
-            assert_eq!(r.status, StatusCode::NOT_FOUND, "{b:?} {repo}");
+            if r.status != StatusCode::NOT_FOUND {
+                wrong.push(format!("{b:?}: {repo} {}", r.status));
+            }
             let r = reg.get(&path(repo, &tree)).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "{b:?} {repo}");
         }
         reg.stop().await;
         g.up.stop();
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A path nobody knows costs at most two reads for each member, beside

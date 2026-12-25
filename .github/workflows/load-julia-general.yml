@@ -119,6 +119,7 @@ jobs:
       # After the measured runs, whose machine it would load: on SQLite and
       # Postgres, a proxy's and a virtual's.
       - name: Every path of a registry of General's size is found
+        timeout-minutes: 40
         run: cargo test --release -p registry-server --features test-fixtures --test julia_aliases --locked -- --ignored --exact --nocapture every_path_of_a_registry_of_generals_size_is_found
       - name: Summary
         if: always()
