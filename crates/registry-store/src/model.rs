@@ -364,6 +364,12 @@ pub struct LeaseCap {
     pub max_leased: Option<usize>,
     /// Only jobs of the kind at this priority or a lower number.
     pub max_priority: Option<i64>,
+    /// E06 story 6.5 (`[[build.targets]] max_concurrent`): under
+    /// `max_leased`, at most this many jobs of the kind leased at once
+    /// among those whose first required capability starts with the prefix
+    /// (`build:<target>:`). A job's capability names its target whichever
+    /// release planned it.
+    pub per_capability: Vec<(String, usize)>,
 }
 
 /// The outcome of a job result.
@@ -426,6 +432,66 @@ pub const PARKED: Millis = 9_999_999_999_999;
 /// 6.2): it is never attempted until it is planned again.
 pub const BUILD_BLOCKED_BY: &str = "build.blocked_by";
 
+/// `last_error` prefix of a build job cancelled because its target, R
+/// minor or image left the configuration (E06 story 6.5; code
+/// `build.out_of_scope`): dead with no key, never a failure, and queued
+/// again when it is planned again.
+pub const BUILD_OUT_OF_SCOPE: &str = "build.out_of_scope";
+
+/// The state of the installation's `build.scope` pass (E06 story 6.5),
+/// kept as its job's result: which builds the configuration of the acting
+/// scheduler wants, and how far the published sources were planned for
+/// them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildScope {
+    /// Counts the scopes recorded. A run of the pass writes its page only
+    /// over the generation it read: recorded in between, the newer scope
+    /// (and the pass it starts) stays ([`crate::JobRepo::complete_job`]).
+    pub generation: i64,
+    /// The capability of each build in scope (target, R minor, image),
+    /// sorted.
+    pub scope: Vec<String>,
+    /// The last source decision planned, while unfinished.
+    pub after: Option<DecisionId>,
+    /// Every published source was planned for `scope` or a wider one.
+    pub complete: bool,
+}
+
+impl BuildScope {
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "generation": self.generation,
+            "scope": self.scope,
+            "after": self.after.map(|a| a.to_string()),
+            "complete": self.complete,
+        })
+    }
+
+    pub fn of(result: Option<&Value>) -> Option<Self> {
+        let r = result?;
+        Some(Self {
+            generation: r["generation"].as_i64().unwrap_or(0),
+            scope: r["scope"]
+                .as_array()?
+                .iter()
+                .filter_map(|s| s.as_str().map(str::to_owned))
+                .collect(),
+            after: r["after"].as_str().and_then(|a| a.parse().ok()),
+            complete: r["complete"].as_bool()?,
+        })
+    }
+}
+
+/// What entering a build scope did ([`crate::BuildRepo::enter_build_scope`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScopeEntered {
+    /// How many waiting builds were cancelled, by the capability they
+    /// required (`build:<target>:<r_minor>:<image digest>`).
+    pub cancelled: std::collections::BTreeMap<String, u64>,
+    /// Whether the `build.scope` job was queued.
+    pub queued: bool,
+}
+
 /// A build scheduler write of an outbox (E06 story 6.2; migration 0021).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BuildWrite {
@@ -461,12 +527,28 @@ pub enum BuildWrite {
     /// better (lower) band.
     Request(BuildRequest),
     /// The `tier` requests of `repo` not written again since `before` are
-    /// gone (story 6.2 review F232: a package that left the ranking).
+    /// gone (story 6.2 review F232: a package that left the ranking), of
+    /// the (target, R minor) pairs of `scope` only: a run writes no
+    /// request of a target switched off, whose requests are kept for when
+    /// it is switched on again (story 6.5).
     PruneRequests {
         repo: RepoId,
         tier: String,
         before: Millis,
+        scope: Vec<(String, String)>,
     },
+    /// Plan `decision` (`build.plan`) when the installation's recorded
+    /// scope ([`BuildScope`]) is not empty, read in this transaction: a
+    /// node that builds nothing itself published it, and the node that
+    /// schedules may (E06 story 6.5, ruling F484). Nothing is written
+    /// where nothing is built.
+    PlanIfScoped { repo: RepoId, decision: DecisionId },
+    /// The `build.scope` pass starts again from the first source, for the
+    /// scope recorded, as a new generation (a run in flight is dropped
+    /// when it completes). Nothing where no scope, or an empty one, is
+    /// recorded. A repository set active again (story 6.5, ruling F481):
+    /// a pass skipped its sources while it was not.
+    RestartScope,
 }
 
 /// A dependency key a parked build waits on.
@@ -514,6 +596,62 @@ impl Outbox {
     /// Adds a build scheduler write.
     pub fn build(&mut self, w: BuildWrite) {
         self.builds.push(w);
+    }
+
+    /// Drops what plans of closures that share packages repeat: a job equal
+    /// to an earlier one but for its priority (the better one stays), a
+    /// wait equal to the last one of its key, and a watch written already.
+    /// Applying one twice changes nothing, but each costs statements while
+    /// every other write waits (E06 story 6.5).
+    pub fn drop_repeats(&mut self) {
+        use std::collections::{HashMap, HashSet};
+        let mut at: HashMap<(String, String), usize> = HashMap::new();
+        let mut jobs: Vec<NewJob> = Vec::with_capacity(self.jobs.len());
+        for j in std::mem::take(&mut self.jobs) {
+            let key = (j.kind.clone(), j.idempotency_key.clone());
+            if let Some(kept) = at.get(&key).and_then(|i| jobs.get_mut(*i)) {
+                let best = kept.priority.min(j.priority);
+                let same = NewJob {
+                    priority: kept.priority,
+                    ..j.clone()
+                } == *kept;
+                if same {
+                    kept.priority = best;
+                    continue;
+                }
+            }
+            at.insert(key, jobs.len());
+            jobs.push(j);
+        }
+        self.jobs = jobs;
+        let mut waits: HashMap<String, usize> = HashMap::new();
+        let mut watches: HashSet<(RepoId, String, DecisionId, bool)> = HashSet::new();
+        let mut builds: Vec<BuildWrite> = Vec::with_capacity(self.builds.len());
+        for w in std::mem::take(&mut self.builds) {
+            match &w {
+                BuildWrite::Wait { cache_key, .. } => {
+                    if waits.get(cache_key).and_then(|i| builds.get(*i)) == Some(&w) {
+                        continue;
+                    }
+                    waits.insert(cache_key.clone(), builds.len());
+                }
+                BuildWrite::Watch {
+                    repo,
+                    package,
+                    decision,
+                    missing,
+                } => {
+                    if !watches.insert((*repo, package.clone(), *decision, *missing)) {
+                        continue;
+                    }
+                }
+                // It may delete one: a watch after it is a new one.
+                BuildWrite::Unwatch { .. } => watches.clear(),
+                _ => {}
+            }
+            builds.push(w);
+        }
+        self.builds = builds;
     }
 
     /// Appends everything of `other`.
@@ -761,6 +899,9 @@ pub struct Judged {
     /// The policy sets of that repository and of its organisation, each at
     /// its revision.
     pub policy: std::collections::BTreeSet<(RowId, i64)>,
+    /// Each announced adapter's (name, version, data epoch): which of its
+    /// verdicts is its latest follows it.
+    pub epochs: std::collections::BTreeSet<(String, String, String)>,
 }
 
 /// What a transition sets beside the state (E03 story 3.2). A write may
@@ -1487,4 +1628,80 @@ pub fn is_import_name(filename: &str) -> bool {
         ),
         (Some(_), Some(_), Some("imported"), Some(_), None)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kinds::build_job;
+    use registry_types::id::{DecisionId, RepoId};
+
+    /// Story 6.5: what plans repeat is written once, at the best band asked
+    /// for; what differs, or comes after a write between that counts, stays.
+    #[test]
+    fn repeats_of_plans_are_dropped() {
+        let job = |key: &str, band: i64, payload: i64| {
+            let digest = Digest::from_bytes([7; 32]);
+            let p = serde_json::json!({ "p": payload });
+            build_job(key, digest, "pool", "build:t:4.5:d", p, 1, band, false)
+        };
+        let wait = |key: &str, on: &[&str]| BuildWrite::Wait {
+            cache_key: key.into(),
+            deps: on
+                .iter()
+                .map(|k| BuildDep {
+                    cache_key: (*k).into(),
+                    package: "p".into(),
+                    version: "1".into(),
+                })
+                .collect(),
+            payload: serde_json::json!({}),
+        };
+        let (repo, d) = (RepoId::new(), DecisionId::new());
+        let watch = |missing| BuildWrite::Watch {
+            repo,
+            package: "p".into(),
+            decision: d,
+            missing,
+        };
+        let unwatch = BuildWrite::Unwatch {
+            repo,
+            package: "p".into(),
+            decisions: vec![d],
+        };
+        let mut ob = Outbox::new();
+        ob.jobs = vec![
+            job("a", 66, 1),
+            job("b", 63, 1),
+            job("a", 63, 1),
+            job("a", 60, 2),
+        ];
+        ob.builds = vec![
+            wait("a", &["b"]),
+            watch(false),
+            wait("b", &[]),
+            wait("a", &["b"]),
+            watch(false),
+            watch(true),
+            wait("a", &[]),
+            wait("a", &["b"]),
+            unwatch.clone(),
+            watch(false),
+        ];
+        ob.drop_repeats();
+        assert_eq!(ob.jobs, [job("a", 63, 1), job("b", 63, 1), job("a", 60, 2)]);
+        assert_eq!(
+            ob.builds,
+            [
+                wait("a", &["b"]),
+                watch(false),
+                wait("b", &[]),
+                watch(true),
+                wait("a", &[]),
+                wait("a", &["b"]),
+                unwatch,
+                watch(false),
+            ]
+        );
+    }
 }

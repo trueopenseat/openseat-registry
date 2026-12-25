@@ -870,7 +870,7 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// exist.
     pub async fn import_jobs(&self, slot: &str) -> Result<Outbox> {
         let mut ob = Outbox::new();
-        if self.cfg.targets.is_empty()
+        if !self.cfg.builds()
             || !self
                 .store
                 .import_sources()
@@ -910,7 +910,7 @@ impl<S: Store + Send + Sync> Builds<S> {
         let Some(repo) = self.store.repository(repo_id).await? else {
             return Ok(Outbox::new());
         };
-        if !hosts_imports(&repo) || self.cfg.targets.is_empty() {
+        if !hosts_imports(&repo) || !self.cfg.builds() {
             return Ok(Outbox::new());
         }
         let mut sources: Vec<ImportSource> = self
@@ -1349,6 +1349,9 @@ impl<S: Store + Send + Sync> Builds<S> {
                 let source = source_filename(package, version);
                 for (ti, t) in self.cfg.targets.iter().enumerate() {
                     for minor in t.images.keys() {
+                        if self.cfg.in_scope(&t.name, minor, None).is_none() {
+                            continue;
+                        }
                         let built = format!("{}/{minor}/{source}", t.name);
                         let imported = imported_filename(package, version, &t.name, minor);
                         if decided.contains(imported.as_str())
@@ -1415,6 +1418,7 @@ mod tests {
             platform: ("ubuntu".to_owned(), "24.04".to_owned()),
             pool: format!("build-{name}"),
             images: BTreeMap::<String, Image>::new(),
+            max_concurrent: None,
         }
     }
 

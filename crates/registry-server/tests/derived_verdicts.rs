@@ -34,16 +34,19 @@ const DENY_CRITICAL: &str =
 /// Longer than the pause between two passes of the scheduler's sweep.
 const PASS_MS: i64 = 2 * 3_600_000;
 
-/// A clock that runs `hook` once, inside the first reading: between what a
-/// writer read and its commit.
+/// Runs between what a writer read and its commit; `None`: no more.
+type Hook = Box<dyn FnMut() -> Option<BoxFuture<'static, ()>> + Send>;
+
+/// A clock that runs `hook` inside each reading: a writer reads it between
+/// what it judges by and its commit.
 struct HookClock {
     inner: Arc<OffsetClock>,
-    hook: Mutex<Option<BoxFuture<'static, ()>>>,
+    hook: Mutex<Hook>,
 }
 
 impl Clock for HookClock {
     fn now(&self) -> Millis {
-        let hook = self.hook.lock().unwrap().take();
+        let hook = (self.hook.lock().unwrap())();
         if let Some(f) = hook {
             tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f));
         }
@@ -180,13 +183,18 @@ impl World {
         r.json()["id"].as_str().unwrap().to_owned()
     }
 
-    /// The server's own lifecycle, but `hook` runs between its reads and
-    /// its commit.
+    /// The server's own lifecycle, but `hook` runs once, between its reads
+    /// and its commit.
     fn interrupted(&self, hook: BoxFuture<'static, ()>) -> Lifecycle<SqlStore> {
+        let mut hook = Some(hook);
+        self.hooked(Box::new(move || hook.take()))
+    }
+
+    fn hooked(&self, hook: Hook) -> Lifecycle<SqlStore> {
         let scanners = self.reg.state().lifecycle().scanners().to_vec();
         let clock = HookClock {
             inner: self.clock.clone(),
-            hook: Mutex::new(Some(hook)),
+            hook: Mutex::new(hook),
         };
         Lifecycle::new(self.store(), blobs(&self.reg), scanners, Arc::new(clock))
     }
@@ -453,6 +461,40 @@ async fn a_verdict_between_the_judgement_and_the_commit_is_judged() {
     }
 }
 
+/// Verdicts that never stop arriving: the attempts are bounded, and it ends
+/// `staged`, not served, for the next reuse of the key to publish.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_judgement_that_never_holds_ends_unpublished() {
+    for b in backends() {
+        let w = World::new(b).await;
+        let d = w.staged(&w.source).await;
+        let (state, digest) = (w.reg.state(), w.digest());
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = tries.clone();
+        let lc = w.hooked(Box::new(move || {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let state = state.clone();
+            Some(Box::pin(async move {
+                let v = verdict(digest, "osv", "clean", None);
+                state.lifecycle().record_verdict(None, v).await.unwrap();
+            }))
+        }));
+        let repo = w.store().repository(d.repo_id).await.unwrap().unwrap();
+        let e = lc.publish_derived(&repo, &d).await.unwrap_err();
+        assert_eq!(e.code, registry_types::RegistryCode::ConflictRevision);
+        assert!(
+            tries.load(std::sync::atomic::Ordering::SeqCst) > 1,
+            "tried again"
+        );
+        let d = w.now(&d).await;
+        assert_eq!(d.state, DecisionState::Staged, "{b:?}");
+        w.never_served("one", &d).await;
+        drop(lc);
+        assert_eq!(w.reused(&w.source).await.state, DecisionState::Published);
+        w.stop().await;
+    }
+}
+
 /// The same for a policy saved in between that denies what the one before
 /// it allowed.
 #[tokio::test(flavor = "multi_thread")]
@@ -518,10 +560,14 @@ async fn an_exemption_publishes_a_known_binary() {
         w.reg.wait_state(&d.id.to_string(), "published").await;
         assert_eq!(w.now(&d).await.publish_basis.as_deref(), Some("derived"));
         assert_eq!(w.status("one").await, StatusCode::OK, "{b:?}");
+        let d = w.staged(&other).await;
         w.exempt("two").await;
-        let d = w.publish(&w.staged(&other).await).await;
+        let d = w.publish(&d).await;
         assert_eq!(d.state, DecisionState::Published, "{b:?}");
         assert_eq!(d.publish_basis.as_deref(), Some("derived"));
+        // It expires: judged again as any published file is.
+        w.clock.set(w.clock.now() + 8 * sched::DAY_MS);
+        w.reg.wait_state(&d.id.to_string(), "quarantined").await;
         w.stop().await;
     }
 }
@@ -559,15 +605,27 @@ impl DecideRunner for Told {
     }
 }
 
-/// A `decide()` that fails holds known bytes for review; one that found the
-/// machine busy leaves them `scanning`, not served, to be judged again
+/// A `decide()` that fails, or asks for a review, holds known bytes for one;
+/// one that denies them rejects them; one that found the machine busy leaves them `scanning`, not served, to be judged again
 /// later, which publishes them once it answers.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_decide_that_fails_or_is_busy_never_publishes_known_bytes() {
     for b in backends() {
-        for (code, transient, state) in [
-            ("ext.script_error", false, DecisionState::AwaitingReview),
-            ("request.busy", true, DecisionState::Scanning),
+        let fault = |code: &str, transient| {
+            Err(ScriptFault {
+                code: code.into(),
+                message: "told to".into(),
+                transient,
+            })
+        };
+        for (answer, state) in [
+            (Ok(ScriptAnswer::NeedsReview), DecisionState::AwaitingReview),
+            (Ok(ScriptAnswer::Deny), DecisionState::Rejected),
+            (
+                fault("ext.script_error", false),
+                DecisionState::AwaitingReview,
+            ),
+            (fault("request.busy", true), DecisionState::Scanning),
         ] {
             let w = World::new(b).await;
             w.verdict(verdict(w.digest(), "osv", "clean", None)).await;
@@ -577,18 +635,14 @@ async fn a_decide_that_fails_or_is_busy_never_publishes_known_bytes() {
                 "api = 1\n[decide]\nscript = '''\npolicy(api = 1)\n\ndef decide(ctx):\n    return allow\n'''\n",
             )
             .await;
-            let told = Arc::new(Told(Mutex::new(Err(ScriptFault {
-                code: code.into(),
-                message: "told to".into(),
-                transient,
-            }))));
+            let told = Arc::new(Told(Mutex::new(answer.clone())));
             let scanners = w.reg.state().lifecycle().scanners().to_vec();
             let lc = Lifecycle::new(w.store(), blobs(&w.reg), scanners, w.clock.clone())
                 .decide_runner(told.clone());
             let d = w.publish_with(&lc, &w.staged(&w.source).await).await;
-            assert_eq!(d.state, state, "{b:?} {code}");
+            assert_eq!(d.state, state, "{b:?} {answer:?}");
             w.never_served("one", &d).await;
-            if transient {
+            if state == DecisionState::Scanning {
                 assert!(d.not_before.is_some(), "a retry is timed: {d:?}");
                 *told.0.lock().unwrap() = Ok(ScriptAnswer::Allow);
                 lc.reevaluate_artifact(d.artifact_id).await.unwrap();
@@ -716,8 +770,17 @@ async fn an_upload_and_a_proxied_file_of_known_bytes_are_judged() {
         let proxied = up.add_package("prox", "1.0", "");
         let w = World::new(b).await;
         let bytes = source_package("appr", "2.0", "");
-        w.verdict(malicious(digest_of(&bytes), "osv")).await;
-        w.verdict(malicious(digest_of(&proxied), "osv")).await;
+        // Of the announced data: no scan is needed, and none outranks it.
+        let epochs = w.reg.state().lifecycle().epochs().await.unwrap();
+        let (adapter_version, db_epoch) = epochs["osv"].clone();
+        for known in [&bytes, &proxied] {
+            w.verdict(NewVerdict {
+                adapter_version: adapter_version.clone(),
+                db_epoch: db_epoch.clone(),
+                ..malicious(digest_of(known), "osv")
+            })
+            .await;
+        }
         let put = async |repo: &str| {
             let path = format!("/default/{repo}/src/contrib/appr_2.0.tar.gz");
             let r = w.reg.put(&path, bytes.clone(), &[]).await;

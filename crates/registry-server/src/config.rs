@@ -635,13 +635,28 @@ impl Default for BuildCfg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildTargetCfg {
-    /// `ubuntu-24.04-x86_64` (story 6.1 builds this one).
+    /// One of `registry_build::target::SUPPORTED`: `ubuntu-24.04-x86_64`,
+    /// `rhel-8-arm64`, … (story 6.5: eight).
     pub name: String,
+    /// Story 6.5 (R11): `false` builds nothing for it, as without the
+    /// entry; what is built stays listed and served. The entry is still
+    /// checked.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub enabled: bool,
+    /// Story 6.5: at most this many of its builds run at once, under
+    /// `build.max_concurrent`. Unset: that limit only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
     /// The worker pool runners lease its jobs from; default `build-<name>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
     /// R minor → image reference pinned by digest (`<name>@sha256:<hex>`).
     pub images: BTreeMap<String, String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+fn is_yes(b: &bool) -> bool {
+    *b
 }
 
 impl BuildCfg {
@@ -652,16 +667,42 @@ impl BuildCfg {
     /// The build settings, checked (`config.invalid` naming the key).
     pub fn parsed(&self) -> Result<registry_build::BuildConfig, Error> {
         let mut targets = Vec::new();
+        let mut names: Vec<&str> = Vec::new();
+        // Each image digest and the entry it belongs to.
+        let mut digests: BTreeMap<String, String> = BTreeMap::new();
         for (i, t) in self.targets.iter().enumerate() {
-            let target = registry_build::Target::parse(&t.name, t.pool.as_deref(), &t.images)
+            let mut target = registry_build::Target::parse(&t.name, t.pool.as_deref(), &t.images)
                 .map_err(|e| invalid(&format!("build.targets[{i}]"), e))?;
-            if targets
-                .iter()
-                .any(|o: &registry_build::Target| o.name == target.name)
-            {
+            if names.contains(&t.name.as_str()) {
                 return Err(invalid(&format!("build.targets[{i}].name"), "named twice"));
             }
-            targets.push(target);
+            names.push(&t.name);
+            // Story 6.5: an image is of one distribution, architecture and
+            // R minor. A digest used twice is a mistake or a multi-arch
+            // index, whose architecture the puller chooses. Disabled
+            // entries count: enabling one must not turn a config invalid.
+            for (minor, image) in &target.images {
+                let here = format!("{} R {minor}", t.name);
+                if let Some(other) = digests.insert(image.digest.clone(), here) {
+                    return Err(invalid(
+                        &format!("build.targets[{i}].images.{minor}"),
+                        format!(
+                            "{} is already the image of {other}: pin one image per target and R minor (never a multi-arch index)",
+                            image.digest
+                        ),
+                    ));
+                }
+            }
+            if t.max_concurrent == Some(0) {
+                return Err(invalid(
+                    &format!("build.targets[{i}].max_concurrent"),
+                    "must be at least 1 (set enabled = false to build nothing for the target)",
+                ));
+            }
+            target.max_concurrent = t.max_concurrent;
+            if t.enabled {
+                targets.push(target);
+            }
         }
         let releases = match &self.r_releases {
             None => registry_build::Releases::default(),
@@ -2508,5 +2549,89 @@ mod tests {
         }
         let ok = parse("[scheduler]\nview_cache_idle = \"2h\"\n").unwrap();
         assert!(ok.check(&[]).is_ok());
+    }
+
+    /// E06 story 6.5 (tests 1 and 3; section 6.1 rules 2, 7): the eight
+    /// target names, `enabled`, a target's own cap and one digest per
+    /// target and R minor.
+    #[test]
+    fn build_targets_are_checked() {
+        let digest = |n: usize| format!("registry.invalid/fake-r@sha256:{n:064}");
+        let entry = |name: &str, extra: &str, images: &[(&str, usize)]| {
+            let images: Vec<String> = images
+                .iter()
+                .map(|(m, n)| format!("\"{m}\" = \"{}\"", digest(*n)))
+                .collect();
+            format!(
+                "[[build.targets]]\nname = \"{name}\"\n{extra}\nimages = {{ {} }}\n",
+                images.join(", ")
+            )
+        };
+        let read = |text: &str| {
+            let c: Config = toml::from_str(text).unwrap();
+            c.build.parsed().map_err(|e| {
+                assert_eq!(e.code, RegistryCode::ConfigInvalid);
+                e.detail.unwrap()["key"].as_str().unwrap().to_owned()
+            })
+        };
+        let all: String = registry_build::target::SUPPORTED
+            .iter()
+            .enumerate()
+            .map(|(i, t)| entry(t, "", &[("4.5", 2 * i + 1), ("4.4", 2 * i + 2)]))
+            .collect();
+        let cfg = read(&all).unwrap();
+        assert_eq!((cfg.targets.len(), cfg.scope().count()), (8, 16));
+        assert_eq!(cfg.targets[0].max_concurrent, None);
+        assert_eq!(
+            read(&entry("debian-12-x86_64", "", &[("4.5", 1)])).unwrap_err(),
+            "build.targets[0]"
+        );
+
+        // Switched off: as absent, but still checked.
+        let (a, b) = ("ubuntu-24.04-x86_64", "rhel-8-arm64");
+        let off = read(&format!(
+            "{}{}",
+            entry(a, "max_concurrent = 2", &[("4.5", 1)]),
+            entry(b, "enabled = false", &[("4.5", 2)])
+        ))
+        .unwrap();
+        let absent = read(&entry(a, "max_concurrent = 2", &[("4.5", 1)])).unwrap();
+        assert_eq!(off, absent);
+        assert_eq!(off.targets[0].max_concurrent, Some(2));
+        assert!(
+            !read(&entry(a, "enabled = false", &[("4.5", 1)]))
+                .unwrap()
+                .builds()
+        );
+        assert_eq!(
+            read(&entry(a, "max_concurrent = 0", &[("4.5", 1)])).unwrap_err(),
+            "build.targets[0].max_concurrent"
+        );
+        assert_eq!(
+            read(&format!(
+                "{}{}",
+                entry(a, "enabled = false", &[("4.5", 1)]),
+                entry(a, "", &[("4.5", 2)])
+            ))
+            .unwrap_err(),
+            "build.targets[1].name"
+        );
+
+        // One digest under two targets, or two R minors.
+        for extra in ["", "enabled = false"] {
+            assert_eq!(
+                read(&format!(
+                    "{}{}",
+                    entry(a, "", &[("4.5", 1)]),
+                    entry(b, extra, &[("4.5", 1)])
+                ))
+                .unwrap_err(),
+                "build.targets[1].images.4.5"
+            );
+        }
+        assert_eq!(
+            read(&entry(a, "", &[("4.4", 1), ("4.5", 1)])).unwrap_err(),
+            "build.targets[0].images.4.5"
+        );
     }
 }

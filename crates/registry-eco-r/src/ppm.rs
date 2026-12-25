@@ -33,6 +33,16 @@ pub const DISTROS: &[(&str, &str)] = &[
 /// PPM binary-tag suffix of each.
 const ARCHES: &[(&str, &str, &str)] = &[("x86_64", "x86_64", ""), ("aarch64", "arm64", "-arm64")];
 
+/// Every binary target the PPM paths name: each of [`DISTROS`] on each
+/// architecture.
+pub fn targets() -> impl Iterator<Item = String> {
+    DISTROS.iter().flat_map(|(_, distro)| {
+        ARCHES
+            .iter()
+            .map(move |(_, arch, _)| format!("{distro}-{arch}"))
+    })
+}
+
 /// The `PACKAGES` of the PPM paths: the source stanzas without `MD5sum`
 /// (a binary is served under the same name) and with
 /// `SystemRequirements`, as PPM writes it.

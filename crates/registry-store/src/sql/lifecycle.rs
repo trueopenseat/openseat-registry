@@ -177,8 +177,8 @@ impl SqlStore {
 }
 
 /// Whether the stored verdicts of `artifact`'s bytes, their active
-/// exemptions in `repo` and its policy sets are the ones the caller judged
-/// the bytes by. In a transaction of [`SqlStore::begin_write`] this holds
+/// exemptions in `repo`, its policy sets and the scanners' announced data
+/// are the ones the caller judged the bytes by. In a transaction of [`SqlStore::begin_write`] this holds
 /// until the commit; what is written after it finds the decision the commit
 /// wrote. For every write that publishes bytes without an evaluation of
 /// their digest following.
@@ -212,10 +212,16 @@ pub(crate) async fn still_judged(
     .fetch_all(&mut **tx)
     .await
     .map_err(map_error)?;
-    let now: (BTreeSet<_>, BTreeSet<_>, BTreeSet<_>) = (
+    let epochs: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT name, version, db_epoch FROM scanner_state")
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(map_error)?;
+    let now: (BTreeSet<_>, BTreeSet<_>, BTreeSet<_>, _) = (
         verdicts.into_iter().collect(),
         exemptions.into_iter().collect(),
         policy.into_iter().collect(),
+        epochs.into_iter().collect::<BTreeSet<_>>(),
     );
     let then = (
         judged.verdicts.iter().map(ToString::to_string).collect(),
@@ -225,6 +231,7 @@ pub(crate) async fn still_judged(
             .iter()
             .map(|(id, revision)| (id.to_string(), *revision))
             .collect(),
+        judged.epochs.clone(),
     );
     Ok(now == then)
 }

@@ -902,6 +902,26 @@ pub async fn a_write_holds_only_while_it_is_judged_the_same<S: Store>(s: &S) {
     judged.policy.remove(&(row.id, 1));
     judged.policy.insert((row.id, row.revision));
 
+    // Scanner data announced since.
+    let state = crate::model::ScannerState {
+        name: "osv".to_owned(),
+        version: "1".to_owned(),
+        db_epoch: "e2".to_owned(),
+        announced_at: T0,
+        announced_by_kind: "system".to_owned(),
+        announced_by_id: None,
+    };
+    let mut ob = Outbox::new();
+    ob.trust(TrustWrite::Scanner {
+        state,
+        expected: None,
+    });
+    s.write_outbox(ob, T0).await.unwrap();
+    refused(&judged).await;
+    judged
+        .epochs
+        .insert(("osv".to_owned(), "1".to_owned(), "e2".to_owned()));
+
     // Judged by what is there now, it is written.
     let out = s
         .transition(&validate(&judged), Outbox::new(), T0 + 2)
