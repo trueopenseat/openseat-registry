@@ -894,6 +894,8 @@ async fn examinations_are_bounded_and_dead_ones_come_back() {
         let store = reg.state().store.clone();
         let image = common::build::image("4.5").rsplit_once('@').unwrap().1;
         let source = |i: usize| registry_types::Digest::from_bytes([u8::try_from(i).unwrap(); 32]);
+        // What the configuration builds: the scope sweep cancels the rest.
+        let capability = registry_worker_kit::build::capability(TARGET, "4.5", image);
         let mut ob = Outbox::new();
         for i in 0..150 {
             let k = format!("build:bounded:{i:03}");
@@ -903,7 +905,7 @@ async fn examinations_are_bounded_and_dead_ones_come_back() {
                 &k,
                 source(i),
                 "bounded",
-                "bounded",
+                &capability,
                 payload.clone(),
                 60_000,
                 priority::BUILD,
@@ -916,10 +918,12 @@ async fn examinations_are_bounded_and_dead_ones_come_back() {
             });
         }
         commit(&reg, ob).await;
+        // The scheduler's own sweep may come here at any moment; it does.
+        registry_server::scheduler::apply_build_scope(&reg.state()).await;
         let now = reg.state().clock.now();
         let q = registry_store::LeaseQuery {
             kinds: vec!["build".into()],
-            capabilities: vec!["bounded".into()],
+            capabilities: vec![capability.clone()],
             max: 150,
             holder: "test".into(),
             ttl: 600_000,
