@@ -241,7 +241,7 @@ fn ms(d: Duration) -> i64 {
 
 /// Housekeeping that need not run every tick (staging sweep, dead-scan
 /// sweep, sign-in and jti sweeps) runs every this many ticks: once a minute at the default tick.
-const HOUSEKEEPING_EVERY: u64 = 6;
+pub const HOUSEKEEPING_EVERY: u64 = 6;
 
 const SHUTTING_DOWN: &str = "shutting down";
 

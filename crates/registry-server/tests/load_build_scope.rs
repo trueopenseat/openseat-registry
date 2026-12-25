@@ -32,6 +32,8 @@ use common::{Backend, Reg, backends};
 use registry_build::sweep::SweepState;
 use registry_build::target::SUPPORTED;
 use registry_eco_r::fixture::source_package;
+use registry_server::config::Config;
+use registry_server::scheduler::HOUSEKEEPING_EVERY;
 use registry_store::{BuildScope, JobRepo};
 use registry_types::event::kind;
 use registry_types::time::utc_date;
@@ -651,6 +653,21 @@ async fn settle_builds(reg: &Reg, held: &[String]) -> Value {
     json!({ "built": built, "failed": failed, "dead": dead.len(), "queued": rest, "never_planned": never.len() })
 }
 
+/// The timings the registry runs with, which decide how often the pass
+/// shares the store with the scheduler's other work.
+fn settings(reg: &Reg) -> Value {
+    let c = &reg.state().config;
+    let (jobs, sched) = (&c.jobs, &c.scheduler);
+    json!({
+        "scheduler_tick_ms": ms(sched.tick.0),
+        "build_sweeps_every_ms": ms(sched.tick.0 * u32::try_from(HOUSEKEEPING_EVERY).unwrap()),
+        "scheduler_workers": sched.workers,
+        "jobs_poll_interval_ms": ms(jobs.poll_interval.0),
+        "jobs_lease_ttl_ms": ms(jobs.lease_ttl.0),
+        "min_sync_ms": ms(c.proxy.min_sync.0),
+    })
+}
+
 /// The whole measurement on `b`; its report.
 async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
     collect_timings();
@@ -667,6 +684,11 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
     let scope = shape.targets * shape.minors;
     let policy = "policy = [\"hosted\", \"on_demand\"]";
     let (reg, _, text) = sched::start_config(b, NONE, None).await;
+    // The store is filled under the tests' timings. What is measured runs
+    // with the defaults: the tests' tick would sweep the builds thirty
+    // times as often.
+    assert!(text.contains(sched::FAST));
+    let text = text.replace(sched::FAST, "\n");
     hosted(&reg, "big").await;
     hosted(&reg, "pub").await;
     sched::proxy(&reg, "cran", "http://127.0.0.1:9").await;
@@ -684,6 +706,7 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
             .await,
     );
     let pass = Instant::now();
+    report["settings"] = settings(&reg);
     let over = Arc::new(AtomicBool::new(false));
     let reader = tokio::spawn({
         let (reg, over) = (reg.clone(), over.clone());
@@ -927,7 +950,7 @@ fn closure_figures(packages: usize) -> Value {
 /// The report as Markdown: the gates, then every figure.
 fn markdown(r: &Value) -> String {
     let mut out = format!(
-        "## `build.scope` pass and build sweeps, {}\n\nRunner: {}. Profile: {}. {} packages, {} targets, {} R minors: {} builds in {:.0} s.\n\n| Gate | Value | Limit | |\n|---|---|---|---|\n",
+        "## `build.scope` pass and build sweeps, {}\n\nRunner: {}. Profile: {}. {} packages, {} targets, {} R minors: {} builds in {:.0} s. Settings: {}.\n\n| Gate | Value | Limit | |\n|---|---|---|---|\n",
         r["backend"].as_str().unwrap(),
         r["runner"]
             .as_str()
@@ -938,6 +961,7 @@ fn markdown(r: &Value) -> String {
         r["shape"]["r_minors"],
         r["pass"]["builds"],
         r["pass"]["took_ms"].as_f64().unwrap_or(0.0) / 1_000.0,
+        r["settings"],
     );
     for (name, g) in r["gates"].as_object().unwrap() {
         writeln!(
@@ -1049,6 +1073,15 @@ async fn a_small_pass_is_measured_whole() {
         assert!(complete(first).is_err());
         complete(&r).unwrap();
         assert_eq!(r["pass"]["builds"], 160, "{r:#}");
+        let defaults = Config::default();
+        let s = &r["settings"];
+        assert_eq!(s["scheduler_tick_ms"], ms(defaults.scheduler.tick.0));
+        assert_eq!(s["build_sweeps_every_ms"], 60_000.0);
+        assert_eq!(
+            s["jobs_poll_interval_ms"],
+            ms(defaults.jobs.poll_interval.0)
+        );
+        assert_eq!(s["jobs_lease_ttl_ms"], ms(defaults.jobs.lease_ttl.0));
         // Ten sources a run, whatever they queue.
         assert!(
             r["pass"]["runs"]["run"]["count"].as_u64().unwrap() >= 4,

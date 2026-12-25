@@ -21,7 +21,8 @@ pub const DAY_MS: i64 = 86_400_000;
 /// R 4.5's `User-Agent` on Linux (PPM picks the binary by it).
 pub const R45: &str = "R (4.5.1 x86_64-pc-linux-gnu x86_64 linux-gnu)";
 
-const FAST: &str = r#"
+/// The timings of the tests, much shorter than the defaults.
+pub const FAST: &str = r#"
 [proxy]
 min_metadata_refresh = "1s"
 min_sync = "1s"
