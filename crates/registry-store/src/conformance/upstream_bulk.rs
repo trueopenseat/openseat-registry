@@ -533,6 +533,10 @@ pub async fn an_observed_file_is_found_by_its_url<S: Store>(s: &S) {
     {
         assert_eq!(find(r.id, path, 9).await, [format!("pkg {}", i + 1)]);
     }
+    for (package, there) in [("pkg", true), ("pk", false), ("none", false)] {
+        let any = s.has_upstream_files(r.id, package).await.unwrap();
+        assert_eq!(any, there, "{package}");
+    }
     // One tree in two versions, then in another package too.
     assert_eq!(find(r.id, "shared", 9).await, ["pkg 2", "pkg 3"]);
     assert_eq!(find(other.id, "shared", 9).await, ["pkg 2"]);

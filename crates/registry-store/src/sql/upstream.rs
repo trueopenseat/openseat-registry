@@ -415,6 +415,18 @@ impl UpstreamRepo for SqlStore {
         self.files_of(repo, there).await
     }
 
+    async fn has_upstream_files(&self, repo: RepoId, package: &str) -> StoreResult<bool> {
+        let row = sqlx::query(
+            "SELECT id FROM upstream_files WHERE repo_id = $1 AND package = $2 LIMIT 1",
+        )
+        .bind(repo.to_string())
+        .bind(package.to_owned())
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(map_error)?;
+        Ok(row.is_some())
+    }
+
     async fn upstream_files_by_url(
         &self,
         repo: RepoId,

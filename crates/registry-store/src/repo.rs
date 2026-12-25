@@ -560,6 +560,12 @@ pub trait UpstreamRepo: Send + Sync {
         packages: &[NewUpstream],
         now: Millis,
     ) -> impl Future<Output = StoreResult<Vec<(String, Vec<UpstreamFile>)>>> + Send;
+    /// Whether any upstream file of the package is recorded.
+    fn has_upstream_files(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// The observed files whose URL is `path` in the directory of the
     /// index the last sync read (E09 story 3), ordered by package, version
     /// and filename; none before a first sync. Of more than `most` files
