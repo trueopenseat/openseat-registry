@@ -1,0 +1,32 @@
+-- min_compatible: 1
+-- 0027_file_links (E09 story 4): what a stored file names. Both tables
+-- belong to the file (`artifacts`: its bytes under its names), not to a
+-- repository: which repositories hold it, and in what state, is in
+-- `decisions`.
+-- `file_link_scans`: one row per file read for its links, written with the
+-- file's staging. No row: not read yet (taken in by a build from before
+-- this migration), never "names nothing". `complete` 0: read, but not all
+-- of it could be, and `problem` says why. `links` is the number of rows it
+-- has in `file_links`; `meta` a JSON object of the type's own.
+-- `file_links`: one row per target the file names. `kind` says what the
+-- target is (`julia_artifact`: an artifact's tree hash); `meta` is JSON of
+-- the type's own (Julia: each entry's name, platform and `lazy`).
+-- Additive: new tables a binary of an older schema ignores. Forward-only:
+-- never edit after a release contains it. The other backend's file of the
+-- same number holds the same logical schema (AD-27).
+CREATE TABLE file_link_scans (
+    artifact_id TEXT PRIMARY KEY NOT NULL REFERENCES artifacts (id),
+    scanned_at BIGINT NOT NULL,
+    complete BIGINT NOT NULL,
+    links BIGINT NOT NULL,
+    problem TEXT,
+    meta TEXT NOT NULL
+);
+CREATE TABLE file_links (
+    artifact_id TEXT NOT NULL REFERENCES artifacts (id),
+    kind TEXT NOT NULL,
+    target TEXT NOT NULL,
+    meta TEXT NOT NULL,
+    PRIMARY KEY (artifact_id, kind, target)
+);
+CREATE INDEX file_links_target ON file_links (kind, target);

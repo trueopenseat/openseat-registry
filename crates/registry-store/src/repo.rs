@@ -1590,6 +1590,42 @@ pub trait DownloadRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<DownloadAgg>>> + Send;
 }
 
+/// What stored files name (E09 story 4; migration 0027). The links of a new
+/// file are written with its staging ([`Outbox::links`]).
+pub trait LinkRepo: Send + Sync {
+    /// Records what a stored file names. A complete record is never
+    /// replaced (the file's bytes are what they were); an incomplete one is.
+    /// Returns whether it wrote.
+    fn record_links(
+        &self,
+        artifact: ArtifactId,
+        links: &FileLinks,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// What a file names, by kind and target; `None`: not read yet.
+    fn file_links(
+        &self,
+        artifact: ArtifactId,
+    ) -> impl Future<Output = StoreResult<Option<FileLinks>>> + Send;
+    /// Files of `repo_type` not read yet that a repository holds (a current
+    /// decision that is not `rejected`), oldest first, at most `limit`:
+    /// without those a `links.scan` job is open for, or went dead for after
+    /// `retry_dead`.
+    fn unread_files(
+        &self,
+        repo_type: &str,
+        retry_dead: Millis,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<UnreadFile>>> + Send;
+    /// The coverage of the files `repo` holds; of every repository's of
+    /// `repo_type` without one.
+    fn link_coverage(
+        &self,
+        repo_type: &str,
+        repo: Option<RepoId>,
+    ) -> impl Future<Output = StoreResult<LinkCoverage>> + Send;
+}
+
 /// Facts about the store itself.
 pub trait StoreMeta: Send + Sync {
     /// Whether the database answers now.
@@ -1626,6 +1662,7 @@ pub trait Store:
     + DownloadRepo
     + BuildRepo
     + ImportRepo
+    + LinkRepo
     + StoreMeta
     + Clone
     + 'static
@@ -1653,6 +1690,7 @@ impl<T> Store for T where
         + DownloadRepo
         + BuildRepo
         + ImportRepo
+        + LinkRepo
         + StoreMeta
         + Clone
         + 'static

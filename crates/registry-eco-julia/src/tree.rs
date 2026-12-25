@@ -30,6 +30,8 @@ pub const MAX_ENTRIES: usize = 100_000;
 pub const MAX_UNPACKED: u64 = 1 << 30;
 /// Largest `Project.toml` read.
 pub const MAX_PROJECT: u64 = 256 << 10;
+/// Largest `Artifacts.toml` read (E09 story 4).
+pub const MAX_ARTIFACTS: u64 = 1 << 20;
 const MAX_LINK: usize = 4096;
 
 /// Git object modes.
@@ -46,8 +48,74 @@ pub struct Walked {
     /// The root `JuliaProject.toml`, else `Project.toml`: its name and
     /// text. `None` when there is neither as a regular file.
     pub project: Option<(String, String)>,
+    pub artifacts: ArtifactFiles,
     pub files: usize,
     pub unpacked: u64,
+}
+
+/// The root files that name a package's artifacts (E09 story 4), with the
+/// name each has. Pkg looks for them with `isfile`: names compare here as
+/// a case-insensitive file system (macOS, Windows) compares them, and a
+/// link is noted, not followed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArtifactFiles {
+    /// `JuliaArtifacts.toml`.
+    pub julia: Option<(String, Kept)>,
+    /// `Artifacts.toml`.
+    pub plain: Option<(String, Kept)>,
+    /// There is a `.pkg/select_artifacts.jl`, or a link that may lead to
+    /// one.
+    pub selector: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kept {
+    Text(Vec<u8>),
+    /// Of this size, over [`MAX_ARTIFACTS`]: not kept.
+    TooLarge(u64),
+    Link,
+}
+
+/// How a case-insensitive file system that does not tell Unicode
+/// normalisation forms apart (APFS, HFS+, NTFS's case folding) compares a
+/// name.
+fn folded(name: &str) -> String {
+    name.nfc().collect::<String>().to_lowercase()
+}
+
+impl ArtifactFiles {
+    /// Where the file `path` is kept, if it is an artifact file whose place
+    /// is free. A second spelling is not kept: the tarball is refused for
+    /// it ([`case_twins`]), and thousands would fill the memory first.
+    fn place(&mut self, path: &str) -> Option<&mut Option<(String, Kept)>> {
+        if path.len() > 64 || path.contains('/') {
+            return None;
+        }
+        let place = match folded(path).as_str() {
+            "juliaartifacts.toml" => &mut self.julia,
+            "artifacts.toml" => &mut self.plain,
+            _ => return None,
+        };
+        place.is_none().then_some(place)
+    }
+
+    /// Notes a file or a link at `path` that Pkg could take for the
+    /// selector; `.pkg` itself may be a link to a directory that has it.
+    fn note_selector(&mut self, path: &str, link: bool) {
+        self.selector |= path.len() <= 64
+            && match folded(path).as_str() {
+                ".pkg/select_artifacts.jl" => true,
+                ".pkg" => link,
+                _ => false,
+            };
+    }
+
+    fn note_link(&mut self, path: &str) {
+        self.note_selector(path, true);
+        if let Some(place) = self.place(path) {
+            *place = Some((path.to_owned(), Kept::Link));
+        }
+    }
 }
 
 /// A node of the tree being built.
@@ -233,11 +301,7 @@ fn case_twins(dir: &BTreeMap<String, Node>, at: &str) -> Result<(), String> {
     let mut seen: BTreeMap<String, &str> = BTreeMap::new();
     for (name, n) in dir {
         let path = join(name);
-        // As a case-insensitive file system that does not tell Unicode
-        // normalisation forms apart (APFS, HFS+, NTFS's case folding)
-        // compares them.
-        let folded: String = name.nfc().collect::<String>().to_lowercase();
-        if let Some(other) = seen.insert(folded, name) {
+        if let Some(other) = seen.insert(folded(name), name) {
             return Err(format!(
                 "`{path}` and `{}` differ only by case or Unicode normalisation (one file on macOS and Windows)",
                 join(other)
@@ -250,13 +314,14 @@ fn case_twins(dir: &BTreeMap<String, Node>, at: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Walks a `.tar.gz`: its tree hash and root project file.
+/// Walks a `.tar.gz`: its tree hash, root project file and artifact files.
 pub fn walk(reader: impl Read) -> Result<Walked, String> {
     let mut ar = tar::Archive::new(MultiGzDecoder::new(reader));
     let mut root: BTreeMap<String, Node> = BTreeMap::new();
     // Every regular file's blob and size, for hard links to copy.
     let mut blobs: BTreeMap<String, (u32, [u8; 20], u64)> = BTreeMap::new();
     let (mut julia_project, mut project) = (None, None);
+    let mut artifacts = ArtifactFiles::default();
     let (mut files, mut unpacked, mut entries) = (0usize, 0u64, 0usize);
     let it = ar
         .entries()
@@ -301,8 +366,18 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                 let size = e.size();
                 add_unpacked(&mut unpacked, size)?;
                 let wanted = matches!(p.as_str(), "Project.toml" | "JuliaProject.toml");
-                let (id, kept) = blob_of(&mut e, size, if wanted { MAX_PROJECT } else { 0 })?;
-                if wanted {
+                artifacts.note_selector(&p, false);
+                let place = artifacts.place(&p);
+                let keep = match (wanted, &place) {
+                    (true, _) => MAX_PROJECT,
+                    (_, Some(_)) => MAX_ARTIFACTS,
+                    _ => 0,
+                };
+                let (id, kept) = blob_of(&mut e, size, keep)?;
+                if let Some(place) = place {
+                    let kept = kept.map_or(Kept::TooLarge(size), Kept::Text);
+                    *place = Some((p.clone(), kept));
+                } else if wanted {
                     let text = kept
                         .and_then(|b| String::from_utf8(b).ok())
                         .ok_or_else(|| format!("`{p}` is not UTF-8 text of at most 256 KiB"))?;
@@ -324,6 +399,7 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                     .map(|t| t.into_owned())
                     .filter(|t| !t.is_empty() && t.len() <= MAX_LINK)
                     .ok_or_else(|| format!("`{p}` is a link without a usable target"))?;
+                artifacts.note_link(&p);
                 insert(&mut root, &p, Node::Blob(MODE_LINK, blob_id(&target)))?;
                 files += 1;
             }
@@ -345,6 +421,7 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                         "`{p}` is a hard link whose owner execute bit is not that of `{target}`"
                     ));
                 }
+                artifacts.note_link(&p);
                 // Unpacked as a copy: its bytes count again.
                 add_unpacked(&mut unpacked, size)?;
                 insert(&mut root, &p, Node::Blob(m, id))?;
@@ -364,6 +441,7 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
     Ok(Walked {
         tree_hash: hex::encode(tree),
         project: julia_project.or(project),
+        artifacts,
         files,
         unpacked,
     })

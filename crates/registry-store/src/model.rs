@@ -416,6 +416,58 @@ pub struct Outbox {
     /// (story 6.2 review F240: `build.rank` records its ranking source); `None`
     /// elsewhere.
     pub result: Option<Value>,
+    /// E09 story 4: what the staged file names, written with its artifact
+    /// row by [`crate::LifecycleRepo::stage`] (also when the file is staged
+    /// again); `None` elsewhere, and when its type names nothing.
+    pub links: Option<FileLinks>,
+}
+
+/// What a stored file names (E09 story 4; migration 0027).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileLinks {
+    /// At most one per kind and target.
+    pub links: Vec<FileLink>,
+    /// Why `links` may not be all; `None`: they are.
+    pub problem: Option<String>,
+    /// A JSON object of the type's own.
+    pub meta: Value,
+}
+
+impl Default for FileLinks {
+    fn default() -> Self {
+        Self {
+            links: Vec::new(),
+            problem: None,
+            meta: Value::Object(Default::default()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileLink {
+    /// What the target is, such as `julia_artifact`.
+    pub kind: String,
+    pub target: String,
+    /// JSON of the type's own.
+    pub meta: Value,
+}
+
+/// A stored file whose links are to be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadFile {
+    pub artifact_id: ArtifactId,
+    pub repo_type: String,
+    pub package: String,
+}
+
+/// How much of what a repository's files name is known (E09 story 4). Only
+/// with both numbers 0 does "no file links to it" mean that none does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkCoverage {
+    /// Files not read yet.
+    pub unread: i64,
+    /// Files read, but not wholly.
+    pub incomplete: i64,
 }
 
 /// `not_before` of a parked build job (2286-11-20): leased only once

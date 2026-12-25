@@ -18,6 +18,7 @@ mod identity;
 mod imports;
 mod jobs;
 mod lifecycle;
+mod links;
 mod meta;
 mod orgs;
 mod policies;
@@ -113,6 +114,11 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         26,
         include_str!("../../migrations/sqlite/0026_binary_imports.sql"),
     ),
+    // 0027 is E09 story 4's.
+    (
+        27,
+        include_str!("../../migrations/sqlite/0027_file_links.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -187,6 +193,11 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         26,
         include_str!("../../migrations/postgres/0026_binary_imports.sql"),
+    ),
+    // 0027 is E09 story 4's.
+    (
+        27,
+        include_str!("../../migrations/postgres/0027_file_links.sql"),
     ),
 ];
 

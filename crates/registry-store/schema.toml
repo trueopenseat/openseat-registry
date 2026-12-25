@@ -627,3 +627,18 @@ outcome = "text"
 error = "text?"
 asked_md5 = "text?"
 created_at = "int"
+
+# 0027 (E09 story 4): what a stored file names.
+[tables.file_link_scans]
+artifact_id = "text"
+scanned_at = "int"
+complete = "int"
+links = "int"
+problem = "text?"
+meta = "text"
+
+[tables.file_links]
+artifact_id = "text"
+kind = "text"
+target = "text"
+meta = "text"
