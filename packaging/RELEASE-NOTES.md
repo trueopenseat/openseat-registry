@@ -132,12 +132,6 @@
 
 ### Known limitations
 
-- **A package whose dependency needs a system library fails to build**
-  unless its own `SystemRequirements` name that library too: a build
-  installs its dependencies from source, but the system requirements of the
-  package alone. The failure (`system_requirement` or `compile`) stays
-  in the negative cache. This holds for every target and earlier versions.
-
 - **R binary builds that went dead for infrastructure are retried on a
   schedule** (`[build] retry_after`, default 1 h, doubling per retry up to
   `retry_max`, default 24 h). Such a build is never negative-cached; the

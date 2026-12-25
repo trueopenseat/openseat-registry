@@ -709,15 +709,10 @@ result names the platform it ran on. What has been built is a fixture
 closure of ten small packages, for R 4.5, on GitHub's hosted runners: on
 the four x86_64 and the four arm64 targets, natively in rootless podman 4.9
 (CI run 51678078206 of 2026-12-24, jobs `matrix-x86_64` and `matrix-arm64`;
-each CI run builds it again). It is no reference build, and it says nothing
+each CI run builds it again, since then with a package that needs system
+libraries only through its dependencies). It is no reference build, and it says nothing
 about your own hosts: no arm64 host but GitHub's has built anything. Build a few of your packages on a new
 target before you enable it for users.
-
-A package whose dependency needs a system library does not build yet when
-it does not name that library itself: dependencies are installed from
-source, but only the package's own `SystemRequirements` are installed. It
-fails (`system_requirement`, or `compile` when the log does not show the
-missing library), on every target.
 
 ```toml
 [build]
