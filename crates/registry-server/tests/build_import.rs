@@ -40,6 +40,7 @@ use common::backends;
 use common::build::TARGET;
 use common::cran_upstream::{CranUpstream, md5_hex};
 use common::import_upstream::{ImportUpstream, posit_dir, r_universe_dir};
+use common::sample::Sampler;
 use common::sched::{self, R45, binary_path, ppm_path};
 use registry_runner::fake::FakeEngine;
 use registry_types::time::Clock;
@@ -1137,6 +1138,82 @@ async fn crit3_crit4_the_first_member_is_served_and_coverage_by_origin() {
             0,
             "{m}"
         );
+        reg.stop().await;
+    }
+}
+
+/// Story 6.7 with ruling F451: a rebuild never replaces an import and never
+/// moves the key. Behind an import it stays unlisted; in front of one it
+/// keeps the built binary's place, so the import does not step in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_keeps_the_built_binarys_place_beside_an_import() {
+    use common::supersede::{digest_of, holder, rebuilt, supersede};
+    use registry_lifecycle::SupersedeCause;
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("appr", "1.0", "");
+        let src = ImportUpstream::start().await;
+        let imported = src.add_binary(&r_universe_dir("4.5"), "appr", "1.0", "4.5.1");
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        fetch_sources(&reg, "cran", &["appr".into()]).await;
+        reg.get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
+            .await;
+        sched::wait_builds(&reg, 60, |j| sched::of(j, "appr").len() == 1).await;
+        enable(&reg, "ru", "r-universe", &src.url, 10).await;
+        import_now(&reg).await;
+        let fake = FakeEngine::new();
+        let (runner, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
+        assert_eq!(sched::run_one(&reg, &runner).await.as_deref(), Some("appr"));
+        reg.settle().await;
+        settle(&reg).await;
+        let canonical = binary_path("cran", "4.5", "appr", "1.0");
+        let name = format!("{TARGET}/4.5/appr_1.0.tar.gz");
+        let source = holder(&reg, "cran", "appr", "appr_1.0.tar.gz").await;
+        let source = digest_of(&reg, &source).await;
+        let serves = async |bytes: &[u8], what: &str| {
+            let index = reg
+                .wait_text(&bin_index("cran"), |t| t.contains(&md5_hex(bytes)))
+                .await;
+            assert_eq!(index.matches("Package: appr\n").count(), 1, "{index}");
+            let got = reg.get(&canonical).await;
+            assert_eq!(got.status, StatusCode::OK, "{what}");
+            assert!(got.body == bytes, "{what}");
+        };
+        serves(&imported, "the import is first").await;
+
+        // An import gives its name to no rebuild.
+        let import = holder(&reg, "cran", "appr", &imported_name("appr", "1.0")).await;
+        let second = rebuilt(&reg, "appr", "4.5.2", source, &[]).await;
+        let e = supersede(&reg, "cran", &import, &second, SupersedeCause::Image)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code.as_str(), "artifact.version_exists");
+
+        // The import first: the rebuild takes the built one's second place.
+        let built = holder(&reg, "cran", "appr", &name).await;
+        let built = supersede(&reg, "cran", &built, &second, SupersedeCause::Image)
+            .await
+            .unwrap();
+        reg.settle().await;
+        serves(&imported, "a rebuild behind the import").await;
+
+        // The import left and came back: the built one is first, and a
+        // rebuild of it stays first.
+        let id = import.id.to_string();
+        for (t, state) in [("quarantine", "quarantined"), ("clear", "published")] {
+            let r = reg.transition(&id, t).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+            reg.wait_state(&id, state).await;
+        }
+        reg.settle().await;
+        serves(&second, "the built binary is first").await;
+        let third = rebuilt(&reg, "appr", "4.5.3", source, &[]).await;
+        supersede(&reg, "cran", &built, &third, SupersedeCause::Image)
+            .await
+            .unwrap();
+        reg.settle().await;
+        serves(&third, "its rebuild keeps the place").await;
         reg.stop().await;
     }
 }
@@ -2386,6 +2463,68 @@ async fn a_yank_keeps_the_keys_binary_and_a_quarantine_does_not() {
         step(&import, "unyank", "published").await;
         serves(None, &after.body, "the import yanked and unyanked").await;
         serves(Some(DAY), &imported, "the past keeps its binary").await;
+        reg.stop().await;
+    }
+}
+
+/// Story 6.5 follow-up F2: a repository may hold a built and an imported
+/// binary of one file name (ruling F451); the install sample's `--sysreqs`
+/// goes by the one that is served. While that is the import, no record says
+/// what it needs; once it is the build, its recorded packages are installed.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_install_sample_reads_the_record_of_the_served_binary() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("appr", "1.0", "SystemRequirements: libxml2\n");
+        let src = ImportUpstream::start().await;
+        let imported = src.add_binary(&r_universe_dir("4.5"), "appr", "1.0", "4.5.1");
+        let (reg, _) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        fetch_sources(&reg, "cran", &["appr".into()]).await;
+        reg.get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
+            .await;
+        sched::wait_builds(&reg, 60, |j| sched::of(j, "appr").len() == 1).await;
+        enable(&reg, "ru", "r-universe", &src.url, 10).await;
+        import_now(&reg).await;
+        let (runner, _work) = sched::runner(&reg, &FakeEngine::new(), &["4.5"]).await;
+        assert_eq!(sched::run_one(&reg, &runner).await.as_deref(), Some("appr"));
+        reg.settle().await;
+        settle(&reg).await;
+        for name in [
+            imported_name("appr", "1.0"),
+            format!("{TARGET}/4.5/appr_1.0.tar.gz"),
+        ] {
+            let d = decision_of(&reg, "cran", "appr", &name).await.unwrap();
+            assert_eq!(d["state"], "published", "{name}: both are members");
+        }
+        let served = reg.get(&binary_path("cran", "4.5", "appr", "1.0")).await;
+        assert_eq!(served.body, imported);
+        let sampler = Sampler::new(&reg, "default/cran", &["appr"]);
+        let (code, said, calls) = sampler.run(&reg, None).await;
+        assert_eq!(code, 0, "{said}");
+        assert!(!calls.contains("apt-get"), "{calls}");
+        assert!(said.contains("appr\t1.0\tno_sysreqs_record\t"), "{said}");
+
+        // The import leaves membership and comes back behind the build.
+        let import = decision_of(&reg, "cran", "appr", &imported_name("appr", "1.0"))
+            .await
+            .unwrap();
+        let import = import["id"].as_str().unwrap();
+        for (transition, state) in [("quarantine", "quarantined"), ("clear", "published")] {
+            let r = reg.transition(import, transition).await;
+            assert_eq!(r.status, StatusCode::OK, "{transition}: {}", r.json());
+            reg.wait_state(import, state).await;
+            reg.settle().await;
+        }
+        let served = reg.get(&binary_path("cran", "4.5", "appr", "1.0")).await;
+        assert_ne!(served.body, imported);
+        let (code, said, calls) = sampler.run(&reg, None).await;
+        assert_eq!(code, 0, "{said}");
+        assert!(
+            calls.contains("apt-get install -y --no-install-recommends libxml2-dev\nR appr\n"),
+            "{calls}"
+        );
+        assert!(said.contains("appr\t1.0\tok\t"), "{said}");
         reg.stop().await;
     }
 }

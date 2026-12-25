@@ -33,6 +33,9 @@ enforced = false
 [limits]
 # A read not served by then is reported as not served; it is no time.
 give_up_after = "10m"
+# The same for the reads compared with the base: longer, as a comparison
+# needs both to end, and one that does not fails the run.
+compared_give_up_after = "20m"
 # How long to wait, once the read is served, for a root render to begin and
 # end, as the sync's own package render jobs ask for.
 second_render_within = "2m"
@@ -43,3 +46,14 @@ profiles = ["sqlite-fs", "postgres-fs", "postgres-s3"]
 # `proxy`: the proxy's own `/registries`. `virtual`: that of a virtual over
 # a hosted repository and the never-synced proxy.
 reads = ["proxy", "virtual"]
+
+# Whose `proxy` read is measured on the base commit's server too, on the same
+# machine, and in which order; the workflow names that binary
+# (REGISTRY_LOAD_BASE_BIN). Runners differ in their CPU by half and more, so a
+# change is judged by these rows and not against another run's report. A row of
+# them that is missing or did not finish fails the run. SQLite's have one
+# sample each with the base always first: only a clear margin counts. The gate
+# judges the first row of `this`.
+[runs.compare]
+sqlite-fs = ["base", "this"]
+postgres-fs = ["this", "base", "this"]

@@ -39,6 +39,32 @@
   The request limits are `[limits] max_audit_*`; see README.md, "Limits:
   npm audit".
 
+- **An admin can quarantine a yanked file directly.** A yanked file still
+  downloads by an exact version or a dated URL, but `quarantine` was
+  refused for it (`409 lifecycle.invalid_transition`) until it was
+  unyanked. It is now unyanked and quarantined in one step, which the
+  audit log shows as two events, and a later `clear` yanks it again. This
+  holds for every repository type.
+- **The upgrade adds an index on `upstream_files`, and writes can wait
+  while it is built.** It holds one entry per file a proxy has observed
+  upstream. On Postgres, writes to that table wait until the migration has
+  committed. If a replica of the previous build records an observation
+  meanwhile, it waits holding a lock that every write with an audit event
+  needs, so those writes wait too, on every replica. Reads go on. As a
+  guide: the build took 3.7 s for 1 million rows (600 MB) on one
+  development machine with Postgres 16; it depends on the disk and on how
+  many rows there are. On SQLite the registry starts once it is built.
+  With a large installation on Postgres, build it before the upgrade, while
+  the previous build runs; the migration then finds it and builds nothing:
+
+  ```sql
+  CREATE INDEX CONCURRENTLY upstream_files_by_url
+      ON upstream_files (repo_id, substr(url, 1, 512));
+  ```
+
+  Check that it is valid before you upgrade: `\d upstream_files` must not
+  mark it `INVALID`. If it does, drop it and build it again. Otherwise
+  upgrade at a quiet time.
 - **A built R binary is judged by what is known of its bytes.** It is still
   published on its source's decision, with no scan of its own. But when the
   installation already has a verdict on the same bytes, from another
@@ -65,8 +91,7 @@
 - **R build targets: eight names, switched by configuration.**
   `[[build.targets]]` takes `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and
   `rhel-8`, each for `x86_64` and `arm64`, with `enabled` and an optional
-  `max_concurrent` per target. This is the registry side only, tested
-  with a fake engine: real builds have run for `ubuntu-24.04-x86_64` alone.
+  `max_concurrent` per target.
   An image digest used for two targets or R minors is now refused
   (`config.invalid`). Queued builds whose target, R minor or image leaves
   the configuration are cancelled instead of waiting for good. When the
@@ -81,10 +106,24 @@
   unyanked package, and the packages of a repository set active again, are
   planned too. A result, built or
   failed, that names another architecture than its target's is refused and
-  records nothing. This version's runner does not name its platform yet: its
-  results are refused for `arm64` targets, and a failure of an `x86_64`
-  target's build on an arm64 host is still recorded. See README.md, "Build
-  targets".
+  records nothing. This version's runner names its platform with every
+  result; one that names none (an older runner) is refused for `arm64`
+  targets only. See README.md, "Build targets".
+
+- **The build runner builds Rocky Linux and arm64 targets.** On `rhel-*`
+  targets it installs system requirements with `dnf` (EPEL, and CRB or
+  PowerTools, enabled for the install). It reports the platform it runs on,
+  and refuses to start when the host, podman and the configured targets are
+  not of one architecture; an image of another architecture is never run.
+  **A runner configured for another architecture's target, which started
+  before, no longer does.** There is a static runner archive for arm64
+  hosts. CI has built a fixture closure of ten packages for R 4.5 on each of
+  the eight targets, on GitHub's hosted runners (run 51678078206,
+  2026-12-24); no reference build, and no build on another arm64 host, has
+  run.
+
+- **`coverage-install-sample.sh --sysreqs`** installs each sampled binary's
+  recorded system requirements in its container first.
 
 - **Binaries for Bioconductor release repositories.** A package published in
   a Bioconductor release repository gets binaries on each enabled target,
@@ -97,7 +136,9 @@
   wait for it. Off by default: switch it on with `[build] bioconductor =
   true` once every node runs this version. A node of an older version writes
   a release's listing without its binaries, and a dated view it wrote stays
-  that way. Switching it on also builds the packages published before. In a
+  that way. In a rare case it also publishes a release's binary into a CRAN
+  repository that holds the same source and dependencies; README.md says how
+  to find and remove one. Switching it on also builds the packages published before. In a
   proxy, fetching a software package builds it. These builds run in the
   backlog: set `daily_cpu_hours` to limit them, since without it only
   `max_concurrent` does. See README.md, "Bioconductor releases".

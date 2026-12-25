@@ -278,9 +278,21 @@ impl Replica {
         log: &Path,
         env: &[(&str, &str)],
     ) -> Replica {
+        Self::spawn_bin(Path::new(BIN), name, config, roles, log, env)
+    }
+
+    /// [`Replica::spawn_with`] of another build of the binary.
+    pub fn spawn_bin(
+        bin: &Path,
+        name: &str,
+        config: &Path,
+        roles: &str,
+        log: &Path,
+        env: &[(&str, &str)],
+    ) -> Replica {
         use std::os::unix::process::CommandExt;
         let err = std::fs::File::create(log).unwrap();
-        let mut cmd = Command::new(BIN);
+        let mut cmd = Command::new(bin);
         cmd.args(["serve", "--config"])
             .arg(config)
             .args(["--role", roles])

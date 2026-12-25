@@ -605,8 +605,10 @@ async fn a_releases_failed_builds_are_compared_in_their_release() {
         let up = BiocUpstream::start().await;
         let lib = "SystemRequirements: libuv\n";
         let uses = "Imports: libBio\n";
-        up.add_package("3.21", "bioc", "libBio", "1.0", lib);
-        up.add_package("3.21", "bioc", "appBio", "1.0", uses);
+        for release in ["3.21", "3.22"] {
+            up.add_package(release, "bioc", "libBio", "1.0", lib);
+            up.add_package(release, "bioc", "appBio", "1.0", uses);
+        }
         let (reg, _, _) = sched::start_config(b, &targets(ON), None).await;
         // The registry's own planner sends a package's own requirements
         // only, as a version before those rulings, and compares nothing.
@@ -616,6 +618,14 @@ async fn a_releases_failed_builds_are_compared_in_their_release() {
         let config = json!({ "params": params("3.21", "4.5"),
             "upstream": { "url": up.release_url("3.21") } });
         create(&reg, "mirror", "proxy", "bioconductor", config).await;
+        // A proxy of the hosted release, which has the packages first: one
+        // build for the two, in the hosted band.
+        let config = json!({ "params": params("3.22", "4.5"),
+            "upstream": { "url": up.release_url("3.22") } });
+        create(&reg, "mirror-new", "proxy", "bioconductor", config).await;
+        let app = "/default/mirror-new/packages/3.22/bioc/src/contrib/appBio_1.0.tar.gz";
+        reg.wait_text(app, |_| true).await;
+        wait_builds(&reg, 60, |j| j.len() == 4).await;
         // The same bytes in the hosted release and in the `cran` repository.
         soft(&reg, "bioc", "3.22", "libBio", "1.0", lib).await;
         soft(&reg, "bioc", "3.22", "appBio", "1.0", uses).await;
@@ -718,10 +728,72 @@ async fn a_releases_failed_builds_are_compared_in_their_release() {
         run(&r, 2).await;
         listed(&reg, &bin("bioc", "3.22", NOBLE), "appBio", "1.0").await;
         listed(&reg, &bin("mirror", "3.21", NOBLE), "appBio", "1.0").await;
+        listed(&reg, &bin("mirror-new", "3.22", NOBLE), "appBio", "1.0").await;
         assert!(!has(&reg, &cran_bin("internal-r", NOBLE), "appBio").await);
         drop((on, off, store));
         reg.stop().await;
         up.stop();
+    }
+}
+
+/// What README "Upgrading" says of a node of an earlier version that leads
+/// the scheduler: it publishes a release's binary whose publication was cut
+/// off into a `cran` repository that holds the same source. Here by hand, as
+/// its sweep did. An operator tells it by the key in its provenance, and
+/// quarantines it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_releases_binary_in_a_cran_repository_is_told_and_removed() {
+    for b in backends() {
+        let (reg, _, _) = sched::start_config(b, &targets(ON), None).await;
+        hosted(&reg, "bioc", "3.22", "4.5").await;
+        soft(&reg, "bioc", "3.22", "plainBio", "1.0", "").await;
+        wait_builds(&reg, 60, |j| j.len() == 2).await;
+        let fake = FakeEngine::new();
+        let (r, _work) = runner(&reg, &fake).await;
+        run(&r, 2).await;
+        let dir = bin("bioc", "3.22", NOBLE);
+        listed(&reg, &dir, "plainBio", "1.0").await;
+        let state = reg.state();
+        sched::hosted(&reg, "internal-r").await;
+        let source = sched::publish(&reg, "internal-r", "plainBio", "1.0", "").await;
+        let store = state.store.clone();
+        let (d, digest) = {
+            let d = store.decision(source.parse().unwrap()).await.unwrap();
+            let files = reg.files("bioc", "plainBio").await;
+            let name = |f: &&Value| f["artifact"]["filename"].as_str().unwrap().contains(NOBLE);
+            let f = files.iter().find(name).unwrap();
+            let digest: registry_types::Digest =
+                f["artifact"]["digest"].as_str().unwrap().parse().unwrap();
+            (d.unwrap(), digest)
+        };
+        let repo = registry_store::RepositoryRepo::repository(&store, d.repo_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let file = format!("{NOBLE}/4.5/plainBio_1.0.tar.gz");
+        let published = state
+            .repos
+            .ingest_derived(&repo, &d, digest, ("plainBio", "1.0", &file))
+            .await
+            .unwrap();
+        let cran = cran_bin("internal-r", NOBLE);
+        listed(&reg, &cran, "plainBio", "1.0").await;
+
+        let id = published.id.to_string();
+        let seen = reg.decision(&id).await;
+        let of = seen["provenance"]["cache_key"].as_str().unwrap();
+        assert!(of.ends_with(":bioc-3.22"), "{of}");
+        assert_eq!(reg.transition(&id, "quarantine").await.status, 200);
+        let gone = |t: &str| !t.contains("Package: plainBio\n");
+        build::wait_text(&reg, &format!("{cran}/PACKAGES"), 60, gone).await;
+        let r = reg.get(&format!("{cran}/plainBio_1.0.tar.gz")).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert!(
+            has(&reg, &dir, "plainBio").await,
+            "the release keeps its own"
+        );
+        drop((state, store));
+        reg.stop().await;
     }
 }
 

@@ -71,6 +71,7 @@ pub struct Decision {
     pub repo_id: RepoId,
     pub artifact_id: ArtifactId,
     pub policy_revision: String,
+    /// It holds its file name in the repository.
     pub current: bool,
     pub state: DecisionState,
     pub reason: Option<String>,
@@ -92,6 +93,12 @@ pub struct Decision {
     /// E03 (OQ-21): the source decision of a derived artifact (E06 writes
     /// it; the gate audit reads it).
     pub derived_from: Option<DecisionId>,
+    /// E06 story 6.7 (INV-3 as amended): the decision of the rebuild that
+    /// replaced this built binary under its file name; that one may have been
+    /// superseded since, so this is not always the name's present holder. It
+    /// is not `current` then, and goes on deciding for its own bytes: a view
+    /// dated before the change serves them, by this decision and no other.
+    pub superseded_by: Option<DecisionId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -986,6 +993,62 @@ pub struct StageWrite {
     pub hold: Option<PublishHold>,
 }
 
+/// What takes a built binary's file name over (E06 story 6.7).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Superseding {
+    /// A binary this repository has no decision for: its blob, its artifact
+    /// (as [`StageWrite::artifact`]) and its decision, which is written in
+    /// the state it comes with (`published`, or `yanked` where the old one
+    /// is).
+    New {
+        blob: Blob,
+        artifact: Box<Artifact>,
+        decision: Box<Decision>,
+    },
+    /// A binary superseded here before comes back: its own decision, at the
+    /// `revision` read, becomes current again in `state`: `yanked` when it
+    /// or the old one is, else `published`.
+    Returning {
+        id: DecisionId,
+        revision: i64,
+        state: DecisionState,
+    },
+}
+
+/// A rebuild replacing the built binary of decision `old` under its file
+/// name ([`crate::LifecycleRepo::supersede_derived`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SupersedeWrite {
+    pub old: DecisionId,
+    /// The revision `old` was read at.
+    pub old_revision: i64,
+    pub by: Superseding,
+    /// What the new bytes were judged by.
+    pub judged: Judged,
+    /// The id of the new membership row.
+    pub membership: MembershipId,
+    /// The outbox events whose seqs close the old row and open the new one.
+    pub close_event: usize,
+    pub open_event: usize,
+}
+
+/// What [`crate::LifecycleRepo::supersede_derived`] did; only `Superseded`
+/// wrote anything.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SupersedeOutcome {
+    /// The new holder of the name.
+    Superseded(Box<Decision>),
+    /// The old file or the new one is no built binary (an upload, a proxied
+    /// or an imported file), or they are not built from one source: INV-3
+    /// keeps the name.
+    NotDerived,
+    /// The source is not `published` now: nothing new is served from it.
+    SourceNotPublished,
+    /// A verdict of the new bytes, or an exemption, came or went since they
+    /// were judged: judge again.
+    JudgedAgain,
+}
+
 /// A membership change made with a decision transition (AD-29).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MembershipOp {
@@ -1174,6 +1237,15 @@ pub struct ObservedFile {
     pub meta: serde_json::Value,
     /// See [`UpstreamFile::announced`].
     pub announced: UpstreamMeta,
+}
+
+/// A package seen in an upstream index and not observed before (E09 story
+/// 3): its files, and the jobs that commit with them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewUpstream {
+    pub package: String,
+    pub files: Vec<ObservedFile>,
+    pub jobs: Vec<NewJob>,
 }
 
 /// One column of the live schema, for the parity check (AD-27).

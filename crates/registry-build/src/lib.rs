@@ -2606,13 +2606,16 @@ impl<S: Store + Send + Sync> Builds<S> {
         done: &mut HashSet<RepoId>,
         ob: &mut Outbox,
     ) -> Result<bool> {
+        let mut sources = Vec::new();
         for (d, _) in self.store.current_for_digest(source).await? {
-            if done.contains(&d.repo_id) {
-                continue;
+            if !done.contains(&d.repo_id) {
+                sources.extend(self.published_source(d.id).await?);
             }
-            let Some((d, repo, a)) = self.published_source(d.id).await? else {
-                continue;
-            };
+        }
+        // A hosted repository first: where a proxy holds the package too,
+        // the build comes back in the hosted band.
+        sources.sort_by_key(|(_, repo, _)| repo.kind != RepoKind::Hosted);
+        for (d, repo, a) in sources {
             // The key is of a Bioconductor release, or of `cran`
             // repositories: no other plans it (story 6.5).
             if !Home::of(&repo).is_some_and(|h| h.takes(&k.cache_key)) {
@@ -2873,7 +2876,17 @@ impl<S: Store + Send + Sync> Builds<S> {
         filename: &str,
         binary: Digest,
     ) -> Result<Option<Value>> {
-        let key = self.build_of_binary(repo, filename, binary).await?;
+        let mut key = self.build_of_binary(repo, filename, binary).await?;
+        if key.is_none() {
+            // Of no build this repository takes: a node of a version before
+            // 6.5 put a release's binary here. Its key says so.
+            key = self
+                .store
+                .builds_by_binary(binary)
+                .await?
+                .into_iter()
+                .next();
+        }
         Ok(key.and_then(|k| k.provenance))
     }
 
@@ -2955,6 +2968,7 @@ mod tests {
             publish_basis: None,
             published_required: None,
             derived_from: None,
+            superseded_by: None,
         }
     }
 
