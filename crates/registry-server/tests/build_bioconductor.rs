@@ -582,6 +582,7 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
         };
         listed(&reg, &cran_bin("internal-r", NOBLE), "shared", "1.0").await;
         let before = row(&reg).await;
+        assert!(before["r_minors"][0].is_object(), "{before}");
 
         // A release holds a package the report misses, one that is
         // covered at a newer version, and one that fails.
@@ -592,7 +593,7 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
         run(&r, 6).await;
         listed(&reg, &bin("bioc", "3.22", NOBLE), "missing", "1.0").await;
         let after = row(&reg).await;
-        assert_eq!(after["minors"], before["minors"], "cran's coverage");
+        assert_eq!(after["r_minors"], before["r_minors"], "cran's coverage");
         let failed = |row: &Value| row["failures"]["failed"].as_u64().unwrap();
         assert_eq!((failed(&before), failed(&after)), (0, 1));
 
@@ -654,7 +655,7 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
             "served"
         );
         let gone = row(&reg).await;
-        assert_eq!(gone["minors"], before["minors"]);
+        assert_eq!(gone["r_minors"], before["r_minors"]);
         assert_eq!(failed(&gone), 0, "not counted while off");
         assert_eq!(reg.state().builds.failures(None).await.unwrap().len(), 2);
 
