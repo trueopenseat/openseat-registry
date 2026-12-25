@@ -33,7 +33,6 @@ use registry_build::sweep::SweepState;
 use registry_build::target::SUPPORTED;
 use registry_eco_r::fixture::source_package;
 use registry_store::{BuildScope, JobRepo};
-use registry_types::Digest;
 use registry_types::event::kind;
 use registry_types::time::utc_date;
 use reqwest::StatusCode;
@@ -248,9 +247,13 @@ async fn count(reg: &Reg, sql: &str) -> i64 {
         .unwrap()
 }
 
-/// As [`Reg::jobs`] would, without the listing's limit.
-async fn builds(reg: &Reg) -> i64 {
-    count(reg, "SELECT COUNT(*) FROM jobs WHERE kind = 'build'").await
+/// The builds of the pass's sources, planned so far.
+async fn planned(reg: &Reg) -> i64 {
+    count(
+        reg,
+        "SELECT COUNT(*) FROM build_subjects WHERE package LIKE 'p0%' OR package LIKE 'p1%'",
+    )
+    .await
 }
 
 async fn repo_id(reg: &Reg, name: &str) -> String {
@@ -268,6 +271,13 @@ const ARTIFACTS: &str = "artifacts (id, created_at, digest, repo_type, package, 
 const DECISIONS: &str = "decisions (id, created_at, updated_at, revision, repo_id, artifact_id, policy_revision, current, state, reason, flagged, package, version, filename, derived_from_decision_id)";
 const MEMBERSHIP: &str = "membership (id, repo_id, artifact_id, decision_id, package, version, filename, yanked, added_seq, removed_seq)";
 const BLOBS: &str = "blobs (digest, size, created_at)";
+
+/// The digest a made-up file has: its name's.
+fn digest_of(filename: &str) -> String {
+    use sha2::Digest as _;
+    let hash: [u8; 32] = sha2::Sha256::digest(filename.as_bytes()).into();
+    registry_types::Digest::from_bytes(hash).to_string()
+}
 
 fn new_id() -> String {
     registry_types::id::DecisionId::new().to_string()
@@ -292,7 +302,7 @@ struct File<'a> {
 impl Rows {
     fn artifact(&mut self, f: &File<'_>, now: i64) -> (String, String) {
         let id = new_id();
-        let digest = Digest::of(f.filename.as_bytes()).to_string();
+        let digest = digest_of(f.filename);
         self.blobs.push(format!("('{digest}',1000,{now})"));
         self.artifacts.push(format!(
             "('{id}',{now},'{digest}','cran','{p}','1.0','{}','{}',1000,'pkg:cran/{p}@1.0',{},NULL)",
@@ -340,11 +350,11 @@ impl Rows {
 async fn seed(reg: &Reg, shape: &Shape) -> Vec<String> {
     let template = publish(reg, "pub", "tmpl", "1.0", "Imports: other\n").await;
     let state = reg.state();
-    let d = registry_store::DecisionRepo::decision(&state.store, template.parse().unwrap())
+    let d = registry_store::LifecycleRepo::decision(&state.store, template.parse().unwrap())
         .await
         .unwrap()
         .unwrap();
-    let facts = registry_store::ArtifactRepo::artifact(&state.store, d.artifact_id)
+    let facts = registry_store::LifecycleRepo::artifact(&state.store, d.artifact_id)
         .await
         .unwrap()
         .unwrap()
@@ -409,7 +419,7 @@ async fn publication(reg: &Reg, name: &str) -> (f64, f64) {
     assert!(r.status.is_success(), "{}", r.status);
     let id = r.json()["decision_id"].as_str().unwrap().to_owned();
     loop {
-        let d = registry_store::DecisionRepo::decision(&reg.state().store, id.parse().unwrap())
+        let d = registry_store::LifecycleRepo::decision(&reg.state().store, id.parse().unwrap())
             .await
             .unwrap()
             .unwrap();
@@ -430,7 +440,7 @@ async fn pass_over(reg: &Reg, scope: usize) -> Option<registry_store::Job> {
         .job_by_key(kind::BUILD_SCOPE, registry_store::kinds::BUILD_SCOPE_KEY)
         .await
         .unwrap()?;
-    let s = BuildScope::of(j.result.as_ref()).unwrap_or_default();
+    let s = BuildScope::of(j.result.as_ref())?;
     (s.complete && s.scope.len() == scope && j.finished_at.is_some()).then_some(j)
 }
 
@@ -467,7 +477,7 @@ async fn settle_builds(reg: &Reg, held: &[String]) -> Value {
     let (mut built, mut failed) = (0, 0);
     for (n, (key, package, target, minor)) in subjects.iter().enumerate() {
         let i: usize = package[1..].parse().unwrap();
-        let source = Digest::of(format!("{package}_1.0.tar.gz").as_bytes());
+        let source = digest_of(&format!("{package}_1.0.tar.gz"));
         let (state, binary, failure) = match n % 100 {
             0..95 => {
                 let filename = format!("{target}/{minor}/{package}_1.0.tar.gz");
@@ -582,11 +592,12 @@ async fn measure(b: Backend, shape: &Shape) -> Value {
                 let during = !over.load(Ordering::SeqCst);
                 let t = publication(&reg, &format!("during{:06}", took.len())).await;
                 took.push((during, t.0, t.1));
-                // About a second apart, so that they fall anywhere in a run.
+                // Far enough apart that their own builds are few beside the
+                // pass's, and unevenly, so that they fall anywhere in a run.
                 let gap = if least < 20 {
                     50
                 } else {
-                    700 + took.len() as u64 * 37 % 600
+                    4_000 + took.len() as u64 * 370 % 2_000
                 };
                 tokio::time::sleep(Duration::from_millis(gap)).await;
             }
@@ -602,14 +613,14 @@ async fn measure(b: Backend, shape: &Shape) -> Value {
             pass.elapsed() < shape.give_up,
             "no pass in {:?}: {} builds",
             shape.give_up,
-            builds(&reg).await
+            planned(&reg).await
         );
         if told.elapsed() > Duration::from_secs(60) {
             told = Instant::now();
             println!(
-                "{:.0?}: {} builds queued",
+                "{:.0?}: {} builds planned",
                 pass.elapsed(),
-                builds(&reg).await
+                planned(&reg).await
             );
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -619,11 +630,7 @@ async fn measure(b: Backend, shape: &Shape) -> Value {
     let (reads, failed_reads) = reader.await.unwrap();
     let published = publisher.await.unwrap();
     let during: Vec<&(bool, f64, f64)> = published.iter().filter(|p| p.0).collect();
-    let planned = count(
-        &reg,
-        "SELECT COUNT(*) FROM build_subjects WHERE package LIKE 'p0%' OR package LIKE 'p1%'",
-    )
-    .await;
+    let planned = planned(&reg).await;
     assert_eq!(
         planned,
         i64::try_from(shape.packages * scope).unwrap(),
@@ -700,7 +707,7 @@ async fn measure(b: Backend, shape: &Shape) -> Value {
     let walk_runs = taken(kind::BUILD_FULL_SWEEP);
     let state = reg.state();
     let t = Instant::now();
-    registry_server::scheduler::apply_build_scope(state).await;
+    registry_server::scheduler::apply_build_scope(&state).await;
     let scope_ms = ms(t.elapsed());
     let t = Instant::now();
     let (retried, _) = state.builds.retry_dead().await.unwrap();

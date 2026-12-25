@@ -698,7 +698,8 @@ The same happens to an R minor removed from a target's images, and to
 builds planned on an image digest that was replaced.
 
 A tier taken out of `[build] policy` is different: nothing more is planned
-for it, but builds it queued already stay queued. A tier added applies to
+for it, but builds it queued already stay queued (except the full sweep's,
+below). A tier added applies to
 what is asked for or ranked from then on. Hosted packages published while
 `hosted` was out of the policy are not planned when it returns; switch a
 target off and on to plan them.
@@ -750,6 +751,75 @@ an older node set active again. The same can happen to a package published
 just as a paused scheduler with the old configuration comes back. Once every
 node is upgraded and runs the new configuration, switch the
 target off, restart, and on again to plan everything once more.
+
+### The full sweep
+
+Opt-in: with `sweep` in the policy, every package that a CRAN proxy's
+upstream lists gets a build, not only what somebody asked for or a ranking
+names.
+
+```toml
+[build]
+policy = ["hosted", "on_demand", "ranked", "sweep"]
+daily_cpu_hours = 200     # required with sweep
+sweep_prefetch = 1000     # source files a UTC day and proxy
+```
+
+**What it covers.** The current version of each listed package (no archived
+version), in every active CRAN proxy, on every enabled target, for the
+current R minor and the two before it, where the target has an image. It
+never sweeps a hosted repository: `hosted` builds everything there.
+
+**How it goes.** Once a UTC day a walk (`build.full_sweep` under `GET
+/api/v1/jobs`, one job a proxy) goes through the package names in short
+runs, from the proxy's first index sync on. A package with no source here
+yet has it fetched, and the next day's walk queues its builds. The job's
+`result` shows the last name handled, `looked`, `queued` and the day's
+`fetched`. A walk that is not over at midnight goes on. Restarting the
+registry loses at most one run of it. A target or R minor added during the
+day is swept from the next walk.
+
+**What it leaves alone.** A binary that is there is not built again, a
+failed build is not tried again (only one that died for want of a working
+runner is, as everywhere: "Build coverage report"), and no package is built where an imported binary is
+served. A new upstream version is a new build.
+
+**What it asks of the upstream.** Nothing but the source files. Names come
+from the index that the proxy syncs anyway. Each listed file is asked for
+once, at most `sweep_prefetch` a day and proxy, as an ordinary fetch of the
+proxy with its scan and its retries, after what users ask for. A file whose
+fetch was given up is asked for again after seven days.
+
+**What it costs the others.** Its builds have the last priority (68, after
+ranked ones), and at most about 1,000 of them wait at once. While
+`max_concurrent` is above 1, one place is always left free of them. They
+stop at three quarters of `daily_cpu_hours`, so that ranked builds still
+have a quarter of it. Hosted and on-demand builds go on past the whole of
+it. A build that runs is not interrupted for another: a runner host busy
+with one is free again when it ends, at the latest after `timeout`. A
+target's own `max_concurrent` has no place kept free.
+
+**Storage.** Nothing here removes a binary. For each package version, each
+target and each R minor the store gains at most one binary file and one row
+each for the build job, its subject, its key, the artifact, its decision
+and its place in the repository; one more per scanner for the verdicts, and
+one per dependency in the closure for the key. Each source that was not
+held adds its own file. So plan for
+
+    listed packages x enabled targets x 3 R minors
+
+binaries for the first sweep, and the same per new upstream version. Count
+the packages with `grep -c ^Package:` on the upstream's `PACKAGES`, and
+take the mean size of a binary from what your own targets have built: it
+differs by target, and this document names no figure for it.
+
+**Switching it off.** Take `sweep` out of the policy and restart. No new
+walk starts, and the builds that only the sweep wanted and no runner has
+yet are cancelled as for a target switched off: `dead`, `build.out_of_scope`,
+no failure. A running one finishes. Builds another tier wants keep their
+place, and what is built stays served. Files already asked for are still
+fetched. **On again**, the walk begins from the first name and queues what
+is missing, on the same day.
 
 ## Binary import (E06 story 6.4)
 

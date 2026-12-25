@@ -1901,3 +1901,124 @@ pub async fn a_scope_and_a_publication_never_miss_each_other<S: Store + Send + S
         );
     }
 }
+
+/// Story 6.5 crit 3: the full sweep's band leaves the last free place to
+/// the others; switched off, what waits in it goes dead with no key, under
+/// the scheduler's fence, and its walks begin again; what another band
+/// wants, and what is leased, stay.
+pub async fn the_sweeps_band_spares_a_place_and_is_cancelled<S: Store>(s: &S) {
+    use crate::model::{BUILD_OUT_OF_SCOPE, BuildDep, BuildWrite, Fence, LeaseCap, Outbox};
+    use crate::repo::StoreError;
+    use registry_types::JobState;
+    use registry_types::event::{kind, priority};
+    use registry_types::id::RepoId;
+    let build = |key: &str, band: i64| new_job("build", key, band, Dedupe::RearmOnDead);
+    let swept = priority::BUILD_SWEEP;
+    let names = ["build:s1", "build:s2", "build:s3", "build:s4"];
+    enqueue(s, names.iter().map(|k| build(k, swept)).collect(), T0).await;
+    assert_eq!(s.waiting_builds(swept).await.unwrap(), 4);
+    assert_eq!(s.waiting_builds(priority::BUILD).await.unwrap(), 0);
+    let lease = async |max_leased: Option<usize>, max: usize| {
+        let mut q = lease_query(&["build"], &[], max);
+        q.cap = Some(LeaseCap {
+            kind: "build".into(),
+            max_leased,
+            max_priority: None,
+            spare_from: Some(swept),
+            per_capability: vec![],
+        });
+        let got = s.lease_jobs(&q, T0).await.unwrap();
+        got.into_iter()
+            .map(|j| j.idempotency_key)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lease(Some(3), 10).await.len(), 2, "one place is spared");
+    assert!(lease(Some(3), 10).await.is_empty());
+    enqueue(s, vec![build("build:h", priority::BUILD)], T0).await;
+    assert_eq!(lease(Some(3), 10).await, ["build:h"], "and taken");
+    assert_eq!(s.waiting_builds(swept).await.unwrap(), 2, "none leased");
+
+    // Off: one more waits on a swept one, and another band wants one.
+    let proxy = RepoId::new();
+    let mut ob = Outbox::new();
+    let mut parked = build("build:s5", swept);
+    parked.not_before = Some(crate::model::PARKED);
+    ob.job(parked);
+    ob.build(BuildWrite::Wait {
+        cache_key: "build:s5".into(),
+        deps: vec![BuildDep {
+            cache_key: "build:s4".into(),
+            package: "depa".into(),
+            version: "1.0".into(),
+        }],
+        payload: serde_json::json!({}),
+    });
+    ob.job(build("build:r", priority::BUILD_RANKED));
+    ob.job(crate::kinds::build_full_sweep_job(proxy));
+    s.write_outbox(ob, T0).await.unwrap();
+    let got = s
+        .lease_jobs(&lease_query(&[kind::BUILD_FULL_SWEEP], &[], 1), T0)
+        .await
+        .unwrap();
+    let state = serde_json::json!({ "day": "2030-03-01", "after": "zoo", "complete": true,
+        "fetched": 7, "looked": 9, "queued": 5 });
+    s.complete_job(
+        got[0].id,
+        got[0].fencing,
+        &got[0].idempotency_key,
+        Some(state),
+        Outbox::new(),
+        T0,
+    )
+    .await
+    .unwrap();
+    let stale = Fence {
+        lease: "scheduler",
+        fencing: 7,
+    };
+    assert_eq!(
+        s.cancel_sweep_builds(Some(stale), T0 + 1).await,
+        Err(StoreError::FencedOut)
+    );
+    assert_eq!(s.waiting_builds(swept).await.unwrap(), 3, "untouched");
+    assert_eq!(s.cancel_sweep_builds(None, T0 + 1).await.unwrap(), 3);
+    assert_eq!(s.cancel_sweep_builds(None, T0 + 2).await.unwrap(), 0);
+    let job = async |key: &str| s.job_by_key("build", key).await.unwrap().unwrap();
+    let mut dead = 0;
+    for key in names.iter().chain(&["build:s5"]) {
+        let j = job(key).await;
+        if j.state == JobState::Dead {
+            dead += 1;
+            assert!(j.last_error.unwrap().starts_with(BUILD_OUT_OF_SCOPE));
+            assert_eq!(j.result.unwrap()["cancelled"]["reason"], "sweep_off");
+            assert_eq!(j.priority, priority::BUILD_CANCELLED);
+            assert!(s.build_key(key).await.unwrap().is_none(), "{key}: no key");
+        } else {
+            assert_eq!(j.state, JobState::Leased, "{key}");
+        }
+    }
+    assert_eq!(dead, 3);
+    assert_eq!(job("build:r").await.state, JobState::Queued);
+    let walk = s
+        .job_by_key(
+            kind::BUILD_FULL_SWEEP,
+            &crate::kinds::build_full_sweep_key(proxy),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(walk["after"], serde_json::Value::Null);
+    assert_eq!(
+        (&walk["complete"], &walk["fetched"]),
+        (&false.into(), &7.into())
+    );
+    // Wanted again by another tier, one is queued afresh in its band.
+    enqueue(s, vec![build("build:s5", priority::BUILD_RANKED)], T0 + 3).await;
+    let j = job("build:s5").await;
+    assert_eq!(
+        (j.state, j.priority),
+        (JobState::Queued, priority::BUILD_RANKED)
+    );
+}

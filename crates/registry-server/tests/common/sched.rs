@@ -207,6 +207,7 @@ pub async fn quiet(reg: &Reg) {
             "build.demand",
             "build.rank",
             "build.scope",
+            "build.full_sweep",
             "proxy.fetch",
             "scan",
         ] {

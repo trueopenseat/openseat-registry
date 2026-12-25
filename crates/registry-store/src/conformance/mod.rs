@@ -107,6 +107,7 @@ where
     build::plans_follow_the_recorded_scope(&open().await).await;
     build::a_cancelled_build_loses_its_band(&open().await).await;
     build::a_scope_and_a_publication_never_miss_each_other(&open().await).await;
+    build::the_sweeps_band_spares_a_place_and_is_cancelled(&open().await).await;
     imports::import_sources_and_binary_imports(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;

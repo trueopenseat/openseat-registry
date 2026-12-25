@@ -94,7 +94,15 @@ roles = ["serve", "scheduler"]
 
 # --- R binary builds (E06; packaging/README.md, "Build targets") ---
 # [build]
+# # What is built. "sweep" (opt-in, story 6.5) adds every package a CRAN
+# # proxy's upstream lists; it is refused without daily_cpu_hours.
 # policy = ["hosted", "on_demand", "ranked"]
+# # CPU-hours a UTC day after which ranked work and backlogs wait for the
+# # next day (unset: no budget). The full sweep stops at 3/4 of it.
+# daily_cpu_hours = 200
+# # The most source files the full sweep asks for a UTC day into one proxy
+# # (1-10000; default 1000).
+# sweep_prefetch = 1000
 # ranked_top = 5000
 # # The most ranked packages one daily build.rank fetches into a CRAN proxy
 # # that does not hold them yet (1-10000; default 100).

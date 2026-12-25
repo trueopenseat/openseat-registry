@@ -39,6 +39,16 @@
   The request limits are `[limits] max_audit_*`; see README.md, "Limits:
   npm audit".
 
+- **The full CRAN sweep, opt-in.** `sweep` in `[build] policy` builds every
+  package a CRAN proxy's upstream lists, on every enabled target for the
+  current R minor and the two before it. It is off by default and refused
+  (`config.invalid`) without `[build] daily_cpu_hours`. Its builds run after
+  all others, leave one build slot and a quarter of the day's budget free,
+  and never repeat a build that succeeded or failed. `[build]
+  sweep_prefetch` (default 1000) bounds the source files it asks for a day.
+  Storage grows by one binary for each package version, target and R minor,
+  and nothing removes them. Taking `sweep` out of the policy cancels what
+  only the sweep had queued. See README.md, "The full sweep".
 - **R build targets: eight names, switched by configuration.**
   `[[build.targets]]` takes `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and
   `rhel-8`, each for `x86_64` and `arm64`, with `enabled` and an optional

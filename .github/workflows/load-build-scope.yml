@@ -1,0 +1,112 @@
+name: load-build-scope
+
+# E06 story 6.5, ruling F483 (a 1.0 release gate: no release offers more than
+# one enabled build target before deferred-work `build-scope-pass-measurement`
+# is closed): a whole pass of `build.scope` over 20,000 sources on eight
+# targets and three R minors, what it adds to a publication that commits
+# meanwhile, one round of the scheduler's build sweeps on that store
+# (`build-sweeps-sql-filters`) and a walk of the full sweep, on SQLite and on
+# Postgres, in a release build.
+#
+# A missed gate fails the run: the change that bounds a run, a commit or a
+# sweep more tightly belongs to the pull request that shows it. A pass of
+# more than an hour is no failure; `over_an_hour` in the report says that a
+# pass of one repository alone is due (F481).
+#
+# A workflow of its own because it takes long and only these paths can change
+# its result: it runs on those, on main and by hand.
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/load-build-scope.yml
+      - crates/registry-build/**
+      - crates/registry-jobs/**
+      - crates/registry-lifecycle/**
+      - crates/registry-server/src/scheduler.rs
+      - crates/registry-server/src/lease.rs
+      - crates/registry-server/Cargo.toml
+      - crates/registry-server/tests/load_build_scope.rs
+      - crates/registry-server/tests/common/sched.rs
+      - crates/registry-store/**
+      - crates/registry-types/**
+      - Cargo.toml
+      - rust-toolchain.toml
+  pull_request:
+    paths:
+      - .github/workflows/load-build-scope.yml
+      - crates/registry-build/**
+      - crates/registry-jobs/**
+      - crates/registry-lifecycle/**
+      - crates/registry-server/src/scheduler.rs
+      - crates/registry-server/src/lease.rs
+      - crates/registry-server/Cargo.toml
+      - crates/registry-server/tests/load_build_scope.rs
+      - crates/registry-server/tests/common/sched.rs
+      - crates/registry-store/**
+      - crates/registry-types/**
+      - Cargo.toml
+      - rust-toolchain.toml
+  workflow_dispatch:
+
+# A newer push to a pull request replaces its run; every main commit keeps its
+# own.
+concurrency:
+  group: load-build-scope-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # A machine for each backend: neither waits for the other's hours.
+  scope-pass:
+    runs-on: ubuntu-24.04
+    # The harness gives a pass or a walk up after 5 h; the job's own limit
+    # is the hosted runners'.
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [sqlite, postgres]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: registry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      REGISTRY_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/registry_test
+      # The gates are judged on this runner only.
+      REGISTRY_LOAD_RUNNER: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: The harness
+        run: cargo test --release -p registry-server --features test-fixtures --test load_build_scope --locked
+      - name: Full-scale scope pass
+        run: cargo test --release -p registry-server --features test-fixtures --test load_build_scope --locked -- --ignored --exact --nocapture full_scale_${{ matrix.backend }}
+      - name: Summary
+        if: always()
+        run: cat target/tmp/conformance/load-build-scope-${{ matrix.backend }}.md >>"$GITHUB_STEP_SUMMARY"
+      - name: Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-build-scope-${{ matrix.backend }}
+          path: |
+            target/tmp/conformance/load-build-scope-${{ matrix.backend }}.json
+            target/tmp/conformance/load-build-scope-${{ matrix.backend }}.md
+          if-no-files-found: error

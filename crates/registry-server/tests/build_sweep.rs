@@ -47,6 +47,13 @@ async fn sweep_job(reg: &Reg) -> Option<Value> {
     jobs.into_iter().next()
 }
 
+/// One of the scheduler's passes, now: its own come once a minute.
+async fn tick(reg: &Reg) {
+    let state = reg.state();
+    // Fenced out while this process is not the scheduler yet.
+    let _ = registry_server::scheduler::housekeeping(&state, true).await;
+}
+
 /// Waits until the walk of `day` is over; its state.
 async fn walked(reg: &Reg, day: &str) -> SweepState {
     let end = Instant::now() + Duration::from_secs(60);
@@ -62,6 +69,7 @@ async fn walked(reg: &Reg, day: &str) -> SweepState {
             return s;
         }
         assert!(Instant::now() < end, "no walk of {day}: {job:#?}");
+        tick(reg).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -72,9 +80,12 @@ async fn next_day(reg: &Reg, clock: &OffsetClock, day: &str) -> SweepState {
     walked(reg, day).await
 }
 
-/// Several housekeeping passes (one each 300 ms here).
-async fn several_ticks() {
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
+/// Several housekeeping passes, and what they queue done.
+async fn several_ticks(reg: &Reg) {
+    for _ in 0..3 {
+        tick(reg).await;
+        quiet(reg).await;
+    }
 }
 
 fn names(jobs: &[Value]) -> BTreeSet<String> {
@@ -107,9 +118,9 @@ async fn without_sweep_nothing_is_swept() {
         let (reg, clock, _) = start(b, OFF, &up).await;
         let path = "/default/cran/src/contrib/PACKAGES";
         reg.wait_text(path, |t| t.contains("Package: aone")).await;
-        several_ticks().await;
+        several_ticks(&reg).await;
         clock.set(t0() + sched::DAY_MS);
-        several_ticks().await;
+        several_ticks(&reg).await;
         assert!(sweep_job(&reg).await.is_none());
         assert!(reg.jobs("build").await.is_empty());
         reg.stop().await;
@@ -392,7 +403,7 @@ async fn sweep_prefetch_bounds_a_day_and_the_next_goes_on() {
         let asked = || all.iter().filter(|p| up.file_hits(p) > 0).count();
         assert_eq!(walked(&reg, "2030-03-01").await.fetched, 2);
         assert_eq!(asked(), 2);
-        several_ticks().await;
+        several_ticks(&reg).await;
         assert_eq!(asked(), 2, "no more that day");
         let s = next_day(&reg, &clock, "2030-03-02").await;
         assert_eq!((s.fetched, s.queued), (2, 2));
@@ -458,7 +469,7 @@ async fn switched_off_it_stops_and_switched_on_it_goes_on() {
                 assert!(digest.is_some(), "{j}");
             }
         }
-        several_ticks().await;
+        several_ticks(&reg).await;
         let again = reg.jobs("build").await;
         assert_eq!(
             again.iter().filter(|j| cancelled(j)).count(),
@@ -545,7 +556,6 @@ async fn a_walk_goes_on_where_it_was() {
         let (reg, clock, on) = start(b, &format!("{ON}\nsweep_prefetch = 1"), &up).await;
         // Its middle: the first run's cursor, whatever ran since.
         walked(&reg, "2030-03-01").await;
-        let store = reg.state().store.clone();
         let id = sweep_job(&reg).await.unwrap()["id"]
             .as_str()
             .unwrap()
@@ -554,7 +564,6 @@ async fn a_walk_goes_on_where_it_was() {
             let reg = reg
                 .restart_clocked(&on.replace(ON, OFF), clock.clone())
                 .await;
-            drop(store);
             let half = SweepState {
                 day: "2030-03-01".into(),
                 after: Some("many099".into()),

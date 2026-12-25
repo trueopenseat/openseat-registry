@@ -242,10 +242,12 @@ impl<S: Store + Send + Sync> Builds<S> {
                                     o.builds.retain(|w| {
                                         !matches!(w, registry_store::BuildWrite::Watch { .. })
                                     });
-                                    asked +=
-                                        o.jobs.iter().filter(|j| j.kind == kind::BUILD).count();
                                     ob.extend(o);
+                                    // A closure and a package of it, both
+                                    // planned here, ask for one build once.
                                     ob.drop_repeats();
+                                    asked =
+                                        ob.jobs.iter().filter(|j| j.kind == kind::BUILD).count();
                                 }
                                 Err(e) => {
                                     tracing::warn!(decision = %d.id, code = %e.code, error = %e.message, "the full sweep could not plan a package; the next walk tries again");
