@@ -700,7 +700,10 @@ impl LeaseBackend {
 
     /// The build cost caps of the next lease attempt (E06 story 6.2):
     /// `build.max_concurrent` and the targets' own caps always; past `build.daily_cpu_hours` today
-    /// (UTC), only the hosted and on-demand bands.
+    /// (UTC), only the hosted and on-demand bands. The full sweep (story
+    /// 6.5) stops earlier, at three quarters of the day's budget and at the
+    /// last free slot: what it spent and holds is not there for a ranking,
+    /// a new target's backlog or a publication that comes later that day.
     fn build_cap(
         &self,
     ) -> impl Fn() -> BoxFuture<'static, Option<registry_store::LeaseCap>> + Send + Sync + use<>
@@ -734,6 +737,9 @@ impl LeaseBackend {
                         Ok(used) if used >= budget => {
                             max_priority = Some(registry_types::event::priority::BUILD_ON_DEMAND);
                         }
+                        Ok(used) if used >= budget - budget / 4 => {
+                            max_priority = Some(registry_types::event::priority::BUILD_SWEEP - 1);
+                        }
                         Ok(_) => {}
                         // Unknown spend: the budget holds (ranked waits).
                         Err(e) => {
@@ -746,6 +752,7 @@ impl LeaseBackend {
                     kind: kind::BUILD.to_owned(),
                     max_leased,
                     max_priority,
+                    spare_from: Some(registry_types::event::priority::BUILD_SWEEP),
                     per_capability,
                 })
             })

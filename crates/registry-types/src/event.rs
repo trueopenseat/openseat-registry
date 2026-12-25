@@ -224,6 +224,9 @@ pub mod kind {
     /// configuration came to build more (a target, R minor or image added
     /// or switched on again), page by page.
     pub const BUILD_SCOPE: &str = "build.scope";
+    /// E06 story 6.5: a proxy's opt-in full sweep, a walk of what its
+    /// upstream lists in short runs, once a UTC day.
+    pub const BUILD_FULL_SWEEP: &str = "build.full_sweep";
 }
 
 /// Job priority bands: lower runs first (AD-32).
@@ -246,6 +249,11 @@ pub mod priority {
     /// demand. Past `build.daily_cpu_hours` no band above
     /// [`BUILD_ON_DEMAND`] is leased: neither this one nor the backlog's.
     pub const BUILD_RANKED: i64 = 66;
+    /// E06 tier 4 (the opt-in full sweep), below every other build. It
+    /// leaves room for them: past three quarters of
+    /// `build.daily_cpu_hours`, or with one build slot left, none of this
+    /// band is leased.
+    pub const BUILD_SWEEP: i64 = 68;
     /// A build cancelled because it left the scope (E06 story 6.5, ruling
     /// F482): above every build band, so the plan that queues it again
     /// sets its band (an enqueue only ever raises a job). Never leased at
@@ -265,8 +273,14 @@ pub mod priority {
 
         #[test]
         fn build_bands_are_in_order() {
-            let bands = [BUILD, BUILD_ON_DEMAND, BUILD_BACKLOG, BUILD_RANKED];
-            assert_eq!(bands, [60, 62, 63, 66]);
+            let bands = [
+                BUILD,
+                BUILD_ON_DEMAND,
+                BUILD_BACKLOG,
+                BUILD_RANKED,
+                BUILD_SWEEP,
+            ];
+            assert_eq!(bands, [60, 62, 63, 66, 68]);
             assert!(bands.is_sorted());
             assert!(bands.iter().all(|b| *b < BUILD_CANCELLED));
         }

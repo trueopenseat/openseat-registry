@@ -21,6 +21,7 @@ pub mod views;
 
 use bytes::Bytes;
 use openseat_telemetry::Metrics;
+pub use proxy::SweptFile;
 pub use publish::{PackageState, TagState};
 /// A body of bytes arriving (uploads, job outputs).
 pub use registry_blob::ByteStream;

@@ -272,6 +272,7 @@ pub async fn build_lease_caps_hold<S: Store>(s: &S) {
             kind: "build".into(),
             max_leased,
             max_priority,
+            spare_from: None,
             per_capability: vec![],
         });
         q
@@ -714,6 +715,7 @@ pub async fn build_lease_caps_hold_concurrently<S: Store + Send + Sync>(s: &S) {
                     kind: "build".into(),
                     max_leased: Some(4),
                     max_priority: None,
+                    spare_from: None,
                     per_capability: vec![],
                 });
                 barrier.wait().await;
@@ -1048,6 +1050,7 @@ pub async fn build_target_caps_hold<S: Store + Send + Sync>(s: &S) {
             kind: "build".into(),
             max_leased: Some(5),
             max_priority: None,
+            spare_from: None,
             per_capability: per
                 .iter()
                 .map(|(t, n)| (format!("build:{t}:"), *n))

@@ -659,6 +659,33 @@ pub trait BuildRepo: Send + Sync {
         fence: Option<crate::model::Fence<'_>>,
         now: Millis,
     ) -> impl Future<Output = StoreResult<crate::model::ScopeEntered>> + Send;
+    /// E06 story 6.5: how many builds wait for a lease at `priority`.
+    fn waiting_builds(&self, priority: i64) -> impl Future<Output = StoreResult<i64>> + Send;
+    /// E06 story 6.5: with the full sweep switched off, under `fence`: each
+    /// build waiting for a lease in its band goes dead as one that left the
+    /// scope does ([`Self::enter_build_scope`]), and the walks that queued
+    /// them begin again when it is switched on. How many were cancelled.
+    fn cancel_sweep_builds(
+        &self,
+        fence: Option<crate::model::Fence<'_>>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// E06 story 6.5: the build subjects of one package version at these
+    /// (target, R minor) pairs.
+    fn build_subjects_of(
+        &self,
+        package: &str,
+        version: &str,
+        at: &[(String, String)],
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildSubject>>> + Send;
+    /// E06 story 6.5: the files `repo` holds of one package version, with
+    /// their current decisions' states (a rejected one is not held).
+    fn files_of_version(
+        &self,
+        repo: RepoId,
+        package: &str,
+        version: &str,
+    ) -> impl Future<Output = StoreResult<Vec<(String, registry_types::DecisionState)>>> + Send;
     /// E06 story 6.5: the current published source decisions that builds may
     /// be planned for, in id order after `after`, at most `limit`: every one
     /// of an active hosted `repo_type` repository, and in an active proxy

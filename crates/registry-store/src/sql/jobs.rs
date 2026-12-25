@@ -200,6 +200,20 @@ fn outlived_scope(job: &Job, result: Option<&Value>) -> bool {
         && generation(job.result.as_ref()) != generation(result)
 }
 
+/// The highest priority number of `cap`'s kind leased now, with `leased` of
+/// it leased: `max_priority`, and below `spare_from` while no more than one
+/// place is free (E06 story 6.5).
+fn band_of(cap: &LeaseCap, leased: usize) -> Option<i64> {
+    let spare = cap
+        .spare_from
+        .filter(|_| cap.max_leased.is_some_and(|m| m > 1 && leased + 1 >= m))
+        .map(|p| p - 1);
+    match (cap.max_priority, spare) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Which of `cap`'s capability prefixes a job requiring `caps` counts in.
 fn prefix_of(cap: &LeaseCap, caps: &Value) -> Option<usize> {
     let first = caps.get(0)?.as_str()?;
@@ -425,7 +439,8 @@ impl JobRepo for SqlStore {
             let (p, nb, id) = after.clone().unwrap_or((0, 0, String::new()));
             let cap = q.cap.as_ref();
             let full = cap.is_some_and(|c| c.max_leased.is_some_and(|m| capped_leased >= m));
-            let banded = cap.is_some_and(|c| c.max_priority.is_some());
+            let band = cap.and_then(|c| band_of(c, capped_leased));
+            let banded = band.is_some();
             if full && q.kinds.iter().all(|k| cap.is_some_and(|c| &c.kind == k)) {
                 break;
             }
@@ -451,7 +466,7 @@ impl JobRepo for SqlStore {
             if let Some(c) = cap.filter(|_| full || banded || !full_prefixes.is_empty()) {
                 query = query.bind(c.kind.clone());
                 if !full {
-                    if let Some(m) = c.max_priority {
+                    if let Some(m) = band {
                         query = query.bind(m);
                     }
                     for p in full_prefixes {
@@ -470,7 +485,7 @@ impl JobRepo for SqlStore {
                 let kind: String = get(row, "kind")?;
                 let capped = q.cap.as_ref().filter(|c| c.kind == kind);
                 if let Some(cap) = capped
-                    && (cap.max_priority.is_some_and(|m| priority > m)
+                    && (band_of(cap, capped_leased).is_some_and(|m| priority > m)
                         || cap.max_leased.is_some_and(|m| capped_leased >= m))
                 {
                     continue;

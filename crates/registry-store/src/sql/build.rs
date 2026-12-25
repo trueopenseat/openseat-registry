@@ -1330,6 +1330,135 @@ impl BuildRepo for SqlStore {
         Ok(ScopeEntered { cancelled, queued })
     }
 
+    async fn waiting_builds(&self, priority: i64) -> StoreResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM jobs WHERE kind = 'build' AND state IN ('queued', 'failed')
+                AND priority = $1",
+        )
+        .bind(priority)
+        .fetch_one(&self.readers)
+        .await
+        .map_err(map_error)
+    }
+
+    async fn cancel_sweep_builds(&self, fence: Option<Fence<'_>>, now: Millis) -> StoreResult<u64> {
+        let mut tx = self.begin_write().await?;
+        if let Some(f) = fence {
+            self.check_fence(&mut tx, f, now).await?;
+        }
+        let cancelled = sqlx::query(
+            "UPDATE jobs SET state = 'dead', last_error = $1, result = $2, finished_at = $3,
+                not_before = $3, updated_at = $3, priority = $4, revision = revision + 1
+             WHERE kind = 'build' AND state IN ('queued', 'failed') AND priority = $5",
+        )
+        .bind(format!(
+            "{BUILD_OUT_OF_SCOPE}: the full sweep is not in build.policy now"
+        ))
+        .bind(json!({ "cancelled": { "reason": "sweep_off" } }).to_string())
+        .bind(now)
+        .bind(priority::BUILD_CANCELLED)
+        .bind(priority::BUILD_SWEEP)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?
+        .rows_affected();
+        if cancelled > 0 {
+            // What waited on one of them was in the same band: planning a
+            // build raises what it waits on to its own.
+            sqlx::query(
+                "DELETE FROM build_waits WHERE cache_key IN (SELECT idempotency_key FROM jobs
+                    WHERE kind = 'build' AND state = 'dead' AND last_error LIKE $1)",
+            )
+            .bind(format!("{BUILD_OUT_OF_SCOPE}:%"))
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+            // A walk that is over for the day would leave them unplanned
+            // until the next. The day's count of files stays.
+            let walks =
+                sqlx::query("SELECT id, result FROM jobs WHERE kind = $1 AND result IS NOT NULL")
+                    .bind(kind::BUILD_FULL_SWEEP)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(map_error)?;
+            for w in &walks {
+                let mut state = super::json(w, "result")?;
+                let Some(s) = state.as_object_mut() else {
+                    continue;
+                };
+                s.insert("after".to_owned(), Value::Null);
+                s.insert("complete".to_owned(), Value::Bool(false));
+                sqlx::query("UPDATE jobs SET result = $1, revision = revision + 1 WHERE id = $2")
+                    .bind(state.to_string())
+                    .bind(get::<String>(w, "id")?)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_error)?;
+            }
+        }
+        tx.commit().await.map_err(map_error)?;
+        Ok(cancelled)
+    }
+
+    async fn build_subjects_of(
+        &self,
+        package: &str,
+        version: &str,
+        at: &[(String, String)],
+    ) -> StoreResult<Vec<BuildSubject>> {
+        if at.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Each pair whole, so the index (target, r_minor, package) serves it.
+        let pairs: Vec<String> = (0..at.len())
+            .map(|i| {
+                format!(
+                    "(s.target = ${} AND s.r_minor = ${} AND s.package = $1 AND s.version = $2)",
+                    2 * i + 3,
+                    2 * i + 4
+                )
+            })
+            .collect();
+        let sql = format!(
+            "{SUBJECT_SQL} WHERE {} ORDER BY s.cache_key",
+            pairs.join(" OR ")
+        );
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(package.to_owned())
+            .bind(version.to_owned());
+        for (target, minor) in at {
+            q = q.bind(target.clone()).bind(minor.clone());
+        }
+        let rows = q.fetch_all(&self.readers).await.map_err(map_error)?;
+        rows.iter().map(subject_from).collect()
+    }
+
+    async fn files_of_version(
+        &self,
+        repo: RepoId,
+        package: &str,
+        version: &str,
+    ) -> StoreResult<Vec<(String, registry_types::DecisionState)>> {
+        let rows = sqlx::query(
+            "SELECT filename, state FROM decisions WHERE repo_id = $1 AND package = $2
+                AND version = $3 AND current = 1 AND state <> 'rejected'",
+        )
+        .bind(repo.to_string())
+        .bind(package.to_owned())
+        .bind(version.to_owned())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|r| {
+                let state: String = get(r, "state")?;
+                let state = registry_types::DecisionState::parse(&state)
+                    .ok_or_else(|| super::corrupt("state", &state))?;
+                Ok((get(r, "filename")?, state))
+            })
+            .collect()
+    }
+
     async fn plannable_sources(
         &self,
         repo_type: &str,

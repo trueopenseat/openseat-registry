@@ -364,6 +364,10 @@ pub struct LeaseCap {
     pub max_leased: Option<usize>,
     /// Only jobs of the kind at this priority or a lower number.
     pub max_priority: Option<i64>,
+    /// E06 story 6.5: jobs of the kind at this priority or a higher number
+    /// leave one of `max_leased` free for the others (none is left where it
+    /// is 1).
+    pub spare_from: Option<i64>,
     /// E06 story 6.5 (`[[build.targets]] max_concurrent`): under
     /// `max_leased`, at most this many jobs of the kind leased at once
     /// among those whose first required capability starts with the prefix

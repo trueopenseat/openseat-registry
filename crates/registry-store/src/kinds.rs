@@ -131,6 +131,14 @@ pub const KINDS: &[KindSpec] = &[
         dedupe: Dedupe::Rearm,
         max_attempts: 5,
     },
+    // E06 story 6.5: one per proxy; it re-arms itself for its next run, its
+    // result holding the cursor of the day's walk.
+    KindSpec {
+        name: kind::BUILD_FULL_SWEEP,
+        executor: Executor::Internal,
+        dedupe: Dedupe::Rearm,
+        max_attempts: 5,
+    },
 ];
 
 pub fn spec(name: &str) -> Option<&'static KindSpec> {
@@ -616,6 +624,29 @@ pub fn build_scope_job() -> NewJob {
 
 /// The key of the installation's one `build.scope` job.
 pub const BUILD_SCOPE_KEY: &str = "build.scope";
+
+/// The key of a proxy's `build.full_sweep` job.
+pub fn build_full_sweep_key(repo: RepoId) -> String {
+    format!("build.full_sweep:{repo}")
+}
+
+/// E06 story 6.5: the next run of a proxy's full sweep.
+pub fn build_full_sweep_job(repo: RepoId) -> NewJob {
+    NewJob {
+        kind: kind::BUILD_FULL_SWEEP.to_owned(),
+        idempotency_key: build_full_sweep_key(repo),
+        priority: priority::BUILD_SWEEP,
+        max_attempts: spec(kind::BUILD_FULL_SWEEP).map_or(5, |s| s.max_attempts),
+        dedupe: Dedupe::Rearm,
+        capabilities_required: vec![],
+        payload: serde_json::json!({ "repo_id": repo.to_string() }),
+        repo_id: Some(repo),
+        subject_digest: None,
+        timeout_ms: 300_000,
+        pool: None,
+        not_before: None,
+    }
+}
 
 /// A repository's binary import (E06 story 6.4) of `slot`: a UTC hour
 /// (`YYYY-MM-DDTHH`, housekeeping) or `run:<ms>` (an admin's run now).

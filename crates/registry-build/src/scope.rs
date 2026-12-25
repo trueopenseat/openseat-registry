@@ -9,7 +9,9 @@
 //! wanted (the planner, the demand job, the ranking): a tier taken out of
 //! the policy plans nothing more, but what it queued already is not
 //! cancelled (a queued build does not say which tier wants it), and one
-//! added plans nothing published before by itself. The R-minor window as a
+//! added plans nothing published before by itself. The full sweep is the
+//! exception to both ([`crate::sweep`]): a build in its band is wanted by
+//! nothing else. The R-minor window as a
 //! switch and the repository types are later parts of the story and belong
 //! here too.
 

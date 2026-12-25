@@ -28,6 +28,8 @@
 //!   ([`Builds::enter_scope`]), and when it grows, or a repository is set
 //!   active again ([`on_repository_update`]), the published sources are
 //!   planned again as a backlog ([`Builds::scope_pass`]).
+//! - The opt-in full sweep ([`sweep`]) walks what a proxy's upstream lists
+//!   once a day, after everything else.
 
 pub mod coverage;
 pub mod deps;
@@ -36,6 +38,7 @@ pub mod import;
 pub mod key;
 pub mod releases;
 pub mod scope;
+pub mod sweep;
 pub mod target;
 
 use registry_eco_r::{compare_r_versions, source_filename};
@@ -95,6 +98,8 @@ pub enum Tier {
     OnDemand,
     /// The top N by downloads, with their closure.
     Ranked,
+    /// Every package a proxy's upstream lists (story 6.5; opt-in).
+    Sweep,
 }
 
 impl Tier {
@@ -103,6 +108,7 @@ impl Tier {
             Tier::Hosted => "hosted",
             Tier::OnDemand => "on_demand",
             Tier::Ranked => "ranked",
+            Tier::Sweep => "sweep",
         }
     }
 
@@ -111,6 +117,7 @@ impl Tier {
             "hosted" => Some(Tier::Hosted),
             "on_demand" => Some(Tier::OnDemand),
             "ranked" => Some(Tier::Ranked),
+            "sweep" => Some(Tier::Sweep),
             _ => None,
         }
     }
@@ -122,6 +129,7 @@ impl Tier {
             Tier::Hosted => priority::BUILD,
             Tier::OnDemand => priority::BUILD_ON_DEMAND,
             Tier::Ranked => priority::BUILD_RANKED,
+            Tier::Sweep => priority::BUILD_SWEEP,
         }
     }
 }
@@ -173,6 +181,9 @@ pub struct BuildConfig {
     /// The most ranked packages one `build.rank` fetches into a proxy
     /// (story 6.3 review F421; default [`RANKED_PREFETCH`]).
     pub ranked_prefetch: u32,
+    /// The most files one proxy's full sweep asks for a UTC day (story
+    /// 6.5; default [`sweep::SWEEP_PREFETCH`]).
+    pub sweep_prefetch: u32,
     /// Where the ranking comes from (story 6.3 review F421).
     pub ranked_source: RankedSource,
     /// Whether `releases` is the operator's `[build] r_releases` (not the
@@ -209,6 +220,7 @@ impl Default for BuildConfig {
             policy: vec![Tier::Hosted, Tier::OnDemand, Tier::Ranked],
             ranked_top: 5_000,
             ranked_prefetch: RANKED_PREFETCH,
+            sweep_prefetch: sweep::SWEEP_PREFETCH,
             ranked_source: RankedSource::Auto,
             r_releases_configured: false,
             max_concurrent: Some(4),
@@ -684,7 +696,10 @@ impl<S: Store + Send + Sync> Builds<S> {
             for m in &g.unresolved {
                 watch_as(&mut ob, m, true);
             }
-            if repo.kind == RepoKind::Proxy {
+            // What only the full sweep wants fetches nothing here: a missing
+            // dependency the upstream lists comes up in its own walk, under
+            // `sweep_prefetch` (story 6.5).
+            if repo.kind == RepoKind::Proxy && wants.values().any(|t| *t != Tier::Sweep) {
                 // A bounded round: each publication plans the next.
                 let round = &g.unresolved[..g.unresolved.len().min(MAX_PREFETCH)];
                 ob.extend(self.repos.prefetch_sources(repo, round).await?);
@@ -2021,15 +2036,18 @@ impl<S: Store + Send + Sync> Builds<S> {
     }
 
     /// Whether the dead build of `s` is still one a runner would lease:
-    /// its target and R minor configured, with the image it was planned on.
+    /// its target and R minor configured, with the image it was planned on,
+    /// and not one only a sweep now switched off wanted.
     async fn still_configured(&self, s: &registry_store::BuildSubject) -> Result<bool> {
         let (Some(id), Some(_)) = (s.job_id, self.cfg.in_scope(&s.target, &s.r_minor, None)) else {
             return Ok(false);
         };
+        let sweeps = self.cfg.policy.contains(&Tier::Sweep);
         Ok(self.store.job(id).await?.is_some_and(|j| {
-            j.payload["image_digest"]
-                .as_str()
-                .is_some_and(|d| self.cfg.image_in_scope(&s.target, &s.r_minor, d))
+            (sweeps || j.priority < priority::BUILD_SWEEP)
+                && j.payload["image_digest"]
+                    .as_str()
+                    .is_some_and(|d| self.cfg.image_in_scope(&s.target, &s.r_minor, d))
         }))
     }
 

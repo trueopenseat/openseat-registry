@@ -317,6 +317,7 @@ impl<S: Store + Send + Sync> Jobs<S> {
                 kind: cap_kind.clone(),
                 max_leased: None,
                 max_priority: Some(m),
+                spare_from: None,
                 per_capability: Vec::new(),
             });
             Box::pin(async move { c })
@@ -347,18 +348,32 @@ impl<S: Store + Send + Sync> Jobs<S> {
                 }
             };
             for job in jobs {
+                let began = std::time::Instant::now();
                 match self.handle_with_heartbeat(handler.as_ref(), &job).await {
                     None => {
                         tracing::warn!(kind, job = %job.id, "lost the lease while running; the job runs again elsewhere");
                     }
                     Some(Ok(mut outbox)) => {
                         let result = outbox.result.take();
+                        let handled = began.elapsed();
                         if let Err(e) = self
                             .complete(&job, job.fencing, &job.idempotency_key, result, outbox)
                             .await
                         {
                             tracing::warn!(kind, job = %job.id, error = %e, "completing a job failed");
                         }
+                        // The commit's time includes its wait for the
+                        // store's writer (story 6.5: the scope pass is
+                        // measured by these).
+                        tracing::debug!(
+                            kind,
+                            job = %job.id,
+                            handle_us = u64::try_from(handled.as_micros()).unwrap_or(u64::MAX),
+                            commit_us = u64::try_from((began.elapsed() - handled).as_micros())
+                                .unwrap_or(u64::MAX),
+                            event = "jobs.handled",
+                            "an internal job was handled"
+                        );
                     }
                     Some(Err(e)) => {
                         tracing::warn!(kind, job = %job.id, error = %e, "internal job failed");

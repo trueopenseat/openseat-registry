@@ -549,7 +549,8 @@ pub struct BuildCfg {
     pub max_output: Size,
     /// Story 6.2: the build policy tiers (`hosted` always; `on_demand`:
     /// a client fell back to source; `ranked`: the top `ranked_top` by
-    /// downloads, with their closure). The opt-in sweep is story 6.5's.
+    /// downloads, with their closure). Opt-in, story 6.5: `sweep`, every
+    /// package a CRAN proxy's upstream lists; it needs `daily_cpu_hours`.
     pub policy: Vec<String>,
     /// N of the ranked tier.
     pub ranked_top: u32,
@@ -557,6 +558,9 @@ pub struct BuildCfg {
     /// `build.rank` fetches into a proxy that does not hold them yet
     /// (1–10,000; default 100).
     pub ranked_prefetch: u32,
+    /// Story 6.5: the most files the full sweep asks for a UTC day into one
+    /// proxy (1–10,000; default 1000).
+    pub sweep_prefetch: u32,
     /// Story 6.3 review F421: `auto` (story 6.2's rule: the proxy's
     /// downloads once 30 days of them exist, the type's top list before)
     /// or `top_list` (always the top list; a list that cannot be read
@@ -618,6 +622,7 @@ impl Default for BuildCfg {
             policy: vec!["hosted".into(), "on_demand".into(), "ranked".into()],
             ranked_top: 5_000,
             ranked_prefetch: registry_build::RANKED_PREFETCH,
+            sweep_prefetch: registry_build::sweep::SWEEP_PREFETCH,
             ranked_source: "auto".into(),
             import_max: registry_build::import::IMPORT_MAX,
             import_stall: Dur::secs(60),
@@ -718,16 +723,8 @@ impl BuildCfg {
         let mut policy = Vec::new();
         for (i, p) in self.policy.iter().enumerate() {
             let key = format!("build.policy[{i}]");
-            let tier = match p.as_str() {
-                "sweep" => {
-                    return Err(invalid(
-                        &key,
-                        "the opt-in full sweep is not built by this release",
-                    ));
-                }
-                other => registry_build::Tier::parse(other)
-                    .ok_or_else(|| invalid(&key, "one of hosted, on_demand, ranked"))?,
-            };
+            let tier = registry_build::Tier::parse(p)
+                .ok_or_else(|| invalid(&key, "one of hosted, on_demand, ranked, sweep"))?;
             if policy.contains(&tier) {
                 return Err(invalid(&key, "named twice"));
             }
@@ -738,6 +735,17 @@ impl BuildCfg {
                 "build.policy",
                 "hosted packages are always built: the policy must name hosted",
             ));
+        }
+        // Story 6.5: an unbounded sweep of all of CRAN must not be one word
+        // away.
+        if policy.contains(&registry_build::Tier::Sweep) && self.daily_cpu_hours.is_none() {
+            return Err(invalid(
+                "build.daily_cpu_hours",
+                "the full sweep (sweep in build.policy) needs a daily budget: set it, or leave sweep out",
+            ));
+        }
+        if !(1..=10_000).contains(&self.sweep_prefetch) {
+            return Err(invalid("build.sweep_prefetch", "must be 1 to 10000"));
         }
         if self.max_concurrent == 0 {
             return Err(invalid("build.max_concurrent", "must be at least 1"));
@@ -812,6 +820,7 @@ impl BuildCfg {
             policy,
             ranked_top: self.ranked_top,
             ranked_prefetch: self.ranked_prefetch,
+            sweep_prefetch: self.sweep_prefetch,
             ranked_source,
             r_releases_configured: self.r_releases.is_some(),
             max_concurrent: Some(self.max_concurrent),
@@ -2173,6 +2182,39 @@ mod tests {
         assert_eq!(refused_key("[build]\nranked_top = 0\n"), "build.ranked_top");
         let c = parse("[build]\nranked_top = 0\npolicy = [\"hosted\"]\n").unwrap();
         assert!(c.check(&["stub"]).is_ok(), "no ranked tier: any N");
+    }
+
+    /// Story 6.5 (R5; tests 21 and 22): `sweep` needs a daily budget, so a
+    /// sweep of all of CRAN is never one word away, and its files a day are
+    /// bounded.
+    #[test]
+    fn the_full_sweep_needs_a_daily_budget_and_a_bound() {
+        assert_eq!(
+            refused_key("[build]\npolicy = [\"hosted\", \"sweep\"]\n"),
+            "build.daily_cpu_hours"
+        );
+        for bad in ["0", "10001"] {
+            assert_eq!(
+                refused_key(&format!("[build]\nsweep_prefetch = {bad}\n")),
+                "build.sweep_prefetch"
+            );
+        }
+        let b = parse(
+            "[build]\npolicy = [\"hosted\", \"sweep\"]\ndaily_cpu_hours = 8\nsweep_prefetch = 10000\n",
+        )
+        .unwrap()
+        .build
+        .parsed()
+        .unwrap();
+        assert!(b.policy.contains(&registry_build::Tier::Sweep));
+        assert_eq!(b.sweep_prefetch, 10_000);
+        let d = BuildCfg::default().parsed().unwrap();
+        assert!(
+            !d.policy.contains(&registry_build::Tier::Sweep),
+            "never on by default"
+        );
+        assert_eq!(d.sweep_prefetch, 1_000);
+        assert_eq!(refused_key("[build]\npolicy = [\"all\"]\n"), "build.policy");
     }
 
     /// Story 6.3 review F421: the ranked tier's prefetch bound and its
