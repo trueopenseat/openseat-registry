@@ -39,6 +39,21 @@
   The request limits are `[limits] max_audit_*`; see README.md, "Limits:
   npm audit".
 
+- **A built R binary is judged by what is known of its bytes.** It is still
+  published on its source's decision, with no scan of its own. But when the
+  installation already has a verdict on the same bytes, from another
+  repository for example, the policy of the repository it is published in
+  judges them first. A malicious binary is quarantined, a denied one
+  rejected, and one that needs a review, or that the policy cannot judge,
+  waits. Before, such a binary was published and served until its digest
+  was evaluated again. The verdict of one required scanner is enough: the
+  others, which are never asked to scan a built binary, are not waited for.
+  Binaries published before the upgrade are checked by the scheduler, 200 a
+  sweep, from its start; those the policy denies are quarantined (log event
+  `decision.derived_judged`, audit event `decision.quarantined`). A node of
+  the earlier release still publishes without asking; the check runs again
+  every hour and finds what it published.
+
 - **R build targets: eight names, switched by configuration.**
   `[[build.targets]]` takes `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and
   `rhel-8`, each for `x86_64` and `arm64`, with `enabled` and an optional
