@@ -823,6 +823,17 @@ async fn a_decide_that_denies_published_files_is_asked_first() {
         let d = w.publish(&w.staged(&w.source).await).await;
         assert_eq!(d.state, DecisionState::Quarantined, "{b:?}");
         w.never_served("one", &d).await;
+        // Judged again, it stays: it would be taken back at once.
+        let state = w.reg.state();
+        state
+            .lifecycle()
+            .reevaluate_artifact(d.artifact_id)
+            .await
+            .unwrap();
+        drop(state);
+        let d = w.now(&d).await;
+        assert_eq!(d.state, DecisionState::Quarantined, "{b:?}");
+        w.never_served("one", &d).await;
         w.stop().await;
     }
 }
