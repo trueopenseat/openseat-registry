@@ -443,6 +443,29 @@ pub trait UpstreamRepo: Send + Sync {
         outbox: Outbox,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// As [`Self::observe_upstream_listed`] for each of `packages`, in one
+    /// transaction and a few statements however many they are (E09 story
+    /// 3). Only for packages the repository has observed no file of: one
+    /// that has some by now (another replica's sync, a refresh of the
+    /// package) is left as it is, its jobs not queued, and is returned with
+    /// the files it has, for its caller to merge with. A package is written
+    /// whole, its jobs with it, or not at all.
+    ///
+    /// The transaction keeps every other writer waiting: the caller gives
+    /// a part of a large index at a time.
+    fn observe_new_upstream(
+        &self,
+        repo: RepoId,
+        packages: &[NewUpstream],
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<(String, Vec<UpstreamFile>)>>> + Send;
+    /// The one observed file of the repository at the upstream URL `url`;
+    /// `None` when no file or more than one is there (E09 story 3).
+    fn upstream_file_by_url(
+        &self,
+        repo: RepoId,
+        url: &str,
+    ) -> impl Future<Output = StoreResult<Option<UpstreamFile>>> + Send;
     fn upstream_file(
         &self,
         repo: RepoId,

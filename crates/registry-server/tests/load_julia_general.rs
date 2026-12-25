@@ -551,6 +551,7 @@ fn rows(phases: &[PhaseSeen]) -> Vec<Value> {
             json!({
                 "phase": f["phase"], "ms": f["ms"],
                 "statements": f["statements"], "transactions": f["transactions"],
+                "longest_bulk_write_ms": f["longest_bulk_write_ms"],
                 "blob_checks": f["blob_checks"], "blob_writes": f["blob_writes"],
                 "blob_write_bytes": f["blob_write_bytes"], "blob_time_ms": f["blob_time_ms"],
                 "peak_rss_kb": p.peak_kb, "rss_kb": p.resident_kb,
@@ -721,6 +722,11 @@ async fn one_run(file: &RunFile, up: &Upstream, profile: &str, read: &str) -> (V
             "phases": rows(&sync),
             "statements": total(&sync, "statements"),
             "transactions": total(&sync, "transactions"),
+            // The sync's alone: nothing else writes in bulk.
+            "longest_bulk_write_ms": sync
+                .iter()
+                .filter_map(|p| p.fields["longest_bulk_write_ms"].as_u64())
+                .max(),
             "blob_checks": total(&sync, "blob_checks"),
             "blob_writes": total(&sync, "blob_writes"),
         },
@@ -809,10 +815,11 @@ fn page(doc: &Value) -> String {
             .collect();
         let _ = writeln!(
             out,
-            "- {} {}: {}",
+            "- {} {}: {}; the longest bulk write held the store's other writers for {} ms",
             cell(&r["profile"]),
             cell(&r["read"]),
-            phases.join(", ")
+            phases.join(", "),
+            cell(&r["sync"]["longest_bulk_write_ms"]),
         );
     }
     out.push('\n');
@@ -1009,11 +1016,13 @@ async fn the_harness_measures_a_small_first_sync() {
                 .unwrap()
                 .clone()
         };
-        // One row per version and one transaction per package at least are
-        // observed, and at least one alias blob per version rendered (the
-        // root render's own, or a render job's before it).
-        assert!(n(&phase("observe")["statements"]) >= versions, "{r:#}");
-        assert!(n(&phase("observe")["transactions"]) >= 40, "{r:#}");
+        // The packages are written in bulk, in one transaction at least
+        // (`julia_first_sync.rs` holds the sync to how few statements), and
+        // at least one alias blob per version rendered (the root render's
+        // own, or a render job's before it).
+        assert!(n(&phase("observe")["statements"]) >= 4, "{r:#}");
+        assert!(n(&phase("observe")["transactions"]) >= 1, "{r:#}");
+        assert!(r["sync"]["longest_bulk_write_ms"].is_u64(), "{r:#}");
         assert!(n(&r["sync"]["blob_writes"]) >= versions, "{r:#}");
         assert!(n(&r["sync"]["blob_checks"]) >= n(&r["sync"]["blob_writes"]));
         assert!(n(&r["peak_rss_kb"]) >= n(&r["peak_rss_when_served_kb"]));

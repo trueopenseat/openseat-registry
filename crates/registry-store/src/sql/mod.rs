@@ -12,6 +12,7 @@
 //! file that keeps a second process off the database.
 
 mod build;
+mod bulk;
 mod downloads;
 mod federation;
 mod identity;
@@ -113,6 +114,11 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         26,
         include_str!("../../migrations/sqlite/0026_binary_imports.sql"),
     ),
+    // 0027 is E09 story 3's.
+    (
+        27,
+        include_str!("../../migrations/sqlite/0027_upstream_files_by_url.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -187,6 +193,11 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         26,
         include_str!("../../migrations/postgres/0026_binary_imports.sql"),
+    ),
+    // 0027 is E09 story 3's.
+    (
+        27,
+        include_str!("../../migrations/postgres/0027_upstream_files_by_url.sql"),
     ),
 ];
 

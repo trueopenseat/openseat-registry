@@ -842,6 +842,15 @@ pub struct ObservedFile {
     pub announced: UpstreamMeta,
 }
 
+/// A package seen in an upstream index and not observed before (E09 story
+/// 3): its files, and the jobs that commit with them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewUpstream {
+    pub package: String,
+    pub files: Vec<ObservedFile>,
+    pub jobs: Vec<NewJob>,
+}
+
 /// One column of the live schema, for the parity check (AD-27).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ColumnInfo {

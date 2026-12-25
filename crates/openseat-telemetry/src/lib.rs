@@ -589,11 +589,15 @@ pub struct StoreCounts {
     pub statements: u64,
     /// Transactions begun.
     pub transactions: u64,
+    /// The longest time one transaction of bulk writes kept the store's
+    /// other writers waiting, in ms, since the process began.
+    pub longest_bulk_write_ms: u64,
 }
 
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static STATEMENTS: AtomicU64 = AtomicU64::new(0);
 static TRANSACTIONS: AtomicU64 = AtomicU64::new(0);
+static LONGEST_BULK_WRITE_MS: AtomicU64 = AtomicU64::new(0);
 
 /// The store's counts, when this process counts them
 /// ([`TelemetryConfig::count_store`]); never a zero that was not counted.
@@ -601,6 +605,7 @@ pub fn store_counts() -> Option<StoreCounts> {
     COUNTING.load(Relaxed).then(|| StoreCounts {
         statements: STATEMENTS.load(Relaxed),
         transactions: TRANSACTIONS.load(Relaxed),
+        longest_bulk_write_ms: LONGEST_BULK_WRITE_MS.load(Relaxed),
     })
 }
 
@@ -608,6 +613,15 @@ pub fn store_counts() -> Option<StoreCounts> {
 pub fn store_transaction() {
     if COUNTING.load(Relaxed) {
         TRANSACTIONS.fetch_add(1, Relaxed);
+    }
+}
+
+/// A transaction of bulk writes ended, having kept the store's other
+/// writers waiting for `held`.
+pub fn store_bulk_write(held: Duration) {
+    if COUNTING.load(Relaxed) {
+        let ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX);
+        LONGEST_BULK_WRITE_MS.fetch_max(ms, Relaxed);
     }
 }
 

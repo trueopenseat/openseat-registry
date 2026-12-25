@@ -20,15 +20,21 @@ on:
       - .github/workflows/load-julia-general.yml
       - conformance/load/first-sync/**
       - crates/openseat-telemetry/**
+      - crates/registry-auth/**
       - crates/registry-blob/**
       - crates/registry-eco-julia/**
       - crates/registry-jobs/**
+      - crates/registry-lifecycle/**
       - crates/registry-repo/**
+      - crates/registry-server/Cargo.toml
       - crates/registry-server/src/**
       - crates/registry-server/tests/load_julia_general.rs
       - crates/registry-server/tests/common/**
       - crates/registry-store/**
+      - crates/registry-testkit/**
+      - crates/registry-types/**
       - Cargo.lock
+      - Cargo.toml
       - rust-toolchain.toml
   workflow_dispatch:
 

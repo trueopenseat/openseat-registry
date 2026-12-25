@@ -91,6 +91,13 @@ impl Default for ProxyConfig {
     }
 }
 
+/// An index sync writes the packages it finds new in transactions of about
+/// this many files and at most this many packages (E09 story 3). Every
+/// other write of the registry waits while one runs, so a large index is
+/// many of them; a package is in one, however many files it has.
+const NEW_FILES: usize = 1_000;
+const NEW_PACKAGES: usize = 500;
+
 /// The shortest gap between two upstream reads of one package caused by
 /// requests for files it does not list (found upstream or not).
 const MIN_REFRESH_GAP: Duration = Duration::from_secs(2);
@@ -935,67 +942,110 @@ impl<S: Store + Send + Sync> Repos<S> {
         phases.end("load_known", &self.blobs);
         let mut names: std::collections::BTreeSet<String> = index.keys().cloned().collect();
         names.extend(known.keys().cloned());
-        let mut changed = false;
-        for name in names {
-            if t.normalise_name(&name).ok().as_deref() != Some(name.as_str()) {
-                continue;
-            }
-            // Files named by their name alone (story 9.2: a Julia artifact)
-            // are no index's: a sync leaves them as they are.
-            if codec.synthesize(base, &name).is_some() {
-                continue;
-            }
+        let sort_key = |e: &UpstreamEntry| (e.version.clone(), e.filename.clone());
+        // What the package's files are to be, given the ones `known`.
+        let merge = |name: &str, known: Vec<UpstreamEntry>| {
             let current: Vec<UpstreamEntry> = index
-                .get(&name)
-                .cloned()
-                .unwrap_or_default()
+                .get(name)
                 .into_iter()
-                .map(|(url, mut e)| {
-                    e.url = resolve(&url, &e.url);
+                .flatten()
+                .map(|(url, e)| {
+                    let mut e = e.clone();
+                    e.url = resolve(url, &e.url);
                     e
                 })
                 .collect();
-            let before = known.remove(&name).unwrap_or_default();
-            let key = |e: &UpstreamEntry| (e.version.clone(), e.filename.clone());
-            let merge = |known: Vec<UpstreamEntry>| {
-                let (kept, known): (Vec<UpstreamEntry>, Vec<UpstreamEntry>) =
-                    known.into_iter().partition(|e| {
-                        missing.iter().any(|dir| {
-                            e.url
-                                .strip_prefix(dir)
-                                .is_some_and(|rest| rest.starts_with('/'))
-                        })
-                    });
-                let mut after = codec.sync_merge(base, &name, current.clone(), known);
-                after.extend(kept);
-                after.sort_by_key(key);
-                after.dedup_by_key(|e| key(e));
-                after
-            };
-            let mut was = before.clone();
-            was.sort_by_key(key);
-            if merge(before) == was {
-                continue;
+            let (kept, known): (Vec<UpstreamEntry>, Vec<UpstreamEntry>) =
+                known.into_iter().partition(|e| {
+                    missing.iter().any(|dir| {
+                        e.url
+                            .strip_prefix(dir)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                    })
+                });
+            let mut after = codec.sync_merge(base, name, current, known);
+            after.extend(kept);
+            after.sort_by_key(sort_key);
+            after.dedup_by_key(|e| sort_key(e));
+            after
+        };
+        let files = |after: Vec<UpstreamEntry>| -> Vec<ObservedFile> {
+            after.into_iter().map(|e| observed(&urls[0], e)).collect()
+        };
+        let render = |name: &str| registry_store::kinds::render_job(repo.id, Some(name));
+        let mut changed = false;
+        // The packages without an observation, written a batch at a time
+        // (E09 story 3).
+        let mut new: Vec<registry_store::NewUpstream> = Vec::new();
+        let mut new_files = 0;
+        // The packages with one, written one by one.
+        let mut again: Vec<String> = Vec::new();
+        let mut names = names.into_iter().peekable();
+        while let Some(name) = names.next() {
+            let last = names.peek().is_none();
+            // Files named by their name alone (story 9.2: a Julia artifact)
+            // are no index's: a sync leaves them as they are.
+            if t.normalise_name(&name).ok().as_deref() == Some(name.as_str())
+                && codec.synthesize(base, &name).is_none()
+            {
+                let mut was = known.remove(&name).unwrap_or_default();
+                let after = merge(&name, was.clone());
+                was.sort_by_key(sort_key);
+                if after != was {
+                    changed = true;
+                    if was.is_empty() {
+                        new_files += after.len();
+                        new.push(registry_store::NewUpstream {
+                            files: files(after),
+                            jobs: vec![render(&name)],
+                            package: name,
+                        });
+                    } else {
+                        again.push(name);
+                    }
+                }
             }
-            changed = true;
-            // Merged again with the package's rows as they are now: a
-            // per-package refresh since the snapshot keeps what it added.
-            let now: Vec<UpstreamEntry> = self
-                .store
-                .upstream_files(repo.id, &name)
-                .await?
-                .into_iter()
-                .map(entry)
-                .collect();
-            let after = merge(now);
-            let files: Vec<ObservedFile> =
-                after.into_iter().map(|e| observed(&urls[0], e)).collect();
-            let mut ob = Outbox::new();
-            ob.job(registry_store::kinds::render_job(repo.id, Some(&name)));
-            self.store
-                .observe_upstream_listed(repo.id, &name, &files, ob, self.clock.now())
-                .await?;
+            if last || new_files >= NEW_FILES || new.len() >= NEW_PACKAGES {
+                new_files = 0;
+                let there = self
+                    .store
+                    .observe_new_upstream(repo.id, &std::mem::take(&mut new), self.clock.now())
+                    .await?;
+                // Observed since the snapshot: by another replica's sync
+                // of the same index, whose write queued the render, or by
+                // a refresh of the package, whose files are merged with.
+                again.extend(there.into_iter().filter_map(|(name, now)| {
+                    let mut now: Vec<UpstreamEntry> = now.into_iter().map(entry).collect();
+                    now.sort_by_key(sort_key);
+                    (merge(&name, now.clone()) != now).then_some(name)
+                }));
+            }
+            for name in std::mem::take(&mut again) {
+                // Merged again with the package's rows as they are now: a
+                // per-package refresh since the snapshot keeps what it
+                // added.
+                let now: Vec<UpstreamEntry> = self
+                    .store
+                    .upstream_files(repo.id, &name)
+                    .await?
+                    .into_iter()
+                    .map(entry)
+                    .collect();
+                let mut ob = Outbox::new();
+                ob.job(render(&name));
+                self.store
+                    .observe_upstream_listed(
+                        repo.id,
+                        &name,
+                        &files(merge(&name, now)),
+                        ob,
+                        self.clock.now(),
+                    )
+                    .await?;
+            }
         }
+        // Read no more: at General's size it is most of the process.
+        drop(index);
         phases.end("observe", &self.blobs);
         // The first sync renders the root before it counts as done (story
         // 9.2): a read that finds the proxy synced finds what the sync
