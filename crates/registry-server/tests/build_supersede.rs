@@ -21,14 +21,16 @@ use common::backends;
 use common::build::TARGET;
 use common::cran_upstream::{CranUpstream, md5_hex};
 use common::sched::{self, binary_path, ppm_path, ua_get};
-use registry_lifecycle::{NewVerdict, SupersedeCause, Supersession};
+use common::supersede::{digest, digest_of, holder, rebuilt, repository, supersede};
+use registry_lifecycle::{NewVerdict, SupersedeCause};
 use registry_runner::fake::FakeEngine;
 use registry_store::{Decision, EventRepo, LifecycleRepo};
 use registry_types::id::DecisionId;
-use registry_types::{Digest, RegistryCode, Result};
+use registry_types::{Digest, RegistryCode};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use sqlx::Connection;
+use std::time::{Duration, Instant};
 
 const POLICY: &str = r#"policy = ["hosted", "on_demand"]"#;
 const HOUR: i64 = 3_600_000;
@@ -50,100 +52,6 @@ fn at(path: &str, day: &str) -> String {
 
 fn index() -> String {
     format!("/default/cran/bin/linux/{TARGET}/4.5/src/contrib/PACKAGES")
-}
-
-fn why(cause: SupersedeCause) -> Supersession {
-    Supersession {
-        cause,
-        old_key: "build:old".into(),
-        new_key: "build:new".into(),
-    }
-}
-
-async fn holder(reg: &Reg, repo: &str, package: &str, filename: &str) -> Decision {
-    let st = reg.state();
-    let r = repository(reg, repo).await;
-    st.store
-        .current_decision_for_file(r.id, package, "1.0", filename)
-        .await
-        .unwrap()
-        .unwrap_or_else(|| panic!("{repo} holds no {filename}"))
-}
-
-async fn repository(reg: &Reg, repo: &str) -> registry_store::Repository {
-    use registry_store::{OrgRepo, RepositoryRepo};
-    let store = &reg.state().store;
-    let org = store.org_by_name("default").await.unwrap().unwrap();
-    store
-        .repository_by_name(org.id, repo)
-        .await
-        .unwrap()
-        .unwrap()
-}
-
-async fn digest_of(reg: &Reg, d: &Decision) -> Digest {
-    let a = reg.state().store.artifact(d.artifact_id).await.unwrap();
-    a.unwrap().digest
-}
-
-/// Another build of `package` 1.0 (told apart by `r_version`), stored as a
-/// runner's output and recorded as built with `deps`; its bytes.
-async fn rebuilt(
-    reg: &Reg,
-    package: &str,
-    r_version: &str,
-    source: Digest,
-    deps: &[Digest],
-) -> Vec<u8> {
-    let bytes = registry_eco_r::fixture::binary_package(package, "1.0", r_version);
-    let body = registry_blob::bytes_stream(bytes::Bytes::from(bytes.clone()));
-    let blob = reg.state().repos.put_output(body, 1 << 24).await.unwrap();
-    let mut db = common::writable_db(reg).await;
-    let key = format!("build:{package}:{r_version}");
-    let size = i64::try_from(bytes.len()).unwrap();
-    sqlx::query(
-        "INSERT INTO build_keys (cache_key, source_digest, package, version, target, r_minor,
-            image_digest, state, binary_digest, binary_size, created_at, updated_at)
-         VALUES ($1, $2, $3, '1.0', $4, '4.5', 'sha256:bb', 'built', $5, $6, 1, 1)",
-    )
-    .bind(key.clone())
-    .bind(source.to_string())
-    .bind(package.to_owned())
-    .bind(TARGET.to_owned())
-    .bind(blob.digest().to_string())
-    .bind(size)
-    .execute(&mut db)
-    .await
-    .unwrap();
-    for d in deps {
-        sqlx::query("INSERT INTO build_deps (cache_key, digest) VALUES ($1, $2)")
-            .bind(key.clone())
-            .bind(d.to_string())
-            .execute(&mut db)
-            .await
-            .unwrap();
-    }
-    db.close().await.unwrap();
-    bytes
-}
-
-fn digest(bytes: &[u8]) -> Digest {
-    registry_blob::digest_of(bytes)
-}
-
-/// The rebuild `bytes` over the binary `old` of `repo`.
-async fn supersede(
-    reg: &Reg,
-    repo: &str,
-    old: &Decision,
-    bytes: &[u8],
-    cause: SupersedeCause,
-) -> Result<Decision> {
-    let r = repository(reg, repo).await;
-    let st = reg.state();
-    st.repos
-        .supersede_derived(&r, old, digest(bytes), &why(cause))
-        .await
 }
 
 /// Whether the gate of the previous build (`Lifecycle::gate` and its queries
@@ -201,20 +109,30 @@ async fn build_all(reg: &Reg) {
     reg.settle().await;
 }
 
-async fn text(reg: &Reg, path: &str) -> String {
-    let r = reg.get(path).await;
-    assert_eq!(r.status, StatusCode::OK, "{path}");
-    String::from_utf8_lossy(&r.body).into_owned()
-}
-
-/// `path` is refused for the quarantined dependency `dep`.
-async fn held_for(reg: &Reg, path: &str, dep: Digest) {
+/// `path` is refused as quarantined, and the gate says it is for the
+/// dependency `dep` (the live file's gate, or as of `seq`).
+async fn held_for(reg: &Reg, path: &str, seq: Option<i64>, dep: Digest) {
     let r = reg.get(path).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
     assert_eq!(r.header("x-openseat-error"), Some("artifact.quarantined"));
-    let detail = &r.json()["detail"];
-    assert_eq!(detail["reason"], "dependency_quarantined", "{path}");
-    assert_eq!(detail["dependency"], dep.to_string(), "{path}");
+    let repo = repository(reg, "cran").await;
+    let st = reg.state();
+    let name = file("appr");
+    let got = match seq {
+        None => {
+            st.lifecycle()
+                .resolve_download(&repo, "appr", "1.0", &name, None)
+                .await
+        }
+        Some(seq) => {
+            st.lifecycle()
+                .resolve_download_at(&repo, ("appr", "1.0", &name), seq, None)
+                .await
+        }
+    };
+    let detail = got.err().expect("refused").detail.unwrap();
+    assert_eq!(detail["reason"], "dependency_quarantined", "{detail}");
+    assert_eq!(detail["dependency"], dep.to_string(), "{detail}");
 }
 
 async fn serves(reg: &Reg, path: &str, bytes: &[u8]) {
@@ -228,6 +146,32 @@ async fn moved(reg: &Reg, id: &str, transition: &str, state: &str) {
     assert_eq!(r.status, StatusCode::OK, "{}", r.json());
     reg.wait_state(id, state).await;
     reg.settle().await;
+}
+
+/// A verdict of the required adapter on `bytes`, at an epoch of its own.
+async fn verdict(reg: &Reg, bytes: &[u8], verdict: &str, findings: Value) {
+    static EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let epoch = EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let v = NewVerdict {
+        digest: digest(bytes),
+        adapter: "osv".into(),
+        adapter_version: "test".into(),
+        db_epoch: format!("e{epoch:06}"),
+        status: "completed".into(),
+        verdict: verdict.into(),
+        envelope: json!({ "findings": findings }),
+    };
+    let st = reg.state();
+    st.lifecycle().record_verdict(None, v).await.unwrap();
+}
+
+async fn clean(reg: &Reg, bytes: &[u8]) {
+    verdict(reg, bytes, "clean", json!([])).await;
+}
+
+async fn malicious(reg: &Reg, bytes: &[u8]) {
+    let found = json!([{ "id": "MAL-1", "kind": "malware", "severity": "critical" }]);
+    verdict(reg, bytes, "malicious", found).await;
 }
 
 /// The index lists `appr` once, with the MD5sum of `bytes`.
@@ -269,6 +213,7 @@ async fn a_dated_view_gates_the_old_bytes_by_their_own_hold() {
         let first = first.body;
         lists(&reg, &index(), &first).await;
         let old = holder(&reg, "cran", "appr", &file("appr")).await;
+        let then = reg.last_seq().await;
         let dig = async |id: &str| {
             let id = id.parse().unwrap();
             let d = reg.state().store.decision(id).await.unwrap().unwrap();
@@ -284,8 +229,8 @@ async fn a_dated_view_gates_the_old_bytes_by_their_own_hold() {
 
         // `depa` is quarantined: the binary is held, live and dated.
         moved(&reg, &depa, "quarantine", "quarantined").await;
-        held_for(&reg, &live, dep_a).await;
-        held_for(&reg, &day1, dep_a).await;
+        held_for(&reg, &live, None, dep_a).await;
+        held_for(&reg, &day1, Some(then), dep_a).await;
         let after = reg.last_seq().await;
 
         // Rebuilt without it: served at once under the same name.
@@ -306,7 +251,7 @@ async fn a_dated_view_gates_the_old_bytes_by_their_own_hold() {
         // whatever the state of the binary that replaced them.
         lists(&reg, &day1_index, &first).await;
         for path in [&day1, &through1] {
-            held_for(&reg, path, dep_a).await;
+            held_for(&reg, path, Some(then), dep_a).await;
         }
         // A node not upgraded yet answers the same: a mixed fleet never
         // serves held bytes. (`current = 0`, the value it knows for a
@@ -325,7 +270,7 @@ async fn a_dated_view_gates_the_old_bytes_by_their_own_hold() {
         };
         set(0).await;
         assert!(previous_build_serves(&reg, old.id).await, "why it is 2");
-        held_for(&reg, &day1, dep_a).await;
+        held_for(&reg, &day1, Some(then), dep_a).await;
         set(2).await;
 
         // Audited: one event with both sides, at the time of both
@@ -375,7 +320,7 @@ async fn a_dated_view_gates_the_old_bytes_by_their_own_hold() {
         serves(&reg, &day1, &first).await;
         serves(&reg, &live, &second).await;
         moved(&reg, &depb, "quarantine", "quarantined").await;
-        held_for(&reg, &live, dep_b).await;
+        held_for(&reg, &live, None, dep_b).await;
         serves(&reg, &day1, &first).await;
         serves(&reg, &through1, &first).await;
         assert!(previous_build_serves(&reg, old.id).await);
@@ -475,11 +420,13 @@ async fn superseded_bytes_are_still_judged() {
             .unwrap_err();
         assert_eq!(e.code, RegistryCode::LifecycleInvalidTransition);
         serves(&reg, &live, &second).await;
+        // Cleared once the required adapter answered for these bytes.
+        clean(&reg, &first).await;
         moved(&reg, &id, "clear", "published").await;
         serves(&reg, &day1, &first).await;
 
         // A policy change moves it to the new revision with the others.
-        let toml = "min_age = \"0s\"\nneeds_review_at = \"critical\"\n";
+        let toml = "api = 1\n[vulnerabilities]\ndeny_at = \"high\"\n";
         let r = reg
             .put(
                 "/api/v1/orgs/default/repos/cran/policy",
@@ -493,33 +440,86 @@ async fn superseded_bytes_are_still_judged() {
             let d = reg.state().store.decision(d.id).await.unwrap().unwrap();
             d.policy_revision
         };
-        assert_ne!(revision(&new).await, new.policy_revision);
+        let end = Instant::now() + Duration::from_secs(30);
+        while revision(&new).await == new.policy_revision
+            || revision(&old).await == new.policy_revision
+        {
+            assert!(Instant::now() < end, "never judged by the new policy");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         assert_eq!(revision(&old).await, revision(&new).await);
 
         // A verdict that finds the old bytes malicious holds them, and not
         // the binary that replaced them.
-        reg.state()
-            .lifecycle()
-            .record_verdict(
-                None,
-                NewVerdict {
-                    digest: digest(&first),
-                    adapter: "osv".into(),
-                    adapter_version: "test".into(),
-                    db_epoch: "later".into(),
-                    status: "completed".into(),
-                    verdict: "malicious".into(),
-                    envelope: json!({ "findings": [{ "id": "MAL-1", "kind": "malware",
-                        "severity": "critical" }] }),
-                },
-            )
-            .await
-            .unwrap();
+        malicious(&reg, &first).await;
         let d = reg.decision(&id).await;
         assert_eq!(d["state"], "quarantined", "{d}");
         assert_eq!(d["reason"], "policy.malicious", "{d}");
         assert_eq!(reg.get(&day1).await.status, StatusCode::FORBIDDEN);
         serves(&reg, &live, &second).await;
+        reg.stop().await;
+    }
+}
+
+/// A person's yank outlives the rebuild: the binary that takes the name of a
+/// yanked one is yanked, listed nowhere and served to pins; the superseded
+/// one, held for a verdict and cleared, is as it was; and one that comes
+/// back is as available as the one it replaces.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yank_passes_to_the_rebuild() {
+    for b in backends() {
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        sched::hosted(&reg, "cran").await;
+        sched::publish(&reg, "cran", "appr", "1.0", "").await;
+        sched::quiet(&reg).await;
+        build_all(&reg).await;
+        let live = binary_path("cran", "4.5", "appr", "1.0");
+        let first = reg.get(&live).await.body;
+        lists(&reg, &index(), &first).await;
+        let read = holder(&reg, "cran", "appr", &file("appr")).await;
+        let src = holder(&reg, "cran", "appr", "appr_1.0.tar.gz").await;
+        let src = digest_of(&reg, &src).await;
+        let id = read.id.to_string();
+        moved(&reg, &id, "yank", "yanked").await;
+        let second = rebuilt(&reg, "appr", "4.5.2", src, &[]).await;
+        // Read before the yank, the rebuild is decided again.
+        let e = supersede(&reg, "cran", &read, &second, SupersedeCause::Image)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, RegistryCode::ConflictRevision);
+        serves(&reg, &live, &first).await;
+        let old = holder(&reg, "cran", "appr", &file("appr")).await;
+        let new = supersede(&reg, "cran", &old, &second, SupersedeCause::Image)
+            .await
+            .unwrap();
+        assert_eq!(new.state, registry_types::DecisionState::Yanked);
+        reg.settle().await;
+        serves(&reg, &live, &second).await;
+        let r = reg.get(&index()).await;
+        let text = String::from_utf8_lossy(&r.body).into_owned();
+        assert!(!text.contains("Package: appr\n"), "yanked: {text}");
+
+        // The superseded bytes, found malicious and cleared by an admin.
+        malicious(&reg, &first).await;
+        assert_eq!(reg.decision(&id).await["state"], "quarantined");
+        assert_eq!(reg.decision(&new.id.to_string()).await["state"], "yanked");
+        clean(&reg, &first).await;
+        assert_eq!(reg.decision(&id).await["state"], "yanked", "as it was");
+
+        // The new one is unyanked; the first comes back published.
+        moved(&reg, &new.id.to_string(), "unyank", "published").await;
+        lists(&reg, &index(), &second).await;
+        let now = holder(&reg, "cran", "appr", &file("appr")).await;
+        let after = reg.last_seq().await;
+        let back = supersede(&reg, "cran", &now, &first, SupersedeCause::Image)
+            .await
+            .unwrap();
+        assert_eq!(back.state, registry_types::DecisionState::Published);
+        reg.settle().await;
+        serves(&reg, &live, &first).await;
+        lists(&reg, &index(), &first).await;
+        let events = reg.events(after).await;
+        assert!(events.iter().any(|e| e["type"] == "decision.unyanked"));
         reg.stop().await;
     }
 }
@@ -544,7 +544,7 @@ async fn sources_and_late_builds_keep_the_first_digest() {
         let src_digest = digest_of(&reg, &src).await;
         let other = rebuilt(&reg, "appr", "4.5.2", src_digest, &[]).await;
         // Bytes the type takes under a source's name.
-        let body = registry_eco_r::fixture::source_package("appr", "1.0", "Title: Other\n");
+        let body = registry_eco_r::fixture::source_package("appr", "1.0", "Note: other\n");
         let stream = registry_blob::bytes_stream(bytes::Bytes::from(body.clone()));
         reg.state().repos.put_output(stream, 1 << 24).await.unwrap();
         for repo in ["cran", "proxied"] {

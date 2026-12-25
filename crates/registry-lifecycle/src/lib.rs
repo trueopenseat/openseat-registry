@@ -5181,4 +5181,86 @@ mod review_tests {
         let found = [f("a", "CVE-1"), f("a", "CVE-2"), f("b", "CVE-1")];
         assert_eq!(ids(&found), ["CVE-1", "CVE-2"]);
     }
+
+    /// Story 6.7: a write of a superseded decision has no membership to move
+    /// and is bound to the revision read. The decision may come back
+    /// meanwhile, and a quarantine that left its new membership open would
+    /// leave it listed.
+    #[tokio::test]
+    async fn a_superseded_decision_moves_without_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = registry_store::SqlStore::open(
+            &registry_store::StoreTarget::Sqlite {
+                path: dir.path().join("registry.db"),
+                readers: 1,
+            },
+            1,
+        )
+        .await
+        .unwrap();
+        let lc = Lifecycle::new(
+            store,
+            BlobStore::local(&dir.path().join("blobs")).unwrap(),
+            Vec::new(),
+            Arc::new(registry_types::time::SystemClock),
+        );
+        let repo = Repository {
+            id: RepoId::new(),
+            created_at: 1,
+            updated_at: 1,
+            revision: 1,
+            org_id: registry_types::id::OrgId::new(),
+            name: "r".into(),
+            kind: registry_types::RepoKind::Hosted,
+            repo_type: "cran".into(),
+            visibility: registry_types::Visibility::Public,
+            state: registry_types::RepoState::Active,
+            config: json!({}),
+            head_seq: 0,
+            observed_from: None,
+        };
+        let mut d = Decision {
+            id: DecisionId::new(),
+            created_at: 1,
+            updated_at: 1,
+            revision: 7,
+            repo_id: repo.id,
+            artifact_id: ArtifactId::new(),
+            policy_revision: "b".into(),
+            current: false,
+            state: DecisionState::Published,
+            reason: None,
+            flagged: false,
+            package: "p".into(),
+            version: "1.0".into(),
+            filename: "t/4.5/p_1.0.tar.gz".into(),
+            not_before: None,
+            publish_basis: Some(BASIS_DERIVED.into()),
+            published_required: None,
+            derived_from: Some(DecisionId::new()),
+            superseded_by: Some(DecisionId::new()),
+        };
+        let p = Principal::system();
+        let plan = |d: &Decision| {
+            let mut ob = Outbox::new();
+            let t = Transition::Quarantine;
+            let w = lc
+                .plan(&p, &repo, d, t, None, None, None, None, None, &mut ob)
+                .unwrap();
+            let types: Vec<String> = ob.events.into_iter().map(|e| e.event_type).collect();
+            (w.membership, w.expected_revision, types)
+        };
+        assert_eq!(
+            plan(&d),
+            (
+                MembershipOp::None,
+                Some(7),
+                vec![ev::DECISION_QUARANTINED.to_owned()]
+            )
+        );
+        (d.current, d.superseded_by) = (true, None);
+        let (op, revision, types) = plan(&d);
+        assert!(matches!(op, MembershipOp::Close { .. }));
+        assert_eq!((revision, types.len()), (None, 2));
+    }
 }
