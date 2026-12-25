@@ -371,6 +371,9 @@ impl LeaseRepo for SqlStore {
     }
 
     async fn fence_holds(&self, fence: crate::model::Fence<'_>, now: Millis) -> StoreResult<bool> {
+        // A step of the scheduler asks this first: nor may it take one below
+        // the fleet floor.
+        self.may_write().await?;
         // On the writer pool, so a takeover just committed is seen.
         let held = sqlx::query(
             "SELECT fencing FROM leases WHERE name = $1 AND fencing = $2 AND expires_at > $3",

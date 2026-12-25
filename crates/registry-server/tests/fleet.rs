@@ -136,6 +136,12 @@ async fn a_node_the_fleet_left_behind_answers_nothing() {
         let gone = |e: &StoreError| matches!(e, StoreError::SchemaTooNew { db: 999, .. });
         let e = st.store.acquire_lease("x", "y", 1, 1).await.unwrap_err();
         assert!(gone(&e), "{e:?}");
+        let fence = registry_store::Fence {
+            lease: "scheduler",
+            fencing: 1,
+        };
+        let e = st.store.fence_holds(fence, 1).await.unwrap_err();
+        assert!(gone(&e), "{e:?}");
         let e = st.store.begin_render(1).await.unwrap_err();
         assert!(gone(&e), "{e:?}");
         let e = st.jobs.reap().await.unwrap_err();
