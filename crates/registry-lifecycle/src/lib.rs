@@ -1966,6 +1966,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// A `yanked` decision is unyanked first, in the same block, and the
     /// quarantine records `was_yanked` so a later clear yanks it again
     /// (AD-65; review F6).
+    #[allow(clippy::too_many_arguments)]
     async fn quarantine_published(
         &self,
         p: &Principal,
