@@ -86,6 +86,36 @@
   target's build on an arm64 host is still recorded. See README.md, "Build
   targets".
 
+### Fixed
+
+- **R packages over a system library now build.** A runner installs a
+  package's dependencies from source, but was told only the package's own
+  `SystemRequirements`. So a package failed when one of its dependencies
+  needs a system library that it does not declare itself (one that imports
+  `xml2`, say), on every target whose image lacks the library, and the
+  failure was kept as if it were the package's own. A build is now sent the
+  system requirements of the package and of everything it installs.
+  Affected builds were recorded as failed and are retried without action:
+  the scheduler has each failed build compared once with the requirements it
+  would be sent now (at most 100 a minute) and builds those whose list is
+  new, whatever their recorded class, and then the packages they blocked.
+  Each list is tried once, at the build's usual priority. Expect more builds
+  after the upgrade: they stay within `[build] max_concurrent`, but
+  `daily_cpu_hours` holds back ranked builds only. Reopened hosted and
+  on-demand builds run past it, as such builds always do, and count in it.
+  During a rolling upgrade nodes of the earlier release compare nothing and
+  cannot take the comparisons of this one; what they still plan the old way
+  fails and is compared afterwards. So the repair ends some time after the
+  last of them is gone, once the failed builds left were compared and built.
+  A comparison whose job went dead is asked for again after `retry_after`;
+  every failed build is compared again once a day, also one that could not
+  be compared before (its repository was read-only, or a dependency yanked).
+  A comparison changes no build but the ones it reopens. So what a node of the earlier release handles after a rollback
+  is repaired within a day of the next upgrade.
+  Binaries already built are sound and
+  are not built again; the provenance of one built before this release lists
+  the package's own system requirements only, which is what was installed.
+  Runners need no upgrade.
 - **A Starlark script that nests more than 1000 deep is refused.** Such a
   script could end the server. It is refused like any script that does not
   parse, for a repository type and for a policy. What counts, and what to
@@ -101,9 +131,9 @@
   takes memory, and the system has that back when the evaluation ends. A
   script that prints or keeps values nested as deep as its heap allows uses
   up to 21 times its heap limit; an operator can raise that limit to four
-  times the default, and to 1 GiB at most. Where the system refuses the stack (Linux does
-  above the size of the machine's memory), the script runs on a smaller
-  one, and such values can still end the server.
+  times the default, and to 1 GiB at most. Where the system refuses the
+  stack (Linux does above the size of the machine's memory), the script runs
+  on a smaller one, and such values can still end the server.
 
 ### Known limitations
 
@@ -118,7 +148,10 @@
   `daily_cpu_hours` is spent, retries of ranked builds and of a pass's
   backlog wait; those of hosted and on-demand builds do not.
   Package failures (system requirement, compile, timeout, dependency) stay
-  in the negative cache until an input changes.
+  in the negative cache until an input changes: the source, the image, a
+  `LinkingTo` package, or the list of system requirements of the package and
+  its dependencies. A dependency fixed in its code alone, with the same
+  requirements, does not retry its failed dependants.
 
 - **A rebuilt R binary does not replace a published one.** A binary's file
   name keeps its first binary (INV-3). When a `LinkingTo` dependency gets a
