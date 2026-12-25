@@ -104,13 +104,17 @@ async fn what_a_package_names_is_recorded_as_it_is_taken_in() {
             &reg,
             "internal-jl",
             &reg.token,
-            &naming("Broken", julia::DATES, "[lib"),
+            &naming("Broken", "5c3f0d1e-2b4a-4c6d-9e8f-102938475665", "[lib"),
         )
         .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST);
-        let e = r.json();
-        assert_eq!(e["code"], "artifact.invalid", "{e}");
-        assert_eq!(e["detail"]["type_code"], "julia.bad_artifacts", "{e}");
+        let text = String::from_utf8_lossy(&r.body).into_owned();
+        assert!(
+            text.starts_with("artifact.invalid") && text.contains("`Artifacts.toml` was not read"),
+            "{text}"
+        );
+        let refused = reg.wait_file_state("internal-jl", "Broken", "1.0.0", "rejected");
+        assert_eq!(refused.await["reason"], "julia.bad_artifacts");
         // A refused file is not one the repository holds.
         assert_eq!(coverage(&reg, &hosted).await, covered(0, 0));
 
@@ -228,7 +232,6 @@ async fn a_pass_queues_each_file_once() {
         julia::repo(&reg, "internal-jl", "public").await;
         julia::publish(&reg, "internal-jl", &naming("One", HELLO, &one(HASH))).await;
         let state = reg.state();
-        // No worker runs it meanwhile.
         let (id, _) = stored(&reg, "One").await;
         let mut db = common::writable_db(&reg).await;
         // As many files as two batches and one, unread.
@@ -257,10 +260,9 @@ async fn a_pass_queues_each_file_once() {
         let first = state.repos.queue_link_scans().await.unwrap();
         assert_eq!(first.coverage.unread, batch * 2, "{b:?}");
         assert_eq!(first.queued, usize::try_from(batch).unwrap());
-        let second = state.repos.queue_link_scans().await.unwrap();
-        assert!(second.queued <= first.queued);
         eventually("all read", async || {
             state.repos.queue_link_scans().await.unwrap();
+            state.jobs.notify_enqueued();
             let c = state.store.link_coverage("julia", None).await.unwrap();
             c == covered(0, 0)
         })

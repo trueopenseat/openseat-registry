@@ -63,6 +63,11 @@
   target's build on an arm64 host is still recorded. See README.md, "Build
   targets".
 
+- **Julia: the artifacts a package names are recorded.** Nothing served
+  changes. A hosted upload whose `Artifacts.toml` cannot be read is now
+  refused (`julia.bad_artifacts`). Packages stored before the upgrade are
+  read in the background. See README.md, "Julia proxies".
+
 ### Known limitations
 
 - **R binary builds that went dead for infrastructure are retried on a

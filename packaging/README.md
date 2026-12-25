@@ -286,6 +286,19 @@ rejected once (`artifact.invalid`; the `decision.rejected` event's
 `type_code` names the rule, such as `julia.bad_tarball`) and not fetched
 again. Pkg would install some of these; a lenient upstream walk is planned.
 
+**What a package names is recorded.** When a Julia package is uploaded or
+fetched, the registry reads the artifacts its root `Artifacts.toml` (or
+`JuliaArtifacts.toml`) names and stores them with it. This changes nothing
+that is served; a later version uses it to refuse a package whose artifact
+is quarantined. A hosted upload whose artifact file cannot be read (not
+TOML, over 1 MiB, more than 4,096 artifacts, or a link) is refused with
+`julia.bad_artifacts`; a proxied one is served and logged as
+`links.incomplete`. A package's `.pkg/select_artifacts.jl`, with which Pkg
+can choose other artifacts, is noted and never run. After an upgrade the
+scheduler reads the packages stored before, one at a time in the
+background (`links.scan` jobs). The log says `links.backfill` with the
+number left, then `links.backfill_done`.
+
 **Artifact identifiers.** An artifact is stored as the package
 `artifact-<tree hash>`, purl `pkg:julia/artifact-<tree hash>@<tree hash>`.
 That purl is a registry-internal identifier, not a purl-spec `julia` purl
