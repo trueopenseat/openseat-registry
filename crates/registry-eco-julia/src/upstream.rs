@@ -19,49 +19,55 @@ use registry_repo::types::{
     UpstreamEntry, UpstreamIndex,
 };
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
+use std::sync::Arc;
 
 /// The largest registry tarball read (General's: 12 MB).
 pub const MAX_REGISTRY: u64 = 128 << 20;
 
-/// What reading a registry may take. The figures named are General's of
-/// December 2026. An operator raises them all with one setting
+/// What reading a registry may take. The two figures named are General's of
+/// December 2026 as its own server and as an OpenSeat proxy serves it: a
+/// registry OpenSeat renders says for every version what General's says
+/// once for a range of them. An operator raises them all with one setting
 /// ([`Limits::within`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// What the entries of every version come to, about, in bytes: what
     /// the store keeps of them. A dependency is written once for a range
     /// of versions and stands in each, so a few lines can be gigabytes.
-    /// 0.9 GiB.
+    /// 0.9 GiB of both.
     pub kept: usize,
     /// The same of one package, whose entries are in memory together (and
-    /// more than once) while a sync writes them: 9 MB.
+    /// more than once) while a sync writes them: 9 MB of both.
     pub package: usize,
-    /// The memory of the registry as it is held, a range's dependencies
-    /// once: 165 MB.
+    /// The memory of the registry as it is held: the text of its files,
+    /// and what they say, the same said of several ranges once. 190
+    /// and 510 MB.
     pub held: usize,
-    /// Members of the tarball, and what their data unpacks to: 79 781 and
-    /// 30 MB.
+    /// Members of the tarball, and what their data unpacks to: 80,000 of
+    /// both, 30 and 155 MB.
     pub members: usize,
     pub unpacked: u64,
-    /// The paths of the files read of it, in bytes: 1.4 MB.
+    /// The paths of the files read of it, in bytes: 1.4 MB of both.
     pub paths: usize,
-    /// `Registry.toml`, in bytes, parts and tables: 1.4 MB, 377 206 and
-    /// 15 088.
+    /// `Registry.toml`, in bytes, parts and tables: 1.4 MB, 410,000 and
+    /// 15,000 of both.
     pub registry: usize,
     pub registry_parts: usize,
     pub registry_tables: usize,
-    /// One file of a package, the same: 46 KB, 13 948 and 2 376.
+    /// One file of a package, the same: 46 KB and 1.2 MB, 14,000 and
+    /// 272,000, 2,400 and 36,000.
     pub file: usize,
     pub file_parts: usize,
     pub file_tables: usize,
     /// What is parsed of packages' files in all, in bytes and parts, a
-    /// file counted as often as a package names it: 27 MB and 9.5 million.
+    /// file counted as often as a package names it: 27 and 153 MB, 9.5 and
+    /// 43 million.
     pub parsed: usize,
     pub parsed_parts: usize,
     /// Comparisons of a version with a range, and entries written for one:
-    /// 12.2 million.
+    /// 12 and 33 million.
     pub steps: usize,
 }
 
@@ -72,17 +78,17 @@ impl Default for Limits {
             package: 128 << 20,
             held: 1 << 30,
             members: 500_000,
-            unpacked: 128 << 20,
+            unpacked: 640 << 20,
             paths: 16 << 20,
             registry: 8 << 20,
             registry_parts: 2_000_000,
             registry_tables: 100_000,
-            file: 512 << 10,
-            file_parts: 100_000,
-            file_tables: 16_384,
-            parsed: 256 << 20,
-            parsed_parts: 64_000_000,
-            steps: 100_000_000,
+            file: 5 << 20,
+            file_parts: 1_200_000,
+            file_tables: 160_000,
+            parsed: 640 << 20,
+            parsed_parts: 200_000_000,
+            steps: 150_000_000,
         }
     }
 }
@@ -157,6 +163,8 @@ struct Budget {
     held: usize,
 }
 
+const HELD: &str = "the memory it takes to hold";
+
 fn spend(left: &mut usize, n: usize, what: &str) -> Result<(), TypeError> {
     *left = left.checked_sub(n).ok_or_else(|| too_large(what))?;
     Ok(())
@@ -200,7 +208,7 @@ impl Budget {
     }
 
     fn hold(&mut self, n: usize) -> Result<(), TypeError> {
-        spend(&mut self.held, n, "the memory it takes to hold")
+        spend(&mut self.held, n, HELD)
     }
 
     /// The entries of one package.
@@ -281,18 +289,23 @@ fn size_of(v: &Value) -> usize {
     }
 }
 
-/// The dependencies (or their compat) of the versions in one range: the
-/// name, the value and the bytes of its text.
+/// Dependencies (or their compat): the name, the value and the bytes of
+/// its text.
+type Entries = Arc<Vec<(String, Value, usize)>>;
+
+/// What is said of the versions in one range.
 #[derive(Debug)]
 struct Ranged {
     range: (Vec<u64>, Vec<u64>),
-    entries: Vec<(String, Value, usize)>,
+    entries: Entries,
 }
 
 /// One range-keyed registry file (`Deps.toml`, `Compat.toml`, …) as it is
-/// written.
+/// written, what it says of several ranges held once: a registry OpenSeat
+/// renders has a range for each version.
 fn ranges(path: &str, text: &str, budget: &mut Budget) -> Result<Vec<Ranged>, TypeError> {
     let mut out = Vec::new();
+    let mut said: HashSet<Entries> = HashSet::new();
     for (key, entries) in budget.parse(path, text)? {
         let Some(range) = range(&key) else {
             continue;
@@ -300,19 +313,25 @@ fn ranges(path: &str, text: &str, budget: &mut Budget) -> Result<Vec<Ranged>, Ty
         let toml::Value::Table(entries) = entries else {
             continue;
         };
-        let entries: Vec<(String, Value, usize)> = entries
-            .into_iter()
-            .map(|(dep, v)| {
-                let v = json_of(&v);
-                let size = size_of(&v);
-                (dep, v, size)
-            })
-            .collect();
-        let size: usize = entries
-            .iter()
-            .map(|(dep, _, size)| HELD_ENTRY + dep.len() + size)
-            .sum();
-        budget.hold(HELD_RANGE + size)?;
+        let entries: Entries = Arc::new(
+            entries
+                .into_iter()
+                .map(|(dep, v)| {
+                    let v = json_of(&v);
+                    let size = size_of(&v);
+                    (dep, v, size)
+                })
+                .collect(),
+        );
+        budget.hold(HELD_RANGE)?;
+        let entries = if let Some(same) = said.get(&entries) {
+            Arc::clone(same)
+        } else {
+            let size = |(dep, _, size): &(String, Value, usize)| HELD_ENTRY + dep.len() + size;
+            budget.hold(entries.iter().map(size).sum())?;
+            said.insert(Arc::clone(&entries));
+            entries
+        };
         out.push(Ranged { range, entries });
     }
     Ok(out)
@@ -367,7 +386,7 @@ impl Package {
             // … and at most every dependency there is in every version.
             if all > budget.limits.package {
                 let mut there: BTreeMap<&str, usize> = BTreeMap::new();
-                for (dep, _, n) in file.iter().flat_map(|r| &r.entries) {
+                for (dep, _, n) in file.iter().flat_map(|r| r.entries.iter()) {
                     let most = there.entry(dep).or_default();
                     *most = (*most).max(ENTRY_SIZE + dep.len() + n);
                 }
@@ -401,7 +420,7 @@ impl IndexPackage for Package {
                     if !in_range(v.numbers, &r.range) {
                         continue;
                     }
-                    for (dep, value, _) in &r.entries {
+                    for (dep, value, _) in r.entries.iter() {
                         if !said.contains_key(dep) {
                             said.insert(dep.clone(), value.clone());
                         }
@@ -443,7 +462,8 @@ fn is_read(path: &str) -> bool {
 
 /// The text files of a gzipped registry tarball that are read, by path
 /// (`./` dropped).
-fn unpack(body: &[u8], limits: &Limits) -> Result<BTreeMap<String, String>, TypeError> {
+fn unpack(body: &[u8], budget: &mut Budget) -> Result<BTreeMap<String, String>, TypeError> {
+    let limits = budget.limits;
     let mut out = BTreeMap::new();
     let mut paths = 0usize;
     bounds::members(body, limits.members, limits.unpacked, |e| {
@@ -476,6 +496,10 @@ fn unpack(body: &[u8], limits: &Limits) -> Result<BTreeMap<String, String>, Type
             return Err(over(format!("{path} is of more than {largest} bytes")));
         }
         text.shrink_to_fit();
+        budget.held = budget
+            .held
+            .checked_sub(text.len())
+            .ok_or_else(|| over(HELD))?;
         if let Ok(text) = String::from_utf8(text) {
             out.insert(path.to_owned(), text);
         }
@@ -538,7 +562,8 @@ pub fn parse_registry_pinned(
     pinned: Option<&Value>,
     limits: &Limits,
 ) -> Result<(HeldIndex, Value), TypeError> {
-    let mut files = unpack(body, limits)?;
+    let mut budget = Budget::new(*limits);
+    let mut files = unpack(body, &mut budget)?;
     let reg = files
         .remove("Registry.toml")
         .ok_or_else(|| bad("the registry tarball has no Registry.toml"))?;
@@ -549,7 +574,6 @@ pub fn parse_registry_pinned(
         })
         .map_err(|e| too_large(format!("Registry.toml: {e}")))?;
     let reg = bounds::parse(&reg).map_err(|e| bad(format!("Registry.toml: {e}")))?;
-    let mut budget = Budget::new(*limits);
     let id = identity(&reg)?;
     if let Some(was) = pinned.and_then(|p| p["registry"]["uuid"].as_str())
         && id["uuid"].as_str() != Some(was)
