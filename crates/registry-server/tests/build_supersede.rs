@@ -842,6 +842,7 @@ async fn one_adapter_that_answered_is_enough() {
         unnoticed(&reg, &second, "clean", json!([])).await;
         let new = supersede_by(&lc, &reg, &old, &second).await.unwrap();
         assert_eq!(new.published_required, Some(vec!["osv".to_owned()]));
+        assert_eq!(new.revision, 1, "named in the commit, not judged again");
         serves(&reg, &live, &second).await;
 
         // The one it replaced, as its day shows it, and coming back.
