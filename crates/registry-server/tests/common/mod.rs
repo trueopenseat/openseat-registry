@@ -526,6 +526,22 @@ impl Reg {
         start_text(backend, dir, text).await
     }
 
+    /// As [`Self::restart`], with `clock` as the registry's "now".
+    #[allow(dead_code)]
+    pub async fn restart_clocked(
+        mut self,
+        text: &str,
+        clock: registry_types::time::SharedClock,
+    ) -> Reg {
+        if let Some(r) = self.running.take() {
+            r.shutdown().await;
+        }
+        let backend = self.backend;
+        let dir = std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap());
+        let types = registry_server::app::type_registry();
+        start_text_clocked(backend, dir, text, types, clock).await
+    }
+
     /// Stops the registry and tries to start it again on the same data
     /// with `text`, expecting the start to be refused: its error code and
     /// message.

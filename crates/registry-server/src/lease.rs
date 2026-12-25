@@ -699,7 +699,7 @@ impl LeaseBackend {
     }
 
     /// The build cost caps of the next lease attempt (E06 story 6.2):
-    /// `build.max_concurrent` always; past `build.daily_cpu_hours` today
+    /// `build.max_concurrent` and the targets' own caps always; past `build.daily_cpu_hours` today
     /// (UTC), only the hosted and on-demand bands.
     fn build_cap(
         &self,
@@ -708,11 +708,22 @@ impl LeaseBackend {
         let (store, clock) = (self.store.clone(), self.clock.clone());
         let cfg = self.builds.config();
         let max_leased = cfg.max_concurrent.and_then(|m| usize::try_from(m).ok());
+        // Story 6.5: each target's own cap, by the capability its jobs
+        // require (`build:<target>:…`).
+        let per_capability: Vec<(String, usize)> = cfg
+            .targets
+            .iter()
+            .filter_map(|t| {
+                let max = usize::try_from(t.max_concurrent?).ok()?;
+                Some((format!("{}:{}:", kind::BUILD, t.name), max))
+            })
+            .collect();
         let budget_ms = cfg.daily_cpu_hours.map(|h| (h * 3_600_000.0) as i64);
         // An attempt begun the day before counts from midnight (F229).
         let lookback = cfg.timeout_ms;
         move || {
             let (store, clock) = (store.clone(), clock.clone());
+            let per_capability = per_capability.clone();
             Box::pin(async move {
                 let mut max_priority = None;
                 if let Some(budget) = budget_ms {
@@ -735,6 +746,7 @@ impl LeaseBackend {
                     kind: kind::BUILD.to_owned(),
                     max_leased,
                     max_priority,
+                    per_capability,
                 })
             })
         }
@@ -852,7 +864,10 @@ impl LeaseBackend {
         };
         let reason = if j.fencing != fencing {
             "fencing"
-        } else if j.state == JobState::Leased || j.last_error.as_deref() == Some("lease expired") {
+        } else if j.state == JobState::Leased
+            // A finished job keeps the error of an earlier attempt.
+            || (j.state != JobState::Done && j.last_error.as_deref() == Some("lease expired"))
+        {
             "expired"
         } else {
             "ended"

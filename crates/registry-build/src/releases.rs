@@ -7,8 +7,8 @@ use registry_types::Millis;
 use registry_types::time::parse_utc_date;
 
 /// `(minor, release day of x.y.0)`, oldest first. Dates are R's own
-/// announcements (r-project.org NEWS). [ASSUMPTION: 4.6.0 on 2026-04-24,
-/// to confirm against the announcement when this table is next updated.]
+/// announcements (r-project.org NEWS); 4.6.0's is the date CRAN's
+/// `src/base/R-4/` listing gives `R-4.6.0.tar.gz` (read 2026-12-24).
 pub const R_RELEASES: &[(&str, &str)] = &[
     ("4.0", "2020-04-24"),
     ("4.1", "2021-05-18"),

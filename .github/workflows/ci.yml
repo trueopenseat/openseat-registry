@@ -302,6 +302,11 @@ jobs:
       # coverage by origin, and the 100-binary tampered-checksum check.
       - name: R binary import (story 6.4) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test build_import --test import_queries --locked
+      # Story 6.5 crit 1 and 4, control plane (E06 R10, R11): the eight
+      # targets with the fake engine, results of another architecture, a
+      # target switched off and on, the per-target cap.
+      - name: R build matrix control plane (story 6.5) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test build_matrix --locked
       # Story 6.7 (E06 R2, R3; owner decision F244): a rebuild takes a built
       # binary's file name over; dated views, holds, yanks, verdicts and a
       # feed entry on the bytes it replaced.
