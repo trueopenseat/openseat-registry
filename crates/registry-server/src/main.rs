@@ -216,6 +216,8 @@ fn ext(cmd: ExtCommand) -> ExitCode {
     }
 }
 
+/// Says why, and answers the exit status: 2 for a configuration to correct,
+/// 1 for anything else.
 fn fail(e: &Error) -> ExitCode {
     eprintln!("error: {}: {}", e.code, e.message);
     if let Some(d) = &e.detail {
@@ -418,4 +420,20 @@ fn serve(c: Config) -> ExitCode {
     });
     telemetry.shutdown();
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use registry_types::RegistryCode;
+
+    /// A start a slow machine failed asks for no change of configuration.
+    #[test]
+    fn only_a_configuration_error_exits_with_2() {
+        let exit = |code| fail(&Error::new(code, "why"));
+        assert_eq!(exit(RegistryCode::ConfigInvalid), ExitCode::from(2));
+        for code in [RegistryCode::ExtLimitExceeded, RegistryCode::RequestBusy] {
+            assert_eq!(exit(code), ExitCode::from(1), "{code:?}");
+        }
+    }
 }

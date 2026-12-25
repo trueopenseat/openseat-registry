@@ -15,6 +15,8 @@ mod host;
 pub mod kit;
 pub mod manifest;
 pub mod policy;
+#[cfg(feature = "test-fixtures")]
+pub mod stall;
 pub mod surface;
 mod text;
 mod versions;
