@@ -785,7 +785,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     /// Whether a sync of the proxy's index ever ended.
-    async fn synced(&self, repo: &Repository) -> Result<bool> {
+    pub(crate) async fn synced(&self, repo: &Repository) -> Result<bool> {
         let at = self.store.upstream_checked_at(repo.id, SYNC_KEY).await?;
         Ok(at.is_some())
     }
@@ -1331,6 +1331,20 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             Ok(changed)
         })
+    }
+
+    /// A root render of `repo`, shared with every other request of this
+    /// process that waits for one now, until `deadline`: then
+    /// `proxy.first_fetch_pending`, and the render goes on.
+    pub(crate) async fn render_root_by(&self, repo: &Repository, deadline: Instant) -> Result<()> {
+        let (this, r) = (self.clone(), repo.clone());
+        let render = self.shared(repo, SYNC_KEY, async move {
+            this.render_docs(&r, None).await.map(|()| true)
+        });
+        match Self::await_refresh(render, Some(deadline)).await {
+            Some(done) => done.map(drop),
+            None => Err(pending(false, None)),
+        }
     }
 
     /// The package's metadata read, shared with every other request of

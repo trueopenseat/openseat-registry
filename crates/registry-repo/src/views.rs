@@ -77,6 +77,11 @@ fn no_file() -> Error {
     )
 }
 
+/// Where a virtual's root render notes the members that had not synced
+/// ([`Repos::note_unsynced_members`]): no path is served from it.
+const UNSYNCED_KEY: &str = "@members";
+const UNSYNCED_VARIANT: &str = "@unsynced";
+
 /// A member of a virtual repository, with its settings.
 pub(crate) struct Member {
     pub(crate) repo: Repository,
@@ -1492,37 +1497,133 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// Every other member is refreshed in the background, as before.
     pub async fn prepare_virtual_root(&self, repo: &Repository) -> Result<()> {
         let t = self.repo_type(repo)?;
-        if t.derived_doc_keys().is_empty() || t.script_digest().is_some() {
+        if t.script_digest().is_some() {
             self.refresh_member_indexes(repo);
             return Ok(());
         }
-        let mut unsynced = Vec::new();
+        // A virtual has no hold of its own: the longest its members give.
+        let hold = self
+            .members(repo)
+            .await?
+            .iter()
+            .filter(|m| self.has_index(&m.repo))
+            .map(|m| m.settings.effective_hold(t.as_ref()))
+            .max();
+        let done = match hold {
+            Some(hold) => {
+                let deadline = tokio::time::Instant::now() + hold;
+                self.follow_first_syncs(repo, &t, deadline).await
+            }
+            None => Ok(()),
+        };
+        self.refresh_member_indexes(repo);
+        done
+    }
+
+    /// Waits for what a first read of the virtual waits for: the first
+    /// syncs of its members, for a type that derives its root from theirs;
+    /// then, for every type, a root that has seen each first sync that
+    /// ended. A member's sync queues the virtual's root render, which can
+    /// be long in coming, and Pkg installs only the registries its first
+    /// read lists: until there is such a root the answer is
+    /// `proxy.first_fetch_pending`, never the root from before.
+    async fn follow_first_syncs(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        if !t.derived_doc_keys().is_empty() {
+            let unsynced = self.unsynced_members(repo).await?;
+            let first =
+                futures_util::future::join_all(unsynced.iter().map(|r| self.prepare_proxy_root(r)))
+                    .await;
+            if let Some(e) = first.into_iter().find_map(Result::err) {
+                return Err(e);
+            }
+        }
+        while self.root_misses_a_first_sync(repo).await? {
+            self.render_root_by(repo, deadline).await?;
+        }
+        Ok(())
+    }
+
+    /// The members whose upstream index was never synced.
+    async fn unsynced_members(&self, repo: &Repository) -> Result<Vec<Repository>> {
+        let mut out = Vec::new();
         for m in self.members(repo).await? {
             if m.repo.kind == RepoKind::Proxy
                 && m.settings.index_mode == IndexMode::Upstream
                 && self.has_index(&m.repo)
-                && self
-                    .store
-                    .upstream_checked_at(m.repo.id, "")
-                    .await?
-                    .is_none()
+                && !self.synced(&m.repo).await?
             {
-                unsynced.push(m.repo);
+                out.push(m.repo);
             }
         }
-        let synced = !unsynced.is_empty();
-        let first =
-            futures_util::future::join_all(unsynced.iter().map(|r| self.prepare_proxy_root(r)))
-                .await;
-        if let Some(e) = first.into_iter().find_map(Result::err) {
-            self.refresh_member_indexes(repo);
-            return Err(e);
+        Ok(out)
+    }
+
+    /// Before a virtual's root render reads its members: which of them
+    /// never synced, kept beside the root until a render finds none
+    /// ([`Self::root_misses_a_first_sync`]). Stored before the root is, so
+    /// no root is there without it.
+    pub(crate) async fn note_unsynced_members(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        render: registry_store::Render,
+    ) -> Result<bool> {
+        let unsynced = self.unsynced_members(repo).await?;
+        if unsynced.is_empty() {
+            return Ok(false);
         }
-        if synced {
-            self.render_docs(repo, None).await?;
+        let ids: Vec<String> = unsynced.iter().map(|m| m.id.to_string()).collect();
+        let doc = Doc {
+            key: UNSYNCED_KEY.to_owned(),
+            variant: UNSYNCED_VARIANT.to_owned(),
+            media_type: "application/json".to_owned(),
+            bytes: json!(ids).to_string().into_bytes(),
+        };
+        self.store_docs(repo, t, vec![doc], render).await?;
+        Ok(true)
+    }
+
+    /// Once the root of a render that found every member synced is stored.
+    pub(crate) async fn forget_unsynced_members(
+        &self,
+        repo: &Repository,
+        render: registry_store::Render,
+    ) -> Result<()> {
+        let there = self
+            .store
+            .index_doc(repo.id, UNSYNCED_KEY, UNSYNCED_VARIANT)
+            .await?;
+        if there.is_some() {
+            self.store
+                .delete_index_doc(repo.id, UNSYNCED_KEY, UNSYNCED_VARIANT, render)
+                .await?;
         }
-        self.refresh_member_indexes(repo);
         Ok(())
+    }
+
+    /// Whether a member's first sync has ended since the virtual's root was
+    /// rendered without it.
+    async fn root_misses_a_first_sync(&self, repo: &Repository) -> Result<bool> {
+        let Some(doc) = self
+            .store
+            .index_doc(repo.id, UNSYNCED_KEY, UNSYNCED_VARIANT)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let without: Vec<String> =
+            serde_json::from_slice(&self.doc_bytes(doc.digest).await?).unwrap_or_default();
+        for m in self.members(repo).await? {
+            if without.contains(&m.repo.id.to_string()) && self.synced(&m.repo).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The packages of a view at `seq`.

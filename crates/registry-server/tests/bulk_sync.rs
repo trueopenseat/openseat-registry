@@ -955,3 +955,91 @@ async fn a_first_sync_renders_again_what_was_rendered_before_it() {
         new.stop();
     }
 }
+
+/// A read of a virtual after a member's first sync lists that member, or is
+/// answered `503`: never the root rendered without it, though the render
+/// that the sync asked for has not run (here none ever does), whichever
+/// node synced and whichever is read (F580).
+async fn a_virtual_follows(
+    repo_type: &str,
+    root: &str,
+    upstream: &str,
+    listed: impl Fn(&str) -> bool,
+) {
+    // Of every backend, before any fails the test.
+    let mut partial = Vec::new();
+    for b in backends() {
+        let (reg, text) = serving(b).await;
+        // Another node on one store and blob directory (Postgres only).
+        let other = match b {
+            Backend::Sqlite => None,
+            Backend::Postgres => {
+                Some(common::start_text(b, tempfile::tempdir().unwrap(), &text).await)
+            }
+        };
+        let node = other.as_ref().unwrap_or(&reg);
+        let config = json!({ "upstream": { "url": upstream }, "allow_unscanned": true,
+                             "first_fetch": { "hold": "1s" } });
+        let member = repository(&reg, "member", "proxy", repo_type, config).await;
+        let members = json!({ "members": ["member"] });
+        // Rendered as it is created, without the member.
+        let v = repository(&reg, "all", "virtual", repo_type, members).await;
+        node.state().repos.sync_index(&member).await.unwrap();
+        // No other root can be rendered within the hold: the turn of its
+        // packages is taken.
+        let store = reg.state().store.clone();
+        let turn = format!("index.fill:{}", v.id);
+        let now = registry_types::time::now_ms();
+        let taken = store.acquire_lease(&turn, "elsewhere", 60_000, now).await;
+        assert!(taken.unwrap().is_some());
+        let path = format!("/default/all/{root}");
+        let r = reg.get(&path).await;
+        let body = String::from_utf8_lossy(&r.body).into_owned();
+        if r.status != StatusCode::SERVICE_UNAVAILABLE {
+            partial.push(format!("{b:?}: {} {body:?}", r.status));
+        }
+        let now = registry_types::time::now_ms();
+        store.release_lease(&turn, "elsewhere", now).await.unwrap();
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let r = reg.get(&path).await;
+            if r.status == StatusCode::OK {
+                let body = String::from_utf8(r.body).unwrap();
+                if !listed(&body) {
+                    partial.push(format!("{b:?}: {body:?}"));
+                }
+                break;
+            }
+            assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{b:?}");
+            assert!(Instant::now() < end, "{b:?}: it is rendered in the end");
+        }
+        if let Some(o) = other {
+            o.stop().await;
+        }
+        reg.stop().await;
+    }
+    assert!(partial.is_empty(), "{repo_type}: {partial:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_julia_virtual_lists_a_member_from_its_first_sync_on() {
+    let _turn = turn().await;
+    let g = common::julia_upstream::general().await;
+    a_virtual_follows("julia", "registries", &g.up.url, |t| {
+        t.starts_with(&format!("/registry/{GENERAL_UUID}/"))
+    })
+    .await;
+    g.up.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cran_virtual_lists_a_member_from_its_first_sync_on() {
+    let _turn = turn().await;
+    let up = CranUpstream::start().await;
+    publish(&up, 3);
+    a_virtual_follows("cran", INDEX, &up.url, |t| {
+        t.matches("Package: p").count() == 3
+    })
+    .await;
+    up.stop();
+}

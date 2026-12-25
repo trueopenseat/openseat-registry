@@ -1940,9 +1940,14 @@ impl<S: Store + Send + Sync> Repos<S> {
         let (render, repo, ctx) = self.begin_render(repo.id).await?;
         let repo = &repo;
         let t = self.repo_type(repo)?;
+        // A virtual's: whether it was read without a member's first sync.
+        let mut without = false;
         let (docs, derived) = match package {
             Some(pkg) => return self.render_package_docs(repo, &t, &ctx, pkg, render).await,
             None => {
+                if repo.kind == RepoKind::Virtual {
+                    without = self.note_unsynced_members(repo, &t, render).await?;
+                }
                 let names = self.package_names(repo).await?;
                 let call_names = names.clone();
                 let call_ctx = ctx.clone();
@@ -1986,6 +1991,9 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
         self.store_docs(repo, &t, docs, render).await?;
         self.drop_superseded(repo, &t, &derived, render).await?;
+        if repo.kind == RepoKind::Virtual && !without {
+            self.forget_unsynced_members(repo, render).await?;
+        }
         phases.end("store", &self.blobs);
         Ok(())
     }
