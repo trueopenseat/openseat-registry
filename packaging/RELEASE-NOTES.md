@@ -105,8 +105,7 @@
 - **R build targets: eight names, switched by configuration.**
   `[[build.targets]]` takes `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and
   `rhel-8`, each for `x86_64` and `arm64`, with `enabled` and an optional
-  `max_concurrent` per target. This is the registry side only, tested
-  with a fake engine: real builds have run for `ubuntu-24.04-x86_64` alone.
+  `max_concurrent` per target.
   An image digest used for two targets or R minors is now refused
   (`config.invalid`). Queued builds whose target, R minor or image leaves
   the configuration are cancelled instead of waiting for good. When the
@@ -121,10 +120,24 @@
   unyanked package, and the packages of a repository set active again, are
   planned too. A result, built or
   failed, that names another architecture than its target's is refused and
-  records nothing. This version's runner does not name its platform yet: its
-  results are refused for `arm64` targets, and a failure of an `x86_64`
-  target's build on an arm64 host is still recorded. See README.md, "Build
-  targets".
+  records nothing. This version's runner names its platform with every
+  result; one that names none (an older runner) is refused for `arm64`
+  targets only. See README.md, "Build targets".
+
+- **The build runner builds Rocky Linux and arm64 targets.** On `rhel-*`
+  targets it installs system requirements with `dnf` (EPEL, and CRB or
+  PowerTools, enabled for the install). It reports the platform it runs on,
+  and refuses to start when the host, podman and the configured targets are
+  not of one architecture; an image of another architecture is never run.
+  **A runner configured for another architecture's target, which started
+  before, no longer does.** There is a static runner archive for arm64
+  hosts. CI has built a fixture closure of ten packages for R 4.5 on each of
+  the eight targets, on GitHub's hosted runners (run 51678078206,
+  2026-12-24); no reference build, and no build on another arm64 host, has
+  run.
+
+- **`coverage-install-sample.sh --sysreqs`** installs each sampled binary's
+  recorded system requirements in its container first.
 
 ### Fixed
 

@@ -2,7 +2,8 @@
 # binaries for a registry in rootless, offline podman containers. Run it
 # as an unprivileged user with rootless podman (`podman info` must report
 # rootless); `openseat-registry-runner check --config <this file>` checks
-# the config, the token and the engine.
+# the config, the token, the engine and that the host's architecture is
+# that of every target below.
 
 # The registry's URL.
 registry = "https://registry.example.org"
@@ -32,8 +33,16 @@ work_dir = "/home/runner/.local/share/openseat-runner/work"
 
 # One table per target this host builds, with the same images, pinned by
 # digest, as the registry's `[[build.targets]]` (or its jobs are never
-# leased here).
+# leased here). The host's own architecture only (`-x86_64` or `-arm64`):
+# the runner does not start with another one, and nothing is emulated. Pin
+# the image of that architecture (Posit's `-amd64` or `-arm64` tag), not
+# the multi-arch index. `rhel-9-*` and `rhel-8-*` take Rocky Linux images.
 [[targets]]
 name = "ubuntu-24.04-x86_64"
 [targets.images]
 # "4.5" = "docker.io/rstudio/r-base@sha256:<hex>"
+#
+# [[targets]]
+# name = "rhel-9-x86_64"
+# [targets.images]
+# "4.5" = "docker.io/posit/r-base@sha256:<hex>"
