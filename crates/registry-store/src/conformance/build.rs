@@ -1344,14 +1344,15 @@ pub async fn plannable_sources_are_paged<S: Store>(s: &S) {
         }
     }
     want.sort_by_key(ToString::to_string);
-    let page = |after, limit| s.plannable_sources(&r.repo_type, after, limit);
+    let of = [planned(&r.repo_type)];
+    let page = |after, limit| s.plannable_sources(&of, after, limit);
     let mut got = page(None, 2).await.unwrap();
     assert_eq!(got.len(), 2);
     got.extend(page(got.last().copied(), 10).await.unwrap());
     assert_eq!(got, want, "in id order; no binary, nothing unasked");
     assert!(page(got.last().copied(), 2).await.unwrap().is_empty());
     assert!(
-        s.plannable_sources("another", None, 10)
+        s.plannable_sources(&[planned("another")], None, 10)
             .await
             .unwrap()
             .is_empty()
@@ -1690,7 +1691,7 @@ pub async fn a_scope_pass_restarts<S: Store>(s: &S) {
     let scope = vec![capability_of("rhel-8-arm64")];
     let restart = async |at: i64| {
         let mut ob = Outbox::new();
-        ob.build(BuildWrite::RestartScope);
+        ob.build(BuildWrite::RestartScope { needs: None });
         s.write_outbox(ob, T0 + at).await.unwrap();
     };
     let row = async || s.job_by_key("build.scope", BUILD_SCOPE_KEY).await.unwrap();
@@ -1780,7 +1781,11 @@ pub async fn plans_follow_the_recorded_scope<S: Store>(s: &S) {
     let publish = async |at: i64| {
         let decision = DecisionId::new();
         let mut ob = Outbox::new();
-        ob.build(BuildWrite::PlanIfScoped { repo, decision });
+        ob.build(BuildWrite::PlanIfScoped {
+            repo,
+            decision,
+            needs: None,
+        });
         s.write_outbox(ob, T0 + at).await.unwrap();
         let want = build_plan_job(repo, decision);
         let got = s.job_by_key("build.plan", &want.idempotency_key).await;
@@ -1872,6 +1877,7 @@ pub async fn a_scope_and_a_publication_never_miss_each_other<S: Store + Send + S
         ob.build(BuildWrite::PlanIfScoped {
             repo: r.id,
             decision: d.id,
+            needs: None,
         });
         let open = MembershipOp::Open {
             id: registry_types::id::MembershipId::new(),
@@ -1885,7 +1891,10 @@ pub async fn a_scope_and_a_publication_never_miss_each_other<S: Store + Send + S
             gate.wait().await;
             other.enter_build_scope(&wanted, None, T0).await.unwrap();
             // The first read of the pass that was just queued.
-            other.plannable_sources("stub", None, 100).await.unwrap()
+            other
+                .plannable_sources(&[planned("stub")], None, 100)
+                .await
+                .unwrap()
         });
         barrier.wait().await;
         s.transition(&publish, ob, T0).await.unwrap();
@@ -1897,4 +1906,202 @@ pub async fn a_scope_and_a_publication_never_miss_each_other<S: Store + Send + S
             "round {round}: neither the publication nor the pass plans it"
         );
     }
+}
+
+/// The top-level sources of `repo_type` repositories, as `cran`'s.
+fn planned(repo_type: &str) -> crate::model::PlannedSources {
+    crate::model::PlannedSources {
+        repo_type: repo_type.to_owned(),
+        dir: String::new(),
+        all_of_proxies: false,
+    }
+}
+
+/// Story 6.5 crit 2: a scope that builds Bioconductor releases too. With
+/// the entry gone their waiting builds are cancelled and no others, though
+/// they need the same runner; back, the pass is queued. The writes that
+/// ask for it (`needs`) do nothing without it.
+pub async fn the_bioconductor_switch_is_part_of_the_scope<S: Store>(s: &S) {
+    use crate::kinds::{BUILD_SCOPE_KEY, build_plan_job};
+    use crate::model::{BIOCONDUCTOR_SCOPE, BuildScope, BuildWrite, Outbox};
+    use registry_types::JobState;
+    use registry_types::id::{DecisionId, RepoId};
+    let target = "rhel-8-arm64";
+    let cap = capability_of(target);
+    let (off, on) = (
+        vec![cap.clone()],
+        vec![BIOCONDUCTOR_SCOPE.to_owned(), cap.clone()],
+    );
+    let base = "build:aa:4.5:rhel-8:arm64:sha256%3Abb:-";
+    let release = format!("{base}:bioc-3.22");
+    let pass = async || {
+        let j = s.job_by_key("build.scope", BUILD_SCOPE_KEY).await;
+        let j = j.unwrap().unwrap();
+        let raw = j.result.clone().unwrap();
+        (j.state, BuildScope::of(j.result.as_ref()).unwrap(), raw)
+    };
+    let done = async |at: i64| {
+        let j = s
+            .lease_jobs(&lease_query(&["build.scope"], &[], 1), T0 + at)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut state = BuildScope::of(j.result.as_ref()).unwrap();
+        state.complete = true;
+        let (key, state) = (&j.idempotency_key, Some(state.to_json()));
+        s.complete_job(j.id, j.fencing, key, state, Outbox::new(), T0 + at)
+            .await
+            .unwrap();
+    };
+    // What a scope without it recorded (or a node that does not know it).
+    s.enter_build_scope(&off, None, T0).await.unwrap();
+    done(1).await;
+    let writes = async |at: i64| {
+        let (repo, decision) = (RepoId::new(), DecisionId::new());
+        let needs = Some(BIOCONDUCTOR_SCOPE.to_owned());
+        let before = pass().await.1.generation;
+        let mut ob = Outbox::new();
+        ob.build(BuildWrite::PlanIfScoped {
+            repo,
+            decision,
+            needs: needs.clone(),
+        });
+        ob.build(BuildWrite::RestartScope { needs });
+        s.write_outbox(ob, T0 + at).await.unwrap();
+        let key = build_plan_job(repo, decision).idempotency_key;
+        let planned = s.job_by_key("build.plan", &key).await.unwrap().is_some();
+        (planned, pass().await.1.generation - before)
+    };
+    assert_eq!(writes(2).await, (false, 0), "releases are not built");
+
+    assert!(s.enter_build_scope(&on, None, T0 + 3).await.unwrap().queued);
+    let (state, scope, raw) = pass().await;
+    assert_eq!((state, &scope.scope), (JobState::Queued, &on));
+    // Targets stay apart from the switch in what is stored.
+    assert_eq!(raw["scope"], serde_json::json!([cap]));
+    assert_eq!(raw["bioconductor"], true);
+    done(4).await;
+    assert_eq!(writes(5).await, (true, 1));
+    done(6).await;
+    enqueue(
+        s,
+        vec![
+            target_build(base, target, 60),
+            target_build(&release, target, 60),
+        ],
+        T0 + 7,
+    )
+    .await;
+    let same = s.enter_build_scope(&on, None, T0 + 8).await.unwrap();
+    assert!(same.cancelled.is_empty() && !same.queued);
+    let entered = s.enter_build_scope(&off, None, T0 + 9).await.unwrap();
+    assert_eq!(entered.cancelled, [(capability_of(target), 1)].into());
+    assert!(!entered.queued, "it only shrank");
+    for (key, state) in [(base, JobState::Queued), (&*release, JobState::Dead)] {
+        let j = s.job_by_key("build", key).await.unwrap().unwrap();
+        assert_eq!(j.state, state, "{key}");
+    }
+    assert_eq!(pass().await.2["bioconductor"], false);
+    assert!(
+        s.enter_build_scope(&on, None, T0 + 10)
+            .await
+            .unwrap()
+            .queued
+    );
+}
+
+/// Story 6.5 crit 2: the sources a pass plans of Bioconductor releases:
+/// one tree's, and every one of a proxy; `cran` sources beside them, in
+/// one order. A missing dependency is found in any tree, and a binary is
+/// never taken for one. An on-demand request counts on the day it was
+/// first made.
+pub async fn release_sources_are_planned_and_found<S: Store>(s: &S) {
+    use super::{digest, org_and_repo, publish_file, repo};
+    use crate::model::{BuildRequest, BuildWrite, Outbox, PlannedSources};
+    use registry_types::RepoKind;
+    let (org, cran) = org_and_repo(s, "plain").await;
+    let mut ids = std::collections::BTreeMap::new();
+    let release = async |name: &str, kind: RepoKind| {
+        let mut r = repo(&org, name);
+        (r.kind, r.repo_type) = (kind, "bioconductor".into());
+        s.insert_repository(&r, Outbox::new(), T0).await.unwrap();
+        r
+    };
+    let hosted = release("release-hosted", RepoKind::Hosted).await;
+    let proxy = release("release-proxy", RepoKind::Proxy).await;
+    for (i, (r, package, file)) in [
+        (&cran, "plain", "plain_1.0.tar.gz"),
+        (&hosted, "soft", "bioc/soft_1.0.tar.gz"),
+        (&hosted, "ann", "data/annotation/ann_1.0.tar.gz"),
+        (&proxy, "mirrored", "bioc/mirrored_1.0.tar.gz"),
+        (
+            &hosted,
+            "built",
+            "bioc/ubuntu-24.04-x86_64/4.5/built_1.0.tar.gz",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = u8::try_from(i).unwrap() + 220;
+        let d = publish_file(s, r, package, "1.0", Some(file), digest(n)).await;
+        ids.insert(package, d.id);
+    }
+    let releases = PlannedSources {
+        repo_type: "bioconductor".into(),
+        dir: "bioc/".into(),
+        all_of_proxies: true,
+    };
+    let sorted = |names: &[&str]| {
+        let mut out: Vec<_> = names.iter().map(|n| ids[n]).collect();
+        out.sort_by_key(ToString::to_string);
+        out
+    };
+    let of = [planned(&cran.repo_type), releases.clone()];
+    let got = s.plannable_sources(&of, None, 10).await.unwrap();
+    assert_eq!(got, sorted(&["plain", "soft", "mirrored"]));
+    let got = s.plannable_sources(&of[..1], None, 10).await.unwrap();
+    assert_eq!(got, sorted(&["plain"]));
+    let mut named = releases;
+    named.all_of_proxies = false;
+    let got = s.plannable_sources(&[named], None, 10).await.unwrap();
+    assert_eq!(got, sorted(&["soft"]), "no request names the proxy's");
+
+    // A plan read these as missing: one published by now is planned again
+    // at once, one that is not is watched.
+    let watcher = ids["soft"];
+    for (package, held) in [("ann", true), ("soft", true), ("built", false)] {
+        let mut ob = Outbox::new();
+        ob.build(BuildWrite::Watch {
+            repo: hosted.id,
+            package: package.into(),
+            decision: watcher,
+            missing: true,
+        });
+        s.write_outbox(ob, T0 + 1).await.unwrap();
+        let watched = s.build_watches(hosted.id, package).await.unwrap();
+        assert_eq!(watched.is_empty(), held, "{package}");
+    }
+
+    let request = |version: &str| {
+        BuildWrite::Request(BuildRequest {
+            repo: proxy.id,
+            package: "mirrored".into(),
+            version: version.into(),
+            target: "ubuntu-24.04-x86_64".into(),
+            r_minor: "4.5".into(),
+            tier: "on_demand".into(),
+        })
+    };
+    for (version, at) in [("1.0", 10), ("1.1", 20), ("1.0", 30)] {
+        let mut ob = Outbox::new();
+        ob.build(request(version));
+        s.write_outbox(ob, T0 + at).await.unwrap();
+    }
+    for (since, n) in [(0, 2), (10, 2), (11, 1), (21, 0)] {
+        let got = s.build_requests_since(proxy.id, T0 + since).await;
+        assert_eq!(got.unwrap(), n, "since {since}");
+    }
+    assert_eq!(s.build_requests_since(hosted.id, T0).await.unwrap(), 0);
 }

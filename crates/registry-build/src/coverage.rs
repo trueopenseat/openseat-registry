@@ -435,7 +435,15 @@ pub fn target_report(c: &Coverage, closure: &Closure, t: &TargetState<'_>) -> Ta
             }
         }
         let mut by_package: BTreeMap<&str, Vec<&BuildSubject>> = BTreeMap::new();
-        for s in t.subjects.iter().filter(|s| &s.r_minor == minor) {
+        // Story 6.5: a Bioconductor release's build of a package that shares
+        // a CRAN name says nothing of the CRAN package.
+        let cran = |s: &&BuildSubject| crate::home::release_of(&s.cache_key).is_none();
+        for s in t
+            .subjects
+            .iter()
+            .filter(cran)
+            .filter(|s| &s.r_minor == minor)
+        {
             by_package.entry(s.package.as_str()).or_default().push(s);
         }
         let mut report = MinorReport {
