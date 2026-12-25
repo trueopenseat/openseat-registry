@@ -24,7 +24,7 @@ use registry_lifecycle::{Lifecycle, NewArtifact, NewVerdict, ScannerReg, Source,
 use registry_runner::fake::FakeEngine;
 use registry_store::{Decision, LifecycleRepo, OrgRepo, Outbox, RepositoryRepo, SqlStore};
 use registry_types::time::{Clock, OffsetClock};
-use registry_types::{DecisionState, Digest, Millis, Principal};
+use registry_types::{DecisionState, Digest, Millis, Principal, Transition};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -397,6 +397,20 @@ async fn known_findings_are_judged_by_the_target_repositorys_policy() {
     }
 }
 
+/// `osv` and `second`, both required for binaries and sources.
+fn two_scanners() -> Vec<ScannerReg> {
+    ["osv", "second"]
+        .map(|name| ScannerReg {
+            name: name.into(),
+            required: true,
+            media_types: vec![BIN_MT.into(), SRC.into()],
+            version: "t".into(),
+            timeout_ms: 60_000,
+            ..ScannerReg::default()
+        })
+        .into()
+}
+
 /// Of two required adapters only one ever saw the bytes: its verdict
 /// decides, before and after the binary is published. The other is not
 /// waited for, as no scan of a derived file is asked for.
@@ -406,15 +420,7 @@ async fn one_required_adapter_that_answered_is_enough_to_deny() {
         let w = World::new(b).await;
         sched::hosted(&w.reg, "two").await;
         let other = source_in(&w.reg, "two").await;
-        let two = ["osv", "second"].map(|name| ScannerReg {
-            name: name.into(),
-            required: true,
-            media_types: vec![BIN_MT.into(), SRC.into()],
-            version: "t".into(),
-            timeout_ms: 60_000,
-            ..ScannerReg::default()
-        });
-        let lc = Lifecycle::new(w.store(), blobs(&w.reg), two.into(), w.clock.clone());
+        let lc = Lifecycle::new(w.store(), blobs(&w.reg), two_scanners(), w.clock.clone());
         // Published first: the verdict of one quarantines it.
         let d = w.publish_with(&lc, &w.staged(&w.source).await).await;
         assert_eq!(d.state, DecisionState::Published);
@@ -676,6 +682,68 @@ async fn a_finding_to_review_holds_known_bytes_until_approved() {
         assert_eq!(d.publish_basis.as_deref(), Some("derived"));
         assert_eq!(d.published_required, Some(vec!["osv".to_owned()]));
         assert_eq!(w.status("one").await, StatusCode::OK);
+        w.stop().await;
+    }
+}
+
+/// A person approves, quarantines and clears a binary only one of two
+/// required adapters ever saw, by the verdict there is. It stays `derived`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_decides_on_a_binary_one_adapter_knows() {
+    for b in backends() {
+        let w = World::new(b).await;
+        let lc = Lifecycle::new(w.store(), blobs(&w.reg), two_scanners(), w.clock.clone());
+        w.verdict(verdict(w.digest(), "second", "findings", None))
+            .await;
+        let d = w.publish_with(&lc, &w.staged(&w.source).await).await;
+        assert_eq!(d.state, DecisionState::AwaitingReview, "{b:?}");
+        let p = Principal::bootstrap_admin();
+        let d = lc
+            .review(&p, d.id, true, d.revision, None, &[])
+            .await
+            .unwrap();
+        let derived = (Some("derived"), Some(vec!["second".to_owned()]));
+        let basis = |d: &Decision| {
+            assert_eq!(d.state, DecisionState::Published, "{b:?}");
+            assert_eq!(
+                (d.publish_basis.as_deref(), d.published_required.clone()),
+                derived,
+                "{b:?}"
+            );
+        };
+        basis(&w.now(&d).await);
+        let d = lc
+            .transition(&p, d.id, Transition::Quarantine, d.revision, None)
+            .await
+            .unwrap();
+        lc.transition(&p, d.id, Transition::Clear, d.revision, None)
+            .await
+            .unwrap();
+        let d = w.now(&d).await;
+        assert_eq!(d.state, DecisionState::Published, "{b:?}");
+        assert_eq!(d.publish_basis.as_deref(), Some("derived"));
+        assert_eq!(w.status("one").await, StatusCode::OK);
+        drop(lc);
+        w.stop().await;
+    }
+}
+
+/// A script that would take a published file back says so before it is
+/// published. (The binary here has no facts; its source does, and stays.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decide_that_denies_published_files_is_asked_first() {
+    for b in backends() {
+        let w = World::new(b).await;
+        w.verdict(verdict(w.digest(), "osv", "clean", None)).await;
+        policy(
+            &w.reg,
+            "one",
+            "api = 1\n[decide]\nscript = '''\npolicy(api = 1)\n\ndef decide(ctx):\n    return deny if ctx[\"published\"] and not ctx[\"facts\"] else allow\n'''\n",
+        )
+        .await;
+        let d = w.publish(&w.staged(&w.source).await).await;
+        assert_eq!(d.state, DecisionState::Rejected, "{b:?}");
+        w.never_served("one", &d).await;
         w.stop().await;
     }
 }

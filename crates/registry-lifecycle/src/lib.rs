@@ -3634,6 +3634,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 )
                 .with_detail(json!({ "reason": "scanner_unavailable", "adapters": missing })))
             }
+            _ if d.derived_from.is_some() => Ok(Some(BASIS_DERIVED.to_owned())),
             _ => Ok((!PolicySet::exempted(&input).is_empty()).then(|| BASIS_EXEMPTION.to_owned())),
         }
     }
