@@ -1992,6 +1992,7 @@ mod tests {
             publish_basis: None,
             published_required: None,
             derived_from: None,
+            superseded_by: None,
         }
     }
 

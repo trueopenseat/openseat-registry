@@ -113,6 +113,11 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         26,
         include_str!("../../migrations/sqlite/0026_binary_imports.sql"),
     ),
+    // 0027 is E06 story 6.7's.
+    (
+        27,
+        include_str!("../../migrations/sqlite/0027_superseded_binaries.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -187,6 +192,11 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (
         26,
         include_str!("../../migrations/postgres/0026_binary_imports.sql"),
+    ),
+    // 0027 is E06 story 6.7's.
+    (
+        27,
+        include_str!("../../migrations/postgres/0027_superseded_binaries.sql"),
     ),
 ];
 

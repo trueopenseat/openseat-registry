@@ -150,6 +150,14 @@ pub const BINARY_IMPORT_REFUSED: &str = "binary.import_refused";
 /// repository; payload `filename`, `source`: null when all).
 pub const BINARY_IMPORT_RESET: &str = "binary.import_reset";
 
+/// E06 story 6.7 (owner decision F244; INV-3 as amended): a rebuild took a
+/// built binary's file name over (`subject` = the new decision, `digest` its
+/// bytes; payload `package`, `version`, `filename`, `old_decision_id`,
+/// `new_decision_id`, `old_digest`, `new_digest`, `old_key`, `new_key`,
+/// `cause`: `image`, `linking_to`, `dependency_hold` or `returned`). Written
+/// with the two membership events, at their time.
+pub const BINARY_SUPERSEDED: &str = "binary.superseded";
+
 /// Subject kinds (events.yaml `subject.kind`).
 pub mod subject {
     pub const ORGANISATION: &str = "organisation";

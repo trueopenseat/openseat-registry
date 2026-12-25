@@ -79,7 +79,8 @@ pub(crate) fn artifact_prefixed(r: &AnyRow, p: &str) -> StoreResult<Artifact> {
 
 pub(crate) const DECISION_COLS: &str = "id, created_at, updated_at, revision, repo_id, \
     artifact_id, policy_revision, current, state, reason, flagged, package, version, filename, \
-    not_before, publish_basis, published_required, derived_from_decision_id";
+    not_before, publish_basis, published_required, derived_from_decision_id, \
+    superseded_by_decision_id";
 
 pub(crate) fn decision_from(r: &AnyRow) -> StoreResult<Decision> {
     Ok(Decision {
@@ -90,7 +91,8 @@ pub(crate) fn decision_from(r: &AnyRow) -> StoreResult<Decision> {
         repo_id: parsed(r, "repo_id")?,
         artifact_id: parsed(r, "artifact_id")?,
         policy_revision: get(r, "policy_revision")?,
-        current: flag(r, "current")?,
+        // 2 is a superseded decision's (migration 0027).
+        current: get::<i64>(r, "current")? == 1,
         state: word(r, "state", DecisionState::parse)?,
         reason: get(r, "reason")?,
         flagged: flag(r, "flagged")?,
@@ -103,6 +105,7 @@ pub(crate) fn decision_from(r: &AnyRow) -> StoreResult<Decision> {
             .and_then(|t| serde_json::from_str(&t).ok()),
         derived_from: get::<Option<String>>(r, "derived_from_decision_id")?
             .and_then(|t| t.parse().ok()),
+        superseded_by: parsed_opt(r, "superseded_by_decision_id")?,
     })
 }
 

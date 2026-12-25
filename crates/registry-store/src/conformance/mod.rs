@@ -223,6 +223,7 @@ pub(crate) fn stage_write(
             publish_basis: None,
             published_required: None,
             derived_from: None,
+            superseded_by: None,
         },
         artifact,
         hold: None,

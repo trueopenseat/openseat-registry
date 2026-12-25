@@ -19,7 +19,8 @@ use registry_store::kinds::{
 use registry_store::{
     Approval, Artifact, AuditFilter, Blob, Decision, DecisionExtra, Exemption, Flag, MemberFile,
     MembershipOp, NewEvent, Outbox, PublishHold, Repository, RescanRun, ScannerState, StageOutcome,
-    StageWrite, Store, StoreError, TransitionWrite, TrustWrite, Verdict,
+    StageWrite, Store, StoreError, SupersedeOutcome, SupersedeWrite, Superseding, TransitionWrite,
+    TrustWrite, Verdict,
 };
 use registry_types::event::{self as ev, subject};
 use registry_types::id::{ArtifactId, DecisionId, JobId, MembershipId, RepoId, RowId, VerdictId};
@@ -964,6 +965,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 publish_basis: None,
                 published_required: None,
                 derived_from,
+                superseded_by: None,
             };
             let mut ob = Outbox::new();
             ob.event(
@@ -1995,6 +1997,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             }
             out.push(w);
             d.state = DecisionState::Published;
+            d.revision += 1;
             if let Some(obj) = detail.as_object_mut() {
                 obj.insert("was_yanked".to_owned(), Value::Bool(true));
             }
@@ -2068,6 +2071,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         };
         let mut published = d.clone();
         published.state = DecisionState::Published;
+        published.revision += 1;
         let yank = self.plan(
             p,
             repo,
@@ -2241,7 +2245,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         Ok(true)
     }
 
-    /// Re-evaluates every current decision of a repository under its
+    /// Re-evaluates every current decision of a repository, and every
+    /// superseded one (E06 story 6.7: a dated view still serves it), under its
     /// effective policy (`policy.reevaluate`, AD-65): no scans, only the
     /// outcome × state table. Returns how many digests were evaluated.
     /// One digest that fails (a lost compare-and-set, a store error) does
@@ -2249,14 +2254,22 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// job is retried for what is left (review R18).
     pub async fn reevaluate_repo(&self, repo: RepoId) -> Result<usize> {
         let mut after = None;
+        let mut superseded = false;
         let mut seen = std::collections::HashSet::new();
         let mut failed: Option<Error> = None;
         loop {
-            let page = self
-                .store
-                .list_decisions(repo, None, None, after, 200)
-                .await?;
+            let page = if superseded {
+                self.store.superseded_decisions(repo, after, 200).await?
+            } else {
+                self.store
+                    .list_decisions(repo, None, None, after, 200)
+                    .await?
+            };
             let Some(last) = page.last() else {
+                if !superseded {
+                    (superseded, after) = (true, None);
+                    continue;
+                }
                 return match failed {
                     Some(e) => Err(e),
                     None => Ok(seen.len()),
@@ -2880,6 +2893,316 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .ok_or_else(|| StoreError::NotFound.into())
     }
 
+    /// A rebuild takes the file name of the built binary `old` over (E06
+    /// story 6.7, owner decision F244; INV-3 as amended for derived
+    /// binaries only): `old` leaves membership and stops being current, the
+    /// new binary is published in its place with basis `derived`, and
+    /// `binary.superseded` says so, all in one commit
+    /// ([`LifecycleRepo::supersede_derived`]). Bytes superseded here before
+    /// come back with their own decision (cause `returned`), unless they
+    /// were quarantined meanwhile. A yank of `old` passes to its successor:
+    /// a rebuild never offers again what a person withdrew.
+    ///
+    /// `old` is the decision as the caller read it. When it moved since
+    /// (a quarantine, a yank, another rebuild), this is
+    /// `conflict.revision` and nothing is written: the caller decides again
+    /// from what is there now. An upload, a proxied or an imported file is
+    /// `artifact.version_exists`; a source not `published` is
+    /// `lifecycle.invalid_transition`.
+    ///
+    /// [`LifecycleRepo::supersede_derived`]: registry_store::LifecycleRepo::supersede_derived
+    pub async fn supersede_derived(
+        &self,
+        repo: &Repository,
+        old: &Decision,
+        a: NewArtifact,
+        blob: &PromotedBlob,
+        facts: Value,
+        why: &Supersession,
+    ) -> Result<Decision> {
+        let old_artifact = self
+            .store
+            .artifact(old.artifact_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let taken = || {
+            Error::new(
+                RegistryCode::ArtifactVersionExists,
+                "only a built binary gives its file name to another build of the same source",
+            )
+            .with_detail(json!({ "digest": old_artifact.digest.to_string() }))
+        };
+        let same_file = old.repo_id == repo.id
+            && (&a.package, &a.version, &a.filename) == (&old.package, &old.version, &old.filename);
+        if old.derived_from.is_none() || !same_file {
+            return Err(taken());
+        }
+        if old_artifact.digest == blob.digest() {
+            // The same bytes are there already.
+            return Ok(old.clone());
+        }
+        let p = Principal::system();
+        let now = self.clock.now();
+        let known = self
+            .store
+            .current_for_digest(blob.digest())
+            .await?
+            .into_iter()
+            .find(|(d, _)| {
+                d.repo_id == repo.id
+                    && (&d.package, &d.version, &d.filename)
+                        == (&a.package, &a.version, &a.filename)
+            })
+            .map(|(d, _)| d);
+        let mut ob = Outbox::new();
+        // Its decision as the write leaves it, the one it is written from,
+        // and what is said of its publication.
+        let (new, by, cause) = match known {
+            Some(d) if d.superseded_by.is_none() => return Err(StoreError::Conflict.into()),
+            Some(d) => {
+                if !matches!(d.state, DecisionState::Published | DecisionState::Yanked) {
+                    return Err(Error::new(
+                        RegistryCode::LifecycleInvalidTransition,
+                        "the superseded binary was quarantined: it does not come back",
+                    )
+                    .with_detail(json!({
+                        "from": d.state.as_str(),
+                        "decision_id": d.id.to_string(),
+                    })));
+                }
+                let new = Decision {
+                    state: old.state,
+                    ..d.clone()
+                };
+                if d.state != old.state {
+                    let ty = if old.state == DecisionState::Yanked {
+                        ev::DECISION_YANKED
+                    } else {
+                        ev::DECISION_UNYANKED
+                    };
+                    ob.event(ev_for(
+                        ty,
+                        &p,
+                        repo,
+                        &new,
+                        json!({
+                            "decision_id": d.id.to_string(),
+                            "note": "as the binary it replaces",
+                        }),
+                    ));
+                }
+                let by = Superseding::Returning {
+                    id: d.id,
+                    revision: d.revision,
+                    state: old.state,
+                };
+                (new, by, "returned")
+            }
+            None => {
+                let size = i64::try_from(blob.size()).unwrap_or(i64::MAX);
+                let artifact = match self
+                    .store
+                    .artifact_by_key(
+                        &a.repo_type,
+                        &a.package,
+                        &a.version,
+                        &a.filename,
+                        blob.digest(),
+                    )
+                    .await?
+                {
+                    Some(existing) => existing,
+                    None => Artifact {
+                        id: ArtifactId::new(),
+                        created_at: now,
+                        digest: blob.digest(),
+                        repo_type: a.repo_type,
+                        package: a.package,
+                        version: a.version,
+                        filename: a.filename,
+                        media_type: a.media_type,
+                        size,
+                        purl: a.purl,
+                        facts,
+                        script_digest: a.script_digest,
+                    },
+                };
+                let new = Decision {
+                    id: DecisionId::new(),
+                    created_at: now,
+                    updated_at: now,
+                    revision: 1,
+                    repo_id: repo.id,
+                    artifact_id: artifact.id,
+                    policy_revision: self
+                        .effective_or_failed(repo)
+                        .await?
+                        .unwrap_or_else(|_| PolicySet::builtin())
+                        .revision()
+                        .to_owned(),
+                    current: true,
+                    state: old.state,
+                    reason: None,
+                    flagged: false,
+                    package: old.package.clone(),
+                    version: old.version.clone(),
+                    filename: old.filename.clone(),
+                    not_before: None,
+                    publish_basis: Some(BASIS_DERIVED.to_owned()),
+                    published_required: Some(Vec::new()),
+                    derived_from: old.derived_from,
+                    superseded_by: None,
+                };
+                // The events a first publication writes (`stage_derived`,
+                // `publish_derived`): an audit reader needs no new type.
+                let id = new.id.to_string();
+                ob.event(ev_for(
+                    ev::ARTIFACT_STAGED,
+                    &p,
+                    repo,
+                    &new,
+                    json!({
+                        "decision_id": id,
+                        "artifact_id": artifact.id.to_string(),
+                        "version": new.version,
+                        "filename": new.filename,
+                        "size": size,
+                        "source": Source::Upload.as_str(),
+                    }),
+                ));
+                ob.event(ev_for(
+                    ev::ARTIFACT_VALIDATED,
+                    &p,
+                    repo,
+                    &new,
+                    json!({
+                        "decision_id": id,
+                        "required_adapters": [],
+                        "derived_from": new.derived_from.map(|s| s.to_string()),
+                    }),
+                ));
+                ob.event(ev_for(
+                    ev::DECISION_PUBLISHED,
+                    &p,
+                    repo,
+                    &new,
+                    json!({
+                        "decision_id": id,
+                        "from": DecisionState::Scanning.as_str(),
+                        "policy_revision": new.policy_revision,
+                        "version": new.version,
+                        "filename": new.filename,
+                        "note": BASIS_DERIVED,
+                    }),
+                ));
+                if new.state == DecisionState::Yanked {
+                    ob.event(ev_for(
+                        ev::DECISION_YANKED,
+                        &p,
+                        repo,
+                        &new,
+                        json!({
+                            "decision_id": id,
+                            "note": "as the binary it replaces",
+                        }),
+                    ));
+                }
+                let by = Superseding::New {
+                    blob: Blob {
+                        digest: blob.digest(),
+                        size,
+                        created_at: now,
+                    },
+                    artifact,
+                    decision: new.clone(),
+                };
+                (new, by, why.cause.as_str())
+            }
+        };
+        let open = self
+            .store
+            .memberships_of_decision(old.id)
+            .await?
+            .into_iter()
+            .find(|m| m.removed_seq.is_none())
+            .ok_or(StoreError::Conflict)?;
+        let membership = MembershipId::new();
+        let close_event = ob.event(ev_for(
+            ev::MEMBERSHIP_REMOVED,
+            &p,
+            repo,
+            old,
+            json!({
+                "membership_id": open.id.to_string(),
+                "decision_id": old.id.to_string(),
+                "cause": "superseded",
+            }),
+        ));
+        let open_event = ob.event(ev_for(
+            ev::MEMBERSHIP_ADDED,
+            &p,
+            repo,
+            &new,
+            json!({
+                "membership_id": membership.to_string(),
+                "decision_id": new.id.to_string(),
+                "artifact_id": new.artifact_id.to_string(),
+                "version": new.version,
+                "filename": new.filename,
+                "yanked": new.state == DecisionState::Yanked,
+            }),
+        ));
+        ob.event(ev_for(
+            ev::BINARY_SUPERSEDED,
+            &p,
+            repo,
+            &new,
+            json!({
+                "package": new.package,
+                "version": new.version,
+                "filename": new.filename,
+                "old_decision_id": old.id.to_string(),
+                "new_decision_id": new.id.to_string(),
+                "old_digest": old_artifact.digest.to_string(),
+                "new_digest": blob.digest().to_string(),
+                "old_key": why.old_key,
+                "new_key": why.new_key,
+                "cause": cause,
+            }),
+        ));
+        for (i, e) in ob.events.iter_mut().enumerate() {
+            e.digest = Some(if i == close_event {
+                old_artifact.digest
+            } else {
+                blob.digest()
+            });
+        }
+        ob.job(render_job(repo.id, Some(&new.package)));
+        ob.job(render_job(repo.id, None));
+        let write = SupersedeWrite {
+            old: old.id,
+            old_revision: old.revision,
+            by,
+            membership,
+            close_event,
+            open_event,
+        };
+        match self.store.supersede_derived(&write, ob, now).await? {
+            SupersedeOutcome::Superseded(d) => {
+                self.changed(true);
+                Ok(d)
+            }
+            SupersedeOutcome::NotDerived => Err(taken()),
+            SupersedeOutcome::SourceNotPublished => Err(Error::new(
+                RegistryCode::LifecycleInvalidTransition,
+                "the source of a derived file is not published",
+            )
+            .with_detail(json!({
+                "source_decision_id": old.derived_from.map(|s| s.to_string()),
+            }))),
+        }
+    }
+
     /// Fails closed every `scanning` decision of `repo` that no required
     /// adapter covers any more (the scanner config changed while it was
     /// waiting; OQ-28, INV-6). Returns how many were quarantined.
@@ -3193,6 +3516,22 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 "the transition is not an admin edge",
             ));
         }
+        // E06 story 6.7: a yank says what the live index offers, and that is
+        // the binary holding the name now. A quarantine (and its clear) is
+        // of the bytes, which dated views still serve.
+        if let Some(by) = d.superseded_by
+            && matches!(t, Transition::Yank | Transition::Unyank)
+        {
+            let mut e = invalid_transition(
+                d.state,
+                t,
+                "the binary was superseded: yank the one that replaced it",
+            );
+            if let Some(detail) = e.detail.as_mut() {
+                detail["superseded_by"] = json!(by.to_string());
+            }
+            return Err(e);
+        }
         if d.revision != revision {
             return Err(Error::new(
                 RegistryCode::ConflictRevision,
@@ -3342,7 +3681,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     }
 
     /// Builds the write, events (decision.* then membership.*) and render
-    /// jobs of one named transition into `ob`.
+    /// jobs of one named transition into `ob`. A superseded decision (E06
+    /// story 6.7) moves without membership: its file name is another
+    /// binary's, and only the gate of dated views reads it. Its write is
+    /// compare-and-set on the revision read, so one that came back meanwhile
+    /// is planned again with its membership.
     #[allow(clippy::too_many_arguments)]
     fn plan(
         &self,
@@ -3409,7 +3752,30 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 }),
             )
         };
+        let superseded = d.superseded_by.is_some();
+        let expected_revision = expected_revision.or(superseded.then_some(d.revision));
         let membership = match t {
+            Transition::Clear | Transition::Quarantine | Transition::Yank | Transition::Unyank
+                if superseded =>
+            {
+                let (ty, payload) = match t {
+                    Transition::Clear => (
+                        ev::DECISION_PUBLISHED,
+                        json!({
+                            "decision_id": id, "from": from, "policy_revision": pol,
+                            "version": d.version, "filename": d.filename,
+                        }),
+                    ),
+                    Transition::Quarantine => (
+                        ev::DECISION_QUARANTINED,
+                        json!({ "decision_id": id, "from": from, "policy_revision": pol }),
+                    ),
+                    Transition::Yank => (ev::DECISION_YANKED, json!({ "decision_id": id })),
+                    _ => (ev::DECISION_UNYANKED, json!({ "decision_id": id })),
+                };
+                ob.event(decision_event(ty, payload));
+                MembershipOp::None
+            }
             Transition::Allow | Transition::Approve | Transition::Clear => {
                 ob.event(decision_event(
                     ev::DECISION_PUBLISHED,
@@ -3614,7 +3980,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// A download from a dated view (AD-17, AD-30): the file's membership
     /// open at `seq` (the index is history), then the same live gate as
     /// [`Self::resolve_download`] on the file's current decision (the
-    /// download gate is live): a file quarantined since is refused.
+    /// download gate is live), or on its own when a rebuild superseded it
+    /// (E06 story 6.7): a file quarantined since is refused.
     pub async fn resolve_download_at(
         &self,
         repo: &Repository,
@@ -3654,7 +4021,10 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             .decision(file.membership.decision_id)
             .await?
             .ok_or_else(not_found)?;
-        if !d.current {
+        // A superseded binary (E06 story 6.7) keeps its own decision: the
+        // name's current one is of other bytes, built with other
+        // dependencies, and its state and hold say nothing about these.
+        if !d.current && d.superseded_by.is_none() {
             // A later decision of the same file (another policy revision)
             // is the one the gate reads.
             let m = &file.membership;
@@ -3732,6 +4102,35 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             basis: d.publish_basis,
         })
     }
+}
+
+/// Why a rebuild takes a built binary's file name over (E06 story 6.7): a
+/// new image digest, a `LinkingTo` dependency's new version, or a
+/// quarantined dependency holding the old binary. A binary that held the
+/// name before and comes back is `returned`, whatever brought it back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupersedeCause {
+    Image,
+    LinkingTo,
+    DependencyHold,
+}
+
+impl SupersedeCause {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::LinkingTo => "linking_to",
+            Self::DependencyHold => "dependency_hold",
+        }
+    }
+}
+
+/// What the audit event of a supersession says of the two builds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Supersession {
+    pub cause: SupersedeCause,
+    pub old_key: String,
+    pub new_key: String,
 }
 
 /// An exemption to grant (api-v1 `grantExemption`).

@@ -102,6 +102,7 @@ not_before = "int?"
 derived_from_decision_id = "text?"
 publish_basis = "text?"
 published_required = "text?"
+superseded_by_decision_id = "text?"
 
 [tables.verdicts]
 id = "text"

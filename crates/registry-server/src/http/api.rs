@@ -248,6 +248,8 @@ pub(super) async fn decision_json(
         // derived file's source decision.
         "publish_basis": d.publish_basis,
         "derived_from": d.derived_from.map(|s| s.to_string()),
+        // E06 story 6.7: the rebuild that holds the binary's file name now.
+        "superseded_by": d.superseded_by.map(|s| s.to_string()),
     });
     // A built binary's provenance (build-job.yaml `Provenance`).
     if d.derived_from.is_some()
