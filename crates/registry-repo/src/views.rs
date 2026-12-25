@@ -78,7 +78,7 @@ fn no_file() -> Error {
 }
 
 /// Where a virtual's root render notes the members that had not synced
-/// ([`Repos::note_unsynced_members`]): no path is served from it.
+/// ([`Repos::unsynced_note`]): no path is served from it.
 const UNSYNCED_KEY: &str = "@members";
 const UNSYNCED_VARIANT: &str = "@unsynced";
 
@@ -770,6 +770,10 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
         }
         for doc in self.store.list_index_docs(repo.id).await? {
+            // Notes beside the root: npm's key is `{package}` alone.
+            if [UNSYNCED_KEY, crate::NOT_RENDERED_KEY].contains(&doc.doc_key.as_str()) {
+                continue;
+            }
             for tpl in &templates {
                 if let Some(p) = crate::types::match_pattern(tpl, &doc.doc_key)
                     .and_then(|mut params| params.remove("package"))
@@ -1564,28 +1568,21 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     /// Before a virtual's root render reads its members: which of them
-    /// never synced, kept beside the root until a render finds none
-    /// ([`Self::root_misses_a_first_sync`]). Stored before the root is, so
-    /// no root is there without it.
-    pub(crate) async fn note_unsynced_members(
-        &self,
-        repo: &Repository,
-        t: &Arc<dyn RepoType>,
-        render: registry_store::Render,
-    ) -> Result<bool> {
+    /// never synced, as a document to store with the root, in one commit
+    /// ([`Self::root_misses_a_first_sync`]). So what is noted is of the root
+    /// that is stored, whatever renders run, fail or are cut off.
+    pub(crate) async fn unsynced_note(&self, repo: &Repository) -> Result<Option<Doc>> {
         let unsynced = self.unsynced_members(repo).await?;
         if unsynced.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let ids: Vec<String> = unsynced.iter().map(|m| m.id.to_string()).collect();
-        let doc = Doc {
+        Ok(Some(Doc {
             key: UNSYNCED_KEY.to_owned(),
             variant: UNSYNCED_VARIANT.to_owned(),
             media_type: "application/json".to_owned(),
             bytes: json!(ids).to_string().into_bytes(),
-        };
-        self.store_docs(repo, t, vec![doc], render).await?;
-        Ok(true)
+        }))
     }
 
     /// Once the root of a render that found every member synced is stored.

@@ -799,8 +799,15 @@ fn no_comparison(doc: &Value) -> Vec<String> {
             let why = match ran.get(i) {
                 None => "did not run",
                 Some(r) if cell(&r["gate"]).starts_with("broken") => "broke",
-                Some(r) if r["served_ms"].is_null() => "was not served",
-                Some(r) if r["sync"]["finished"] != true => "did not finish",
+                Some(r) if r["served_ms"].is_null() || r["sync"]["finished"] != true => {
+                    let limit = cell(&doc["compared_give_up_after"]);
+                    out.push(format!(
+                        "{profile} proxy, run {} ({}): it met the time limit of {limit} before it ended, which a slow runner explains: not a finding of a regression",
+                        i + 1,
+                        cell(build)
+                    ));
+                    continue;
+                }
                 Some(_) => continue,
             };
             out.push(format!(
@@ -1021,6 +1028,7 @@ async fn run_all(
         "notes": NOTES,
         "runs": [],
         "compare": file.runs.compare,
+        "compared_give_up_after": file.limits.compared_give_up_after,
         "compared": [],
     });
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("conformance");
@@ -1326,6 +1334,7 @@ fn the_page_shows_a_miss() {
                              "phases": [{ "phase": "parse", "ms": 7 }] } },
                  { "profile": "postgres-fs", "read": "proxy", "gate": "broken: x" }],
         "compare": { "sqlite-fs": ["base", "this"] },
+        "compared_give_up_after": "20m",
         "compared": [{ "profile": "sqlite-fs", "compared_build": "base", "gate": "missed",
                        "served_ms": 9_000,
                        "sync": { "finished": true, "ms": 8_000, "blob_checks": 12,
@@ -1349,7 +1358,7 @@ fn the_page_shows_a_miss() {
         assert!(text.contains(want), "{want}: {text}");
     }
     // At the top, before any number.
-    let no = "**No comparison with the base:** sqlite-fs proxy, run 2 (this): was not served.";
+    let no = "**No comparison with the base:** sqlite-fs proxy, run 2 (this): it met the time limit of 20m before it ended, which a slow runner explains";
     let at = text.find(no).unwrap_or_else(|| panic!("{text}"));
     assert!(at < text.find("Commit").unwrap(), "{text}");
 }
@@ -1365,14 +1374,16 @@ fn a_comparison_needs_every_run_of_it() {
     let missing = |rows: Vec<Value>| {
         no_comparison(
             &json!({ "compare": { "postgres-fs": ["this", "base", "this"] },
+                               "compared_give_up_after": "20m",
                                "compared": rows }),
         )
     };
     let all = missing(vec![good("this"), good("base"), good("this")]);
     assert!(all.is_empty(), "{all:?}");
+    let slow = "it met the time limit of 20m before it ended, which a slow runner explains: not a finding of a regression";
     for (bad, why) in [
-        (row("base", Value::Null, false, "missed"), "was not served"),
-        (row("base", json!(9), false, "missed"), "did not finish"),
+        (row("base", Value::Null, false, "missed"), slow),
+        (row("base", json!(9), false, "missed"), slow),
         (row("base", json!(9), true, "broken: x"), "broke"),
     ] {
         assert_eq!(

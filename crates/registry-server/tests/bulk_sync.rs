@@ -83,14 +83,19 @@ async fn turn() -> tokio::sync::MutexGuard<'static, ()> {
     turn
 }
 
-/// A registry that serves and runs no job; its config.
-async fn serving(b: Backend) -> (Reg, String) {
-    let dir = tempfile::tempdir().unwrap();
-    let text = common::config_text(b, dir.path()).await.replacen(
+/// The configuration of a registry that serves and runs no job.
+async fn serving_text(b: Backend, dir: &std::path::Path) -> String {
+    common::config_text(b, dir).await.replacen(
         "listen = \"127.0.0.1:0\"",
         "listen = \"127.0.0.1:0\"\nroles = [\"serve\"]",
         1,
-    );
+    )
+}
+
+/// A registry that serves and runs no job; its config.
+async fn serving(b: Backend) -> (Reg, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let text = serving_text(b, dir.path()).await;
     (common::start_text(b, dir, &text).await, text)
 }
 
@@ -760,6 +765,8 @@ async fn a_dead_nodes_turn_ends_with_its_lease() {
 struct Failing {
     cran: registry_eco_r::CranType,
     fails: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether its root fails to render.
+    root_fails: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The threads its packages were rendered on.
     on: std::sync::Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>>,
 }
@@ -847,6 +854,9 @@ mod failing {
             self.cran.render_package(ctx, package, files)
         }
         fn render_root(&self, ctx: &RenderCtx, names: &[String]) -> Result<Vec<Doc>, TypeError> {
+            if self.root_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(TypeError::new("cran.broken", "the root does not render"));
+            }
             self.cran.render_root(ctx, names)
         }
         fn package_doc_keys(&self, package: &str) -> Vec<(String, String)> {
@@ -877,6 +887,7 @@ async fn a_package_that_fails_to_render_is_left_to_its_job() {
         types.replace(std::sync::Arc::new(Failing {
             cran: registry_eco_r::CranType::new(),
             fails: fails.clone(),
+            root_fails: std::sync::Arc::default(),
             on: std::sync::Arc::default(),
         }));
         let dir = tempfile::tempdir().unwrap();
@@ -1135,6 +1146,7 @@ async fn a_package_is_not_rendered_on_a_thread_of_the_runtime() {
     types.replace(std::sync::Arc::new(Failing {
         cran: registry_eco_r::CranType::new(),
         fails: std::sync::Arc::default(),
+        root_fails: std::sync::Arc::default(),
         on: on.clone(),
     }));
     let dir = tempfile::tempdir().unwrap();
@@ -1147,4 +1159,141 @@ async fn a_package_is_not_rendered_on_a_thread_of_the_runtime() {
     assert!(on.len() >= 6, "{on:?}");
     let here = std::thread::current().id();
     assert!(on.iter().all(|t| *t != here), "on the runtime's thread");
+}
+
+/// A virtual over `a`, whose first sync has ended, and `b`, which never
+/// syncs: its root is without `a` until a render that has it is stored, so
+/// no read is answered with that root while a render runs, nor after one
+/// that failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_virtuals_old_root_is_not_served_while_or_after_another_renders() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _turn = turn().await;
+    let up = CranUpstream::start().await;
+    publish(&up, 3);
+    // Of every backend, before any fails the test.
+    let mut partial = Vec::new();
+    for fails in [false, true] {
+        for b in backends() {
+            let case = format!("{b:?}, the render fails: {fails}");
+            let root_fails = std::sync::Arc::new(AtomicBool::new(false));
+            let types = || {
+                let types = registry_server::app::type_registry();
+                types.replace(std::sync::Arc::new(Failing {
+                    cran: registry_eco_r::CranType::new(),
+                    fails: std::sync::Arc::default(),
+                    root_fails: root_fails.clone(),
+                    on: std::sync::Arc::default(),
+                }));
+                types
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let text = serving_text(b, dir.path()).await;
+            let reg = common::start_text_with_types(b, dir, &text, types()).await;
+            // Another node on one store and blob directory (Postgres only).
+            let other = match b {
+                Backend::Sqlite => None,
+                Backend::Postgres => {
+                    let dir = tempfile::tempdir().unwrap();
+                    Some(common::start_text_with_types(b, dir, &text, types()).await)
+                }
+            };
+            let node = other.as_ref().unwrap_or(&reg);
+            let member = |url: &str| {
+                json!({ "upstream": { "url": url }, "allow_unscanned": true,
+                        "first_fetch": { "hold": "1s" } })
+            };
+            let a = repository(&reg, "a", "proxy", "cran", member(&up.url)).await;
+            repository(&reg, "b", "proxy", "cran", member("http://127.0.0.1:9")).await;
+            let members = json!({ "members": ["a", "b"] });
+            let v = repository(&reg, "all", "virtual", "cran", members).await;
+            node.state().repos.sync_index(&a).await.unwrap();
+            let store = reg.state().store.clone();
+            let turn = format!("index.fill:{}", v.id);
+            if fails {
+                root_fails.store(true, Ordering::SeqCst);
+            } else {
+                // The render that the first read starts waits for this.
+                let now = registry_types::time::now_ms();
+                let taken = store.acquire_lease(&turn, "elsewhere", 60_000, now).await;
+                assert!(taken.unwrap().is_some());
+            }
+            let path = format!("/default/all/{INDEX}");
+            for (i, n) in [&reg, node, &reg].into_iter().enumerate() {
+                let r = n.get(&path).await;
+                if r.status == StatusCode::OK {
+                    let body = String::from_utf8_lossy(&r.body).into_owned();
+                    partial.push(format!("{case}, read {i}: {body:?}"));
+                }
+            }
+            if fails {
+                root_fails.store(false, Ordering::SeqCst);
+            } else {
+                let now = registry_types::time::now_ms();
+                store.release_lease(&turn, "elsewhere", now).await.unwrap();
+            }
+            let end = Instant::now() + Duration::from_secs(60);
+            loop {
+                let r = node.get(&path).await;
+                if r.status == StatusCode::OK {
+                    let body = String::from_utf8(r.body).unwrap();
+                    if body.matches("Package: p").count() != 3 {
+                        partial.push(format!("{case}, in the end: {body:?}"));
+                    }
+                    break;
+                }
+                assert!(Instant::now() < end, "{case}: it is rendered in the end");
+            }
+            if let Some(o) = other {
+                o.stop().await;
+            }
+            reg.stop().await;
+        }
+    }
+    up.stop();
+    assert!(partial.is_empty(), "{partial:#?}");
+}
+
+/// npm keeps a package's document under its bare name: a note beside the
+/// root is not taken for a package.
+#[tokio::test]
+async fn a_note_beside_the_root_is_no_package() {
+    use registry_store::LifecycleRepo as _;
+    let _turn = turn().await;
+    for b in backends() {
+        let (reg, _) = serving(b).await;
+        let config = json!({ "allow_unscanned": true });
+        let repo = repository(&reg, "js", "hosted", "npm", config).await;
+        let store = reg.state().store.clone();
+        let now = registry_types::time::now_ms();
+        let render = store.begin_render(now).await.unwrap();
+        let digest = registry_types::Digest::from_bytes([7; 32]);
+        for (key, variant) in [
+            ("@packages", "@not_rendered"),
+            ("@members", "@unsynced"),
+            ("left", "default"),
+        ] {
+            let doc = registry_store::IndexDoc {
+                id: render.doc_id(),
+                repo_id: repo.id,
+                doc_key: key.to_owned(),
+                variant: variant.to_owned(),
+                digest,
+                media_type: "application/json".to_owned(),
+                rendered_seq: render.seq,
+                script_digest: None,
+                updated_at: now,
+            };
+            let blob = registry_store::Blob {
+                digest,
+                size: 2,
+                created_at: now,
+            };
+            store.put_index_doc(&doc, &blob).await.unwrap();
+        }
+        let ob = reg.state().repos.render_all(&repo).await.unwrap();
+        store.write_outbox(ob, now).await.unwrap();
+        assert_eq!(renders(&reg, &repo).await, ["left"], "{b:?}");
+        reg.stop().await;
+    }
 }

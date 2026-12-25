@@ -1978,13 +1978,13 @@ impl<S: Store + Send + Sync> Repos<S> {
         let (render, repo, ctx) = self.begin_render(repo.id).await?;
         let repo = &repo;
         let t = self.repo_type(repo)?;
-        // A virtual's: whether it was read without a member's first sync.
-        let mut without = false;
-        let (docs, derived) = match package {
+        // A virtual's: the members it is read without a first sync of.
+        let mut without = None;
+        let (mut docs, derived) = match package {
             Some(pkg) => return self.render_package_docs(repo, &t, &ctx, pkg, render).await,
             None => {
                 if repo.kind == RepoKind::Virtual {
-                    without = self.note_unsynced_members(repo, &t, render).await?;
+                    without = self.unsynced_note(repo).await?;
                 }
                 let names = self.package_names(repo).await?;
                 let call_names = names.clone();
@@ -2027,9 +2027,15 @@ impl<S: Store + Send + Sync> Repos<S> {
             self.view_renders
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.store_docs(repo, &t, docs, render).await?;
+        let all_synced = without.is_none();
+        if repo.kind == RepoKind::Virtual {
+            docs.extend(without);
+            self.store_docs_at_once(repo, &t, docs, render).await?;
+        } else {
+            self.store_docs(repo, &t, docs, render).await?;
+        }
         self.drop_superseded(repo, &t, &derived, render).await?;
-        if repo.kind == RepoKind::Virtual && !without {
+        if repo.kind == RepoKind::Virtual && all_synced {
             self.forget_unsynced_members(repo, render).await?;
         }
         phases.end("store", &self.blobs);
@@ -2551,32 +2557,56 @@ impl<S: Store + Send + Sync> Repos<S> {
         docs: Vec<types::Doc>,
         render: Render,
     ) -> Result<()> {
-        let script_digest = t.script_digest().map(str::to_owned);
         for doc in docs {
-            let blob = self.blobs.put_doc(Bytes::from(doc.bytes)).await?;
-            let now = self.clock.now();
-            self.store
-                .put_index_doc(
-                    &IndexDoc {
-                        id: render.doc_id(),
-                        repo_id: repo.id,
-                        doc_key: doc.key,
-                        variant: doc.variant,
-                        digest: blob.digest(),
-                        media_type: doc.media_type,
-                        rendered_seq: render.seq,
-                        script_digest: script_digest.clone(),
-                        updated_at: now,
-                    },
-                    &Blob {
-                        digest: blob.digest(),
-                        size: i64::try_from(blob.size()).unwrap_or(i64::MAX),
-                        created_at: now,
-                    },
-                )
-                .await?;
+            let (doc, blob) = self.put_doc_blob(repo, t, doc, render).await?;
+            self.store.put_index_doc(&doc, &blob).await?;
         }
         Ok(())
+    }
+
+    /// [`Self::store_docs`] in one commit, once every blob is there.
+    async fn store_docs_at_once(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        docs: Vec<types::Doc>,
+        render: Render,
+    ) -> Result<()> {
+        let mut rows = Vec::with_capacity(docs.len());
+        for doc in docs {
+            rows.push(self.put_doc_blob(repo, t, doc, render).await?);
+        }
+        Ok(self.store.put_index_docs(&rows).await?)
+    }
+
+    /// Puts the document's bytes in the blob store; its rows.
+    async fn put_doc_blob(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        doc: types::Doc,
+        render: Render,
+    ) -> Result<(IndexDoc, Blob)> {
+        let blob = self.blobs.put_doc(Bytes::from(doc.bytes)).await?;
+        let now = self.clock.now();
+        Ok((
+            IndexDoc {
+                id: render.doc_id(),
+                repo_id: repo.id,
+                doc_key: doc.key,
+                variant: doc.variant,
+                digest: blob.digest(),
+                media_type: doc.media_type,
+                rendered_seq: render.seq,
+                script_digest: t.script_digest().map(str::to_owned),
+                updated_at: now,
+            },
+            Blob {
+                digest: blob.digest(),
+                size: i64::try_from(blob.size()).unwrap_or(i64::MAX),
+                created_at: now,
+            },
+        ))
     }
 
     /// How many aggregate parts root renders read from the blob store,

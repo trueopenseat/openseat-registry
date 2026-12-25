@@ -232,6 +232,18 @@ repositories of a type, taken by the scheduler's housekeeping, and is 0
 when none is left out: alert on anything above. Each package's render job
 retries it, and one that gives up is a dead `index.render` job.
 
+## Virtual repositories and a member's first sync
+
+Once a proxy member's first sync has ended, the index of a virtual
+repository over it is served only with that member. Until the virtual's
+index has been rendered again, a read waits for the longest
+`first_fetch.hold` of its members and is then answered `503
+proxy.first_fetch_pending`. If that render always fails, reads of the
+virtual's index keep failing with its error, where an earlier release
+served the index from before, without the member. The error is on the
+virtual's `index.render` job; taking the member out of the virtual lifts
+it.
+
 ## Limits: npm audit
 
 `npm audit` sends one bulk advisory request per project. `[limits]

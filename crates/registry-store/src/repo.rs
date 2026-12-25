@@ -977,6 +977,12 @@ pub trait IndexDocRepo: Send + Sync {
         doc: &IndexDoc,
         blob: &Blob,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// As [`Self::put_index_doc`] for each of `docs`, in one transaction: a
+    /// reader never finds some of them without the others.
+    fn put_index_docs(
+        &self,
+        docs: &[(IndexDoc, Blob)],
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Removes the doc, unless it is of a render that began later than
     /// `render` (a newer render wins over an older delete).
     fn delete_index_doc(

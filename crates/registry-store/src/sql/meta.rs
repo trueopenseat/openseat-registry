@@ -39,19 +39,35 @@ impl IndexDocRepo for SqlStore {
     }
 
     async fn put_index_doc(&self, doc: &IndexDoc, blob: &Blob) -> StoreResult<()> {
+        self.put_index_docs(&[(doc.clone(), blob.clone())]).await
+    }
+
+    async fn put_index_docs(&self, docs: &[(IndexDoc, Blob)]) -> StoreResult<()> {
+        // Every such transaction locks rows in one order, so that two of
+        // them cannot deadlock.
+        let mut blobs: Vec<&Blob> = docs.iter().map(|(_, b)| b).collect();
+        blobs.sort_by_key(|b| b.digest.to_string());
+        let mut docs: Vec<&IndexDoc> = docs.iter().map(|(d, _)| d).collect();
+        docs.sort_by(|a, b| {
+            let key = |d: &IndexDoc| (d.repo_id, d.doc_key.clone(), d.variant.clone());
+            key(a).cmp(&key(b))
+        });
         let mut tx = self.begin().await?;
-        sqlx::query(
-            "INSERT INTO blobs (digest, size, created_at) VALUES ($1, $2, $3)
+        for blob in blobs {
+            sqlx::query(
+                "INSERT INTO blobs (digest, size, created_at) VALUES ($1, $2, $3)
              ON CONFLICT (digest) DO NOTHING",
-        )
-        .bind(blob.digest.to_string())
-        .bind(blob.size)
-        .bind(blob.created_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_error)?;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO index_docs (id, repo_id, doc_key, variant, digest, media_type,
+            )
+            .bind(blob.digest.to_string())
+            .bind(blob.size)
+            .bind(blob.created_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        }
+        for doc in docs {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO index_docs (id, repo_id, doc_key, variant, digest, media_type,
                 rendered_seq, script_digest, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (repo_id, doc_key, variant) DO UPDATE SET
@@ -63,20 +79,21 @@ impl IndexDocRepo for SqlStore {
                     AND (substr(index_docs.id, 15, 1) <> '8'
                          OR substr(excluded.id, 15, 1) <> '8'
                          OR substr(index_docs.id, 1, 13){bytewise} <= substr(excluded.id, 1, 13)))",
-            bytewise = self.bytewise()
-        )))
-        .bind(doc.id.to_string())
-        .bind(doc.repo_id.to_string())
-        .bind(doc.doc_key.clone())
-        .bind(doc.variant.clone())
-        .bind(doc.digest.to_string())
-        .bind(doc.media_type.clone())
-        .bind(doc.rendered_seq)
-        .bind(doc.script_digest.clone())
-        .bind(doc.updated_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_error)?;
+                bytewise = self.bytewise()
+            )))
+            .bind(doc.id.to_string())
+            .bind(doc.repo_id.to_string())
+            .bind(doc.doc_key.clone())
+            .bind(doc.variant.clone())
+            .bind(doc.digest.to_string())
+            .bind(doc.media_type.clone())
+            .bind(doc.rendered_seq)
+            .bind(doc.script_digest.clone())
+            .bind(doc.updated_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        }
         tx.commit().await.map_err(map_error)?;
         Ok(())
     }
