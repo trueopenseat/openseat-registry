@@ -74,9 +74,10 @@ async fn run_until_built(reg: &Reg, runner: &Runner, packages: &[&str]) {
     }
 }
 
-/// The key recorded for the one build of `package`, if any.
+/// The key recorded for the one build of `package` for R 4.5, if any.
 async fn key(reg: &Reg, package: &str) -> Option<BuildKey> {
-    let jobs = reg.jobs("build").await;
+    let mut jobs = reg.jobs("build").await;
+    jobs.retain(|j| j["payload"]["r_minor"] == "4.5");
     let k = one(&jobs, package)["idempotency_key"].as_str().unwrap();
     reg.state().store.build_key(k).await.unwrap()
 }
