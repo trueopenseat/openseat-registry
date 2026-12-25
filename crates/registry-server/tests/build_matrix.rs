@@ -1462,12 +1462,26 @@ async fn a_scope_run_is_bounded_by_the_builds_it_queues() {
                 let id = id.to_string();
                 1 + sources.iter().position(|(d, _)| *d == id).unwrap()
             });
-            let target = pass.at.as_ref().map(|(t, _)| t.clone());
+            let target = pass.at.as_ref().map(|(_, (t, _))| t.clone());
             (after.unwrap_or(0), target)
         };
         let mut planned: BTreeSet<(String, String)> = BTreeSet::new();
         let (mut at, mut inside, mut most) = ((0, None), false, 0);
         while !pass.complete {
+            if let Some((_, pair)) = pass.at.clone() {
+                // Another source comes next, the one stopped inside being
+                // gone: it is planned from its first target.
+                let gone = registry_types::id::DecisionId::new();
+                let at = Some((gone, pair));
+                job.result = Some(BuildScope { at, ..pass.clone() }.to_json());
+                let ob = state.builds.scope_pass(&job).await.unwrap();
+                let first = SUPPORTED.iter().min().unwrap();
+                let from_the_start = ob
+                    .jobs
+                    .iter()
+                    .any(|j| j.kind == "build" && j.payload["target"] == **first);
+                assert!(from_the_start, "{:?}", pass.at);
+            }
             job.result = Some(pass.to_json());
             let ob = state.builds.scope_pass(&job).await.unwrap();
             pass = BuildScope::of(ob.result.as_ref()).unwrap();

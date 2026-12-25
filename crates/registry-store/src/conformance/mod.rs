@@ -96,6 +96,7 @@ where
     build::build_writes_are_fenced(&open().await).await;
     build::build_waits_release_and_block(&open().await).await;
     build::builds_written_in_sets_end_alike(&open().await).await;
+    build::what_a_plan_reads_is_read_in_sets(&open().await).await;
     build::build_lease_caps_hold(&open().await).await;
     build::build_requests_watches_and_attempts(&open().await).await;
     build::build_waits_end_with_a_dead_dependency(&open().await).await;

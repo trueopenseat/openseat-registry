@@ -473,9 +473,10 @@ pub struct BuildScope {
     pub scope: Vec<String>,
     /// The last source decision planned, while unfinished.
     pub after: Option<DecisionId>,
-    /// The (target, R minor) the source after `after` is planned up to,
-    /// when a run stopped inside it.
-    pub at: Option<(String, String)>,
+    /// The source a run stopped inside, with the (target, R minor) it is
+    /// planned up to. It counts for that source only: by the next run it may
+    /// be gone, or have another before it.
+    pub at: Option<(DecisionId, (String, String))>,
     /// Every published source was planned for `scope` or a wider one.
     pub complete: bool,
 }
@@ -486,7 +487,7 @@ impl BuildScope {
             "generation": self.generation,
             "scope": self.scope,
             "after": self.after.map(|a| a.to_string()),
-            "at": self.at,
+            "at": self.at.as_ref().map(|(d, pair)| (d.to_string(), pair)),
             "complete": self.complete,
         })
     }
@@ -501,7 +502,9 @@ impl BuildScope {
                 .filter_map(|s| s.as_str().map(str::to_owned))
                 .collect(),
             after: r["after"].as_str().and_then(|a| a.parse().ok()),
-            at: serde_json::from_value(r["at"].clone()).unwrap_or_default(),
+            at: serde_json::from_value(r["at"].clone())
+                .ok()
+                .and_then(|(d, pair): (String, _)| Some((d.parse().ok()?, pair))),
             complete: r["complete"].as_bool()?,
         })
     }

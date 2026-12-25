@@ -1524,6 +1524,64 @@ pub async fn plannable_sources_are_paged<S: Store>(s: &S) {
     );
 }
 
+/// Story 6.5: what a plan reads in sets: the files of many versions, with
+/// their states, in one repository; and the recorded builds of many keys.
+pub async fn what_a_plan_reads_is_read_in_sets<S: Store>(s: &S) {
+    use super::{digest, org_and_repo, publish_file, stage_write, step};
+    use crate::model::{MembershipOp, Outbox, StageOutcome};
+    use registry_types::DecisionState;
+    let (_, r) = org_and_repo(s, "in-sets").await;
+    let (_, other) = org_and_repo(s, "in-sets-too").await;
+    publish_file(s, &r, "one", "1.0", Some("one_1.0"), digest(220)).await;
+    publish_file(s, &r, "one", "2.0", Some("one_2.0"), digest(221)).await;
+    publish_file(s, &r, "two", "1.0", Some("two_1.0"), digest(222)).await;
+    publish_file(s, &r, "two", "1.0", Some("bin/two_1.0"), digest(223)).await;
+    publish_file(s, &r, "more", "1.0", Some("more_1.0"), digest(224)).await;
+    publish_file(s, &other, "one", "1.0", Some("other"), digest(225)).await;
+    let w = stage_write(&r, "no", "1.0", digest(226));
+    let StageOutcome::Created(d) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
+        panic!("staged");
+    };
+    let refuse = step(
+        &d,
+        DecisionState::Staged,
+        DecisionState::Rejected,
+        MembershipOp::None,
+    );
+    s.transition(&[refuse], Outbox::new(), T0 + 1)
+        .await
+        .unwrap();
+    let asked = [("one", "1.0"), ("two", "1.0"), ("no", "1.0"), ("none", "1")];
+    let mut got = s.files_of_versions(r.id, &asked).await.unwrap();
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    let published = |f: &str| (f.to_owned(), DecisionState::Published);
+    let refused = (d.filename.clone(), DecisionState::Rejected);
+    let mut want = vec![
+        published("bin/two_1.0"),
+        refused,
+        published("one_1.0"),
+        published("two_1.0"),
+    ];
+    want.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(got, want, "not another version, nor another repository's");
+    assert!(s.files_of_versions(r.id, &[]).await.unwrap().is_empty());
+
+    let j = leased(s, "build:set1").await;
+    let b = key("build:set1", BuildState::Built, Some(91), &j);
+    s.record_build_key(&b, j.fencing, T0).await.unwrap();
+    let j = leased(s, "build:set2").await;
+    let f = key("build:set2", BuildState::Failed, None, &j);
+    s.record_build_key(&f, j.fencing, T0).await.unwrap();
+    // More than one statement names.
+    let many: Vec<String> = (0..1_200).map(|i| format!("build:unset{i}")).collect();
+    let mut asked: Vec<&str> = many.iter().map(String::as_str).collect();
+    asked.insert(0, "build:set1");
+    asked.push("build:set2");
+    let mut got = s.build_keys(&asked).await.unwrap();
+    got.sort_by(|a, b| a.cache_key.cmp(&b.cache_key));
+    assert_eq!(got, [b, f]);
+}
+
 /// Story 6.5: a lease and the cancelling sweep racing for the same builds:
 /// each build goes to one of them, so what a runner was given is never
 /// cancelled under it. The sweep starts once one build is leased, with up
@@ -1896,10 +1954,15 @@ pub async fn a_scope_pass_restarts<S: Store>(s: &S) {
     assert!(row().await.is_none(), "nothing is built here");
 
     s.enter_build_scope(&scope, None, T0 + 1).await.unwrap();
-    // While it waits, in the middle of the sources.
+    // While it waits, in the middle of the sources, and of one source.
     let cursor = registry_types::id::DecisionId::new();
     let j = lease(2).await;
-    complete(&j, is(1, Some(cursor), false), "build:p1", 2).await;
+    let inside = BuildScope {
+        at: Some((cursor, ("rhel-8-arm64".into(), "4.5".into()))),
+        ..is(1, Some(cursor), false)
+    };
+    complete(&j, inside.clone(), "build:p1", 2).await;
+    assert_eq!(pass().await, (JobState::Queued, inside), "kept");
     restart(3).await;
     assert_eq!(pass().await, (JobState::Queued, is(2, None, false)));
     // While its last run is in flight: its page and its end are dropped.

@@ -2659,7 +2659,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             ob.result = job.result.clone();
             return Ok(ob);
         };
-        if pass.after.is_none() {
+        if pass.after.is_none() && pass.at.is_none() {
             tracing::info!(
                 builds = pass.scope.len(),
                 event = "build.scope_grew",
@@ -2683,8 +2683,8 @@ impl<S: Store + Send + Sync> Builds<S> {
                 continue;
             };
             let mut wants = self.wants(&repo, &a).await?;
-            if let Some(at) = at.take() {
-                wants.retain(|pair, _| *pair > at);
+            if let Some((_, done)) = at.take_if(|(source, _)| source == id) {
+                wants.retain(|pair, _| *pair > done);
             }
             let mut how = Planning {
                 floor: Some(priority::BUILD_BACKLOG),
@@ -2697,10 +2697,10 @@ impl<S: Store + Send + Sync> Builds<S> {
                     ob.drop_repeats();
                     // Shared by two closures it is written once.
                     asked = ob.jobs.iter().filter(|j| j.kind == kind::BUILD).count();
-                    if how.stopped.is_some() {
+                    if let Some(done) = how.stopped {
                         // The next run goes on inside this source.
                         handled -= 1;
-                        at = how.stopped;
+                        at = Some((*id, done));
                         break;
                     }
                 }
@@ -2718,7 +2718,7 @@ impl<S: Store + Send + Sync> Builds<S> {
         // Inside the first source of the page the cursor stays before it.
         let after = page[..handled].last().copied().or(pass.after);
         pass.after = after.filter(|_| more);
-        pass.at = at;
+        pass.at = at.filter(|_| more);
         if !pass.complete {
             ob.job(registry_store::kinds::build_scope_job());
         }
