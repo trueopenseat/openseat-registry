@@ -472,10 +472,11 @@ async fn a_judgement_that_never_holds_ends_unpublished() {
         let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let n = tries.clone();
         let lc = w.hooked(Box::new(move || {
-            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let n = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let state = state.clone();
             Some(Box::pin(async move {
-                let v = verdict(digest, "osv", "clean", None);
+                let mut v = verdict(digest, "osv", "clean", None);
+                v.db_epoch = format!("e{n}");
                 state.lifecycle().record_verdict(None, v).await.unwrap();
             }))
         }));

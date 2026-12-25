@@ -1975,6 +1975,7 @@ async fn known_bytes_answers_as_publish_derived_judges() {
             }
         }
     }
+}
 
 /// E06 story 6.5 (ruling F481): an unyank writes what the `publish_jobs`
 /// hook gives for the decision as published, in its own commit; a yank and

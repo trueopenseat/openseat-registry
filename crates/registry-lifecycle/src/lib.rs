@@ -3029,8 +3029,9 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// ([`Self::known_bytes`]), along the outcome × state table (AD-65):
     /// malicious ones end `quarantined`, denied ones `rejected`, and a
     /// finding to review or a policy that cannot decide holds them, all in
-    /// this one commit. It is made only while the verdicts, exemptions and
-    /// policy are those it was judged by; else it is judged again.
+    /// this one commit. It is made only while what it was judged by
+    /// (`registry_store::Judged`) is unchanged; else it is judged again, a
+    /// bounded number of times, and then left `staged`.
     pub async fn publish_derived(&self, repo: &Repository, d: &Decision) -> Result<Decision> {
         let source = d.derived_from.ok_or_else(|| {
             invalid_transition(d.state, Transition::Allow, "the decision is not derived")
@@ -3121,8 +3122,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         .last()
                         .ok_or_else(|| StoreError::NotFound.into());
                 }
-                // A verdict, an exemption or the policy changed since:
-                // judged again. Or the
+                // What it was judged by changed since: judged again. Or the
                 // decision moved on: the caller reads it.
                 Err(StoreError::Conflict) => {
                     let now = self.store.decision(d.id).await?;
