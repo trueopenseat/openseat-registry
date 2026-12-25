@@ -9,7 +9,8 @@
 # installed DESCRIPTION's `Built:` line is the binary's: R did not build
 # it again) and `library()` loads it. A binary that installed as served but
 # does not load because the clean system lacks a runtime library it links
-# (a system requirement the build installed) is reported apart, as
+# (a system requirement of the package or of a dependency, which the build
+# installed) is reported apart, as
 # `needs_system_library`: what a user of a binary repository installs too.
 #
 # Usage:
