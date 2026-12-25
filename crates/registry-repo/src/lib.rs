@@ -1847,7 +1847,9 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// package and one for the root, so each renders, retries and fails on
     /// its own (a repository of any size, within each job's timeout; one
     /// bad package holds no other back and keeps its earlier docs). Stored
-    /// artifacts are not validated again.
+    /// artifacts are not validated again. Of a type whose root lists its
+    /// packages' parts, the packages that never had documents are left to
+    /// the root's render, which holds none back either.
     pub async fn render_all(&self, repo: &Repository) -> Result<Outbox> {
         let mut ob = Outbox::new();
         let t = self.repo_type(repo)?;

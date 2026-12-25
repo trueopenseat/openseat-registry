@@ -904,7 +904,7 @@ async fn a_first_sync_renders_again_what_was_rendered_before_it() {
         let dir = tempfile::tempdir().unwrap();
         let text = common::config_text(b, dir.path()).await;
         let reg = common::start_text(b, dir, &text).await;
-        let first = proxy(&reg, "first", "cran", &old.url).await;
+        proxy(&reg, "first", "cran", &old.url).await;
         // Its member after `first`, which it shows alone for now.
         let last = proxy(&reg, "last", "cran", &new.url).await;
         let members = json!({ "members": ["first", "last"] });
@@ -925,24 +925,31 @@ async fn a_first_sync_renders_again_what_was_rendered_before_it() {
         versions("all", &shown).await;
         reg.settle().await;
         // `first` moves to the other upstream: never synced again.
-        let row = reg
-            .state()
-            .store
-            .repository(first.id)
-            .await
-            .unwrap()
-            .unwrap();
-        let r = reg
-            .send_patch(
-                "/api/v1/orgs/default/repos/first",
-                json!({ "revision": row.revision, "config":
-                        { "upstream": { "url": new.url }, "allow_unscanned": true } }),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let moved = async |name: &str, url: &str| {
+            let state = reg.state();
+            let org = state.store.org_by_name("default").await.unwrap().unwrap();
+            let row = state.store.repository_by_name(org.id, name).await;
+            let r = reg
+                .send_patch(
+                    &format!("/api/v1/orgs/default/repos/{name}"),
+                    json!({ "revision": row.unwrap().unwrap().revision, "config":
+                            { "upstream": { "url": url }, "allow_unscanned": true } }),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        };
+        moved("first", &new.url).await;
         versions("first", &[("aa", "2.0"), ("cc", "2.0")]).await;
         versions("all", &[("aa", "2.0"), ("cc", "2.0")]).await;
         assert_eq!(with_part(&reg, &last).await.len(), 2);
+        // A member that never listed anything, before the one shown.
+        proxy(&reg, "fresh", "cran", "http://127.0.0.1:9").await;
+        let members = json!({ "members": ["fresh", "last"] });
+        repository(&reg, "mix", "virtual", "cran", members).await;
+        versions("mix", &[("aa", "2.0"), ("cc", "2.0")]).await;
+        moved("fresh", &old.url).await;
+        versions("fresh", &[("aa", "1.0"), ("bb", "1.0")]).await;
+        versions("mix", &shown).await;
         reg.stop().await;
         old.stop();
         new.stop();
