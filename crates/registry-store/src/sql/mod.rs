@@ -998,7 +998,7 @@ mod tests {
             }
         }
         let chosen = [
-            ("build.rs", 8),
+            ("build.rs", 10),
             ("imports.rs", 1),
             ("jobs.rs", 1),
             ("lifecycle.rs", 14),
