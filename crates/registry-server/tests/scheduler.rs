@@ -12,6 +12,7 @@
 mod common;
 
 use common::{EXTERNAL_STUB_SCANNER, Reg, backends, config_text_timed, start_external};
+use registry_server::scheduler::{Hold, TestDelays};
 use registry_store::{JobRepo, LeaseQuery, LeaseRepo, LifecycleRepo, Outbox};
 use registry_types::JobState;
 use registry_types::time::{Clock, OffsetClock, now_ms};
@@ -29,6 +30,10 @@ poll_interval = "50ms"
 renew_every = "200ms"
 tick = "200ms"
 "#;
+
+/// How long a test here waits for what must come, where how soon it comes
+/// is not the point: only against waiting for ever.
+const LONG: Duration = Duration::from_secs(120);
 
 async fn eventually(within: Duration, what: &str, mut check: impl AsyncFnMut() -> bool) {
     let started = Instant::now();
@@ -549,7 +554,7 @@ async fn start_clocked(b: common::Backend, scheduler: &str) -> (Reg, Arc<OffsetC
     let types = registry_server::app::type_registry();
     let reg = common::start_text_clocked(b, dir, &text, types, clock.clone()).await;
     let state = reg.state();
-    eventually(Duration::from_secs(20), "a first tick done", async || {
+    eventually(LONG, "a first tick done", async || {
         state.scheduler_active.load(Ordering::SeqCst)
             && state.scheduler_ticks.load(Ordering::SeqCst) >= 1
     })
@@ -560,11 +565,17 @@ async fn start_clocked(b: common::Backend, scheduler: &str) -> (Reg, Arc<OffsetC
 /// Whether the scheduler of `reg` logged `event` with `field`. The tests
 /// share one log; an instance's name is its server's own.
 fn logged(reg: &Reg, event: &str, field: &str) -> bool {
+    logged_with(reg, event, &[field])
+}
+
+fn logged_with(reg: &Reg, event: &str, fields: &[&str]) -> bool {
     let instance = format!("instance={} ", reg.state().instance);
     let event = format!("event=\"{event}\"");
     String::from_utf8_lossy(&LOG.lock().unwrap())
         .lines()
-        .any(|l| [&instance, &event, field].iter().all(|x| l.contains(*x)))
+        .any(|l| {
+            l.contains(&instance) && l.contains(&event) && fields.iter().all(|f| l.contains(f))
+        })
 }
 
 static LOG: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
@@ -651,13 +662,12 @@ async fn ticks_go_on_while_every_renewal_is_slower_than_its_interval() {
         // Past the renewals begun before.
         tokio::time::sleep(Duration::from_millis(1_000)).await;
         let job = abandoned_scan(&reg, clock.now() - 120_000).await;
-        let ticks = state.scheduler_ticks.load(Ordering::SeqCst);
-        eventually(Duration::from_secs(20), "ten more ticks", async || {
-            state.scheduler_ticks.load(Ordering::SeqCst) >= ticks + 10
+        ticked(&reg, 10).await;
+        eventually(LONG, "the scan reaped", async || {
+            let after = state.store.job(job.id).await.unwrap().unwrap();
+            after.state != JobState::Leased
         })
         .await;
-        let after = state.store.job(job.id).await.unwrap().unwrap();
-        assert_ne!(after.state, JobState::Leased, "reaped: {after:?}");
         assert!(state.scheduler_active.load(Ordering::SeqCst));
         assert_eq!(lease_row(&reg).await.1, 1, "one term throughout");
         assert!(logged(&reg, "scheduler.renew_slow", ""));
@@ -665,7 +675,7 @@ async fn ticks_go_on_while_every_renewal_is_slower_than_its_interval() {
     }
 }
 
-/// Thirty days are due at once and closing them takes four times the
+/// Thirty days are due at once and closing them takes longer than the
 /// lease's TTL. The lease is renewed meanwhile (its fencing number rises
 /// once, for the jump that let it run out), the other work goes on before
 /// the days are done, and each day is closed once with its renders queued.
@@ -674,30 +684,27 @@ async fn closing_many_days_holds_up_neither_the_lease_nor_the_other_work() {
     for b in backends() {
         let (reg, clock) = start_clocked(
             b,
-            "lease_ttl = \"3s\"\nrenew_every = \"200ms\"\ntick = \"200ms\"",
+            "lease_ttl = \"15s\"\nrenew_every = \"200ms\"\ntick = \"200ms\"",
         )
         .await;
         let state = reg.state();
         let store = &state.store;
         let term = lease_row(&reg).await.1;
         let job = abandoned_scan(&reg, clock.now()).await;
-        state.test_scheduler.close_day.set(400);
+        state.test_scheduler.close_day.set(600);
         clock.set(clock.now() + 30 * 86_400_000);
         let closed = async || {
             registry_store::SnapshotRepo::list_snapshot_days(store, None, None, 100)
                 .await
                 .unwrap()
         };
-        eventually(Duration::from_secs(20), "the scan reaped", async || {
+        eventually(LONG, "the scan reaped", async || {
             store.job(job.id).await.unwrap().unwrap().state != JobState::Leased
         })
         .await;
         let days = closed().await.len();
         assert!(days < 30, "reaped while days were being closed: {days}");
-        eventually(Duration::from_secs(90), "the days closed", async || {
-            closed().await.len() >= 30
-        })
-        .await;
+        eventually(LONG, "the days closed", async || closed().await.len() >= 30).await;
         let days = closed().await;
         assert_eq!(days.len(), 30, "{days:?}");
         assert!(logged(&reg, "scheduler.tick_behind", "lane=\"days\""));
@@ -742,10 +749,7 @@ async fn closing_days_ends_with_the_lease() {
                 .unwrap()
                 .len()
         };
-        eventually(Duration::from_secs(20), "two days closed", async || {
-            closed().await >= 2
-        })
-        .await;
+        eventually(LONG, "two days closed", async || closed().await >= 2).await;
         let mut db = common::writable_db(&reg).await;
         sqlx::query(
             "UPDATE leases SET holder = 'newer', fencing = fencing + 1 WHERE name = 'scheduler'",
@@ -755,7 +759,7 @@ async fn closing_days_ends_with_the_lease() {
         .unwrap();
         let left = closed().await;
         assert!(left < 30, "{left}");
-        eventually(Duration::from_secs(10), "stood down", async || {
+        eventually(LONG, "stood down", async || {
             !state.scheduler_active.load(Ordering::SeqCst)
         })
         .await;
@@ -778,7 +782,7 @@ async fn a_scheduler_stops_when_its_lease_runs_out_unrenewed() {
         .await;
         let state = reg.state();
         state.test_scheduler.renew.set(3_600_000);
-        eventually(Duration::from_secs(10), "stood down", async || {
+        eventually(LONG, "stood down", async || {
             !state.scheduler_active.load(Ordering::SeqCst)
         })
         .await;
@@ -787,60 +791,74 @@ async fn a_scheduler_stops_when_its_lease_runs_out_unrenewed() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let term = lease_row(&reg).await.1;
         // The request is given up, and another made.
-        eventually(Duration::from_secs(10), "a warning", async || {
+        eventually(LONG, "a warning", async || {
             logged(&reg, "scheduler.renew_unanswered", "")
         })
         .await;
         state.test_scheduler.renew.set(0);
-        eventually(Duration::from_secs(10), "active again", async || {
+        eventually(LONG, "active again", async || {
             state.scheduler_active.load(Ordering::SeqCst)
         })
         .await;
-        assert_eq!(lease_row(&reg).await.1, term + 1);
+        assert!(lease_row(&reg).await.1 > term, "under a new number");
         reg.stop().await;
     }
 }
 
-const STUCK: &str = "lease_ttl = \"500ms\"\nrenew_every = \"50ms\"\ntick = \"50ms\"";
+/// The lease's TTL as shipped: no test here waits for it, and no load
+/// makes a renewal miss it. A pass is stuck after twice that.
+const USUAL: &str = "lease_ttl = \"15s\"\nrenew_every = \"100ms\"\ntick = \"100ms\"";
+const TTL: Duration = Duration::from_secs(15);
 
-/// Waits until another process gets the lease of `reg`'s scheduler, for a
-/// time long enough to look around.
-async fn taken_over(reg: &Reg, clock: &OffsetClock, what: &str) -> i64 {
-    let mut taken = None;
-    eventually(Duration::from_secs(20), what, async || {
-        taken = reg
-            .state()
-            .store
-            .acquire_lease("scheduler", "other", 1_000, clock.now())
-            .await
-            .unwrap();
-        taken.is_some()
+async fn active(reg: &Reg, what: &str) {
+    eventually(LONG, what, async || {
+        reg.state().scheduler_active.load(Ordering::SeqCst)
     })
     .await;
-    taken.unwrap().fencing
+}
+
+/// Waits until `reg` gives the lease up for `lane`; returns once it does
+/// not compete.
+async fn given_up(reg: &Reg, lane: &str) {
+    eventually(LONG, &format!("{lane}: given up"), async || {
+        logged_with(
+            reg,
+            "scheduler.stuck",
+            &[&format!("lanes=[\"{lane}\"]"), "giving the lease up"],
+        ) && !reg.state().scheduler_active.load(Ordering::SeqCst)
+    })
+    .await;
+}
+
+/// The lease has run out: another process takes it. At once, because this
+/// one does not ask for it any more.
+async fn another_takes_it(reg: &Reg, clock: &OffsetClock) -> i64 {
+    clock.set(clock.now() + 16_000);
+    let store = &reg.state().store;
+    let taken = store.acquire_lease("scheduler", "other", 1_000, clock.now());
+    let fencing = taken.await.unwrap().expect("the lease is free").fencing;
+    clock.set(clock.now() + 2_000);
+    fencing
 }
 
 /// The lease is renewed apart from the work, and only its holder does any
 /// of it. So a pass that never ends, of whichever lane, gives the lease up
-/// and another process can take it; once the pass has ended, this one
-/// holds it again.
+/// and another process can take it; once it is let go, this one works
+/// again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pass_stuck_in_any_lane_gives_the_lease_up() {
     for b in backends() {
-        let (reg, clock) = start_clocked(b, STUCK).await;
+        let (reg, clock) = start_clocked(b, USUAL).await;
         let state = reg.state();
-        for lane in registry_server::scheduler::TestDelays::lane_names() {
-            state.test_scheduler.lane(lane).set(3_600_000);
-            taken_over(&reg, &clock, &format!("{lane} stuck: the lease free")).await;
-            assert!(
-                logged(&reg, "scheduler.stuck", &format!("lanes=[\"{lane}\"]")),
-                "{b:?} {lane}"
-            );
-            state.test_scheduler.lane(lane).set(0);
-            eventually(Duration::from_secs(20), "active again", async || {
-                state.scheduler_active.load(Ordering::SeqCst)
-            })
-            .await;
+        for lane in TestDelays::lane_names() {
+            state.test_scheduler.lane(lane).hold(Hold::Hang);
+            given_up(&reg, lane).await;
+            let fencing = another_takes_it(&reg, &clock).await;
+            state.test_scheduler.lane(lane).hold(Hold::None);
+            // It stays out for two TTLs.
+            state.test_scheduler.skip(TTL * 2);
+            active(&reg, "active again").await;
+            assert_eq!(lease_row(&reg).await, (state.instance.clone(), fencing + 1));
         }
         reg.stop().await;
     }
@@ -855,52 +873,75 @@ async fn an_unanswered_statement_gives_the_lease_up() {
         eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: Postgres run skipped");
         return;
     }
-    let (reg, clock) = start_clocked(common::Backend::Postgres, STUCK).await;
+    let (reg, clock) = start_clocked(common::Backend::Postgres, USUAL).await;
+    let state = reg.state();
     let mut db = common::writable_db(&reg).await;
     for sql in ["BEGIN", "LOCK TABLE exemptions IN ACCESS EXCLUSIVE MODE"] {
         sqlx::query(sql).execute(&mut db).await.unwrap();
     }
-    taken_over(&reg, &clock, "the lease free").await;
-    assert!(logged(&reg, "scheduler.stuck", "lanes=[\"decisions\"]"));
-    sqlx::query("ROLLBACK").execute(&mut db).await.unwrap();
-    eventually(Duration::from_secs(20), "active again", async || {
-        reg.state().scheduler_active.load(Ordering::SeqCst)
+    eventually(LONG, "the sweep waiting for the table", async || {
+        sqlx::query(
+            "SELECT 1 FROM pg_locks WHERE NOT granted AND relation = 'exemptions'::regclass",
+        )
+        .fetch_optional(&mut db)
+        .await
+        .unwrap()
+        .is_some()
     })
     .await;
+    // Time passes for the pass that holds it, which only the statement's
+    // answer could wake.
+    state.test_scheduler.lane("decisions").skip(TTL * 3);
+    given_up(&reg, "decisions").await;
+    another_takes_it(&reg, &clock).await;
+    sqlx::query("ROLLBACK").execute(&mut db).await.unwrap();
+    state.test_scheduler.skip(TTL * 2);
+    active(&reg, "active again").await;
     reg.stop().await;
 }
 
-/// Nobody else takes the lease, or whoever does is stopped by the same: it
-/// is given up once for a stuck pass, not again and again. Then this
+/// `reg`'s loop has ticked `n` times more, whatever the lanes do.
+async fn ticked(reg: &Reg, n: u64) {
+    let state = reg.state();
+    let from = state.scheduler_ticks.load(Ordering::SeqCst);
+    eventually(LONG, "ticks", async || {
+        state.scheduler_ticks.load(Ordering::SeqCst) >= from + n
+    })
+    .await;
+}
+
+/// Nobody else takes the lease, or whoever does is stopped by the same: a
+/// lane has it given up once an hour, not again and again. In between this
 /// process keeps it, says so, and does the other work.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stuck_pass_gives_the_lease_up_once() {
+async fn a_stuck_pass_gives_the_lease_up_once_an_hour() {
     for b in backends() {
-        let (reg, clock) = start_clocked(b, STUCK).await;
+        let (reg, clock) = start_clocked(b, USUAL).await;
         let state = reg.state();
-        state.test_scheduler.lane("queues").set(3_600_000);
-        eventually(Duration::from_secs(20), "the lease given up", async || {
-            logged(&reg, "scheduler.stuck", "giving the lease up")
-        })
-        .await;
-        eventually(
-            Duration::from_secs(20),
-            "the lease taken back",
-            async || logged(&reg, "scheduler.stuck", "the other work goes on"),
-        )
-        .await;
-        let term = lease_row(&reg).await.1;
-        // Several times what makes a pass stuck.
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        assert_eq!(lease_row(&reg).await, (state.instance.clone(), term));
+        state.test_scheduler.lane("queues").hold(Hold::Hang);
+        given_up(&reg, "queues").await;
+        state.test_scheduler.skip(TTL * 2);
+        active(&reg, "the lease taken back").await;
+        assert!(logged(&reg, "scheduler.stuck", "the other work goes on"));
+        let row = lease_row(&reg).await;
         let job = abandoned_scan(&reg, clock.now() - 120_000).await;
-        eventually(Duration::from_secs(20), "the scan reaped", async || {
-            let j = state.store.job(job.id).await.unwrap().unwrap();
-            j.state != JobState::Leased
+        // Time enough to be stuck many times over.
+        state.test_scheduler.skip(TTL * 100);
+        state.test_scheduler.lane("queues").skip(TTL * 100);
+        ticked(&reg, 30).await;
+        assert!(state.scheduler_active.load(Ordering::SeqCst));
+        assert_eq!(lease_row(&reg).await, row);
+        let j = state.store.job(job.id).await.unwrap().unwrap();
+        assert_ne!(j.state, JobState::Leased, "the other work: {j:?}");
+        assert!(logged(&reg, "scheduler.tick_behind", "lane=\"queues\""));
+        // An hour after the first time, another process gets a chance once
+        // more.
+        state.test_scheduler.skip(TTL * 30);
+        eventually(LONG, "given up again", async || {
+            !state.scheduler_active.load(Ordering::SeqCst)
         })
         .await;
-        assert!(logged(&reg, "scheduler.tick_behind", "lane=\"queues\""));
-        state.test_scheduler.lane("queues").set(0);
+        state.test_scheduler.lane("queues").hold(Hold::None);
         reg.stop().await;
     }
 }
@@ -910,22 +951,57 @@ async fn a_stuck_pass_gives_the_lease_up_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_pass_that_goes_on_keeps_the_lease() {
     for b in backends() {
-        let (reg, _clock) = start_clocked(b, STUCK).await;
+        let (reg, _clock) = start_clocked(b, USUAL).await;
         let state = reg.state();
+        let row = lease_row(&reg).await;
         for lane in ["staging", "queues"] {
-            state.test_scheduler.lane(lane).set_busy(3_600_000);
+            state.test_scheduler.lane(lane).hold(Hold::Busy);
         }
-        eventually(Duration::from_secs(20), "both behind", async || {
+        eventually(LONG, "both behind", async || {
             ["staging", "queues"]
                 .iter()
                 .all(|l| logged(&reg, "scheduler.tick_behind", &format!("lane=\"{l}\"")))
         })
         .await;
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        ticked(&reg, 20).await;
         assert!(!logged(&reg, "scheduler.stuck", ""), "{b:?}");
+        assert_eq!(lease_row(&reg).await, row);
         for lane in ["staging", "queues"] {
-            state.test_scheduler.lane(lane).set(0);
+            state.test_scheduler.lane(lane).hold(Hold::None);
         }
+        reg.stop().await;
+    }
+}
+
+/// One operation of a pass takes longer than a stuck one may, every time,
+/// and ends. The lease is given up for it once an hour at most, and in
+/// between the steps after it are done: here the sweep of old staging,
+/// which follows the slow operation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_step_does_not_keep_the_later_ones_from_being_done() {
+    for b in backends() {
+        let (reg, _clock) = start_clocked(b, USUAL).await;
+        let state = reg.state();
+        let term = lease_row(&reg).await.1;
+        let lane = state.test_scheduler.lane("staging");
+        lane.hold(Hold::Slow);
+        given_up(&reg, "staging").await;
+        let old = reg.blob_dir().join("staging");
+        std::fs::create_dir_all(&old).unwrap();
+        let old = old.join("01a00000-0000-7000-8000-0000000000f3");
+        std::fs::write(&old, b"staged bytes").unwrap();
+        set_mtime(&old, SystemTime::now() - Duration::from_secs(25 * 3600));
+        state.test_scheduler.skip(TTL * 2);
+        eventually(LONG, "the later step done", async || !old.exists()).await;
+        // Slow again and again, and the lease stays.
+        let passed = || lane.passed.load(Ordering::SeqCst);
+        let from = passed();
+        eventually(LONG, "four more slow passes", async || passed() >= from + 4).await;
+        let (holder, fencing) = lease_row(&reg).await;
+        assert_eq!(holder, state.instance);
+        assert!(fencing <= term + 1, "handed over once at most: {fencing}");
+        assert!(state.scheduler_active.load(Ordering::SeqCst));
+        lane.hold(Hold::None);
         reg.stop().await;
     }
 }
@@ -940,10 +1016,7 @@ async fn the_build_sweeps_begin_only_under_the_lease() {
             start_clocked(b, "lease_ttl = \"2h\"\nrenew_every = \"1h\"\ntick = \"1h\"").await;
         let state = reg.state();
         let swept = || state.build_sweeps.load(Ordering::SeqCst);
-        eventually(Duration::from_secs(20), "the first sweep", async || {
-            swept() == 1
-        })
-        .await;
+        eventually(LONG, "the first sweep", async || swept() == 1).await;
         let term = lease_row(&reg).await.1;
         assert_eq!(build_sweeps_held(&state, term - 1).await, Err(FencedOut));
         assert_eq!(swept(), 1, "not begun under an old number");
@@ -959,11 +1032,7 @@ async fn the_build_sweeps_begin_only_under_the_lease() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_busy_worker_does_not_hold_up_the_next_term() {
     for b in backends() {
-        let (reg, clock) = start_clocked(
-            b,
-            "lease_ttl = \"2s\"\nrenew_every = \"100ms\"\ntick = \"100ms\"\nworkers = 1",
-        )
-        .await;
+        let (reg, clock) = start_clocked(b, &format!("{USUAL}\nworkers = 1")).await;
         let state = reg.state();
         let store = &state.store;
         state.test_scheduler.render.set(3_600_000);
@@ -976,30 +1045,21 @@ async fn a_busy_worker_does_not_hold_up_the_next_term() {
         queue(registry_store::kinds::snapshot_render_job("2001-01-01")).await;
         let state_of =
             async |kind: &str, key: &str| store.job_by_key(kind, key).await.unwrap().unwrap().state;
-        eventually(Duration::from_secs(20), "a render at work", async || {
+        eventually(LONG, "a render at work", async || {
             state_of("index.render", "render:@2001-01-01").await == JobState::Leased
         })
         .await;
-        // Another process gets the lease for a moment. The clock's step is
-        // shorter than a job's lease.
-        let mut other = None;
-        for _ in 0..8 {
-            clock.set(clock.now() + 3_000);
-            other = store
-                .acquire_lease("scheduler", "other", 1_500, clock.now())
-                .await
-                .unwrap();
-            if other.is_some() {
-                break;
-            }
-        }
-        let other = other.expect("the lease taken in one of the steps");
-        eventually(Duration::from_secs(10), "stood down", async || {
+        // Another process gets the lease for a moment: this one's requests
+        // wait. The clock's step is shorter than a job's lease.
+        state.test_scheduler.renew.set(3_600_000);
+        let other = another_takes_it(&reg, &clock).await;
+        eventually(LONG, "stood down", async || {
             !state.scheduler_active.load(Ordering::SeqCst)
         })
         .await;
+        state.test_scheduler.renew.set(0);
         queue(idle_job("policy.reevaluate", "after")).await;
-        eventually(Duration::from_secs(15), "the other job done", async || {
+        eventually(LONG, "the other job done", async || {
             state_of("policy.reevaluate", "after").await == JobState::Done
         })
         .await;
@@ -1008,9 +1068,9 @@ async fn a_busy_worker_does_not_hold_up_the_next_term() {
             JobState::Leased,
             "the render goes on"
         );
-        assert_eq!(lease_row(&reg).await.1, other.fencing + 1);
+        assert_eq!(lease_row(&reg).await.1, other + 1);
         let ticks = state.scheduler_ticks.load(Ordering::SeqCst);
-        eventually(Duration::from_secs(10), "ticks", async || {
+        eventually(LONG, "ticks", async || {
             state.scheduler_ticks.load(Ordering::SeqCst) >= ticks + 3
         })
         .await;

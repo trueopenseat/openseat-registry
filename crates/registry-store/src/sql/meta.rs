@@ -307,7 +307,9 @@ impl LeaseRepo for SqlStore {
         // One statement decides (Hub `leases.rs`): it inserts a free lease,
         // renews the holder's own, takes over an expired one, and changes
         // nothing while another holder's lease is valid. The fencing number
-        // rises only when the lease passes to a holder.
+        // rises only when the lease passes to a holder. A renewal never
+        // moves the expiry backwards: one given up by its caller can still
+        // be carried out after the next one (story 1.4, review of PR #45).
         let row = sqlx::query(
             "INSERT INTO leases (id, created_at, updated_at, revision, name, holder, fencing,
                 expires_at)
@@ -317,11 +319,13 @@ impl LeaseRepo for SqlStore {
                                AND leases.expires_at > $2
                           THEN leases.fencing ELSE leases.fencing + 1 END,
                 holder = excluded.holder,
-                expires_at = excluded.expires_at,
+                expires_at = CASE WHEN leases.holder = excluded.holder
+                                  AND leases.expires_at > excluded.expires_at
+                             THEN leases.expires_at ELSE excluded.expires_at END,
                 updated_at = $2,
                 revision = leases.revision + 1
              WHERE leases.holder = excluded.holder OR leases.expires_at <= $2
-             RETURNING fencing",
+             RETURNING fencing, expires_at",
         )
         .bind(RowId::new().to_string())
         .bind(now)
@@ -336,7 +340,7 @@ impl LeaseRepo for SqlStore {
                 name: name.to_owned(),
                 holder: holder.to_owned(),
                 fencing: get(&r, "fencing")?,
-                expires_at,
+                expires_at: get(&r, "expires_at")?,
             })
         })
         .transpose()

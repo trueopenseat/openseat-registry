@@ -16,6 +16,8 @@ use registry_types::event::kind;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(feature = "test-fixtures")]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -218,19 +220,25 @@ const HOUSEKEEPING_EVERY: u64 = 6;
 
 const SHUTTING_DOWN: &str = "shutting down";
 
-/// Test fixture: how long parts of the scheduler wait before they go on, in
-/// ms (a slow store, or one that does not answer).
+/// Test fixture: how parts of the scheduler are held up, and how much time
+/// passes for them meanwhile. A test says so instead of waiting for it, so
+/// that it does not depend on the machine's speed.
 #[cfg(feature = "test-fixtures")]
 #[derive(Default)]
 pub struct TestDelays {
     /// Each request for the lease, after its time was taken.
     pub renew: TestDelay,
-    /// Each pass of a lane, by its place in [`LANES`].
-    lanes: [TestDelay; LANES.len()],
     /// Each snapshot day closed.
     pub close_day: TestDelay,
     /// Each render job.
     pub render: TestDelay,
+    /// Each pass of a lane, by its place in [`LANES`].
+    lanes: [TestLane; LANES.len()],
+    /// How far the time by which the scheduler gives the lease up and takes
+    /// it back runs ahead, in ms.
+    ahead: AtomicU64,
+    /// How often the loop has looked for stuck passes.
+    looked: watch::Sender<u64>,
 }
 
 #[cfg(feature = "test-fixtures")]
@@ -240,51 +248,105 @@ impl TestDelays {
         LANES.iter().map(|(l, _)| l.name()).collect()
     }
 
-    /// The delay of the passes of the lane `name`.
-    pub fn lane(&self, name: &str) -> &TestDelay {
+    pub fn lane(&self, name: &str) -> &TestLane {
         let i = LANES.iter().position(|(l, _)| l.name() == name);
         &self.lanes[i.expect("a lane")]
     }
-}
 
-/// How long to wait, in ms, and whether in many small steps.
-#[cfg(feature = "test-fixtures")]
-pub struct TestDelay(watch::Sender<(u64, bool)>);
-
-#[cfg(feature = "test-fixtures")]
-impl Default for TestDelay {
-    fn default() -> Self {
-        Self(watch::channel((0, false)).0)
+    /// Moves the time of [`Scheduler::now`] forward.
+    pub fn skip(&self, d: Duration) {
+        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        self.ahead.fetch_add(ms, Ordering::SeqCst);
     }
 }
+
+/// How long to wait, in ms.
+#[cfg(feature = "test-fixtures")]
+#[derive(Default)]
+pub struct TestDelay(AtomicU64);
 
 #[cfg(feature = "test-fixtures")]
 impl TestDelay {
-    /// One operation that takes `ms`, as a statement the store does not
-    /// answer. Lowering it lets go what waits already.
+    /// Lowering it lets go what waits already.
     pub fn set(&self, ms: u64) {
-        self.0.send_replace((ms, false));
-    }
-
-    /// As [`TestDelay::set`], in steps of 5 ms: much work, all of it going
-    /// on.
-    pub fn set_busy(&self, ms: u64) {
-        self.0.send_replace((ms, true));
+        self.0.store(ms, Ordering::SeqCst);
     }
 
     async fn wait(&self) {
         let from = Instant::now();
-        let mut set = self.0.subscribe();
-        loop {
-            let (ms, busy) = *set.borrow_and_update();
-            let until = from + Duration::from_millis(ms);
-            if Instant::now() >= until {
-                return;
-            }
-            let step = Instant::now() + Duration::from_millis(5);
-            let next = if busy { step.min(until) } else { until };
-            let _ = tokio::time::timeout_at(next, set.changed()).await;
+        while from.elapsed() < Duration::from_millis(self.0.load(Ordering::SeqCst)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+}
+
+/// How the passes of a lane begin.
+#[cfg(feature = "test-fixtures")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hold {
+    #[default]
+    None,
+    /// With an operation that does not end, for longer than a pass may get
+    /// nowhere.
+    Hang,
+    /// With one that takes longer than that and ends once it was noticed.
+    Slow,
+    /// With many, each a third of it.
+    Busy,
+}
+
+#[cfg(feature = "test-fixtures")]
+#[derive(Default)]
+pub struct TestLane {
+    hold: watch::Sender<Hold>,
+    /// How far the lane's time runs ahead, in ms.
+    ahead: Arc<AtomicU64>,
+    /// Passes that got past what held them.
+    pub passed: AtomicU64,
+}
+
+#[cfg(feature = "test-fixtures")]
+impl TestLane {
+    /// `Hold::None` lets go what is held.
+    pub fn hold(&self, h: Hold) {
+        self.hold.send_replace(h);
+    }
+
+    /// Time passes for the lane alone: for a pass that something real holds.
+    pub fn skip(&self, d: Duration) {
+        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        self.ahead.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    async fn wait(&self, limit: Duration, looked: &watch::Sender<u64>) {
+        let mut hold = self.hold.subscribe();
+        let first = *hold.borrow_and_update();
+        match first {
+            Hold::None => {}
+            Hold::Hang => {
+                self.skip(limit * 2);
+                let _ = hold.changed().await;
+            }
+            Hold::Slow => {
+                self.skip(limit * 2);
+                // The look under way may have missed it, the next does not.
+                // Waited for by another task: this one, woken in between,
+                // would be getting somewhere.
+                let mut looked = looked.subscribe();
+                let seen = *looked.borrow() + 2;
+                let _ = tokio::spawn(async move {
+                    let _ = looked.wait_for(|n| *n >= seen).await;
+                })
+                .await;
+            }
+            Hold::Busy => {
+                while *hold.borrow() == Hold::Busy {
+                    self.skip(limit / 3);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+        self.passed.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -400,11 +462,14 @@ struct Scheduler {
     /// Story 6.3 review F426: the build sweeps' pass in flight.
     build_sweep: Option<JoinHandle<bool>>,
     build_watch: Watch,
-    /// Turned off while this process yields: the lease then runs out and
-    /// another can take over.
+    /// When each lane, and last the build sweeps, made this process give
+    /// the lease up.
+    gave_up: [Option<Instant>; LANES.len() + 1],
+    /// Turned off while this process stays out of the election: the lease
+    /// then runs out and another can take over.
     compete: watch::Sender<bool>,
-    /// When it competes again after it yielded.
-    back_at: Option<Instant>,
+    /// Until when it stays out.
+    out_until: Option<Instant>,
     /// The fencing numbers lanes found refused.
     fenced: mpsc::UnboundedSender<i64>,
 }
@@ -428,8 +493,9 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
         workers: Workers::default(),
         build_sweep: None,
         build_watch: Watch::default(),
+        gave_up: [None; LANES.len() + 1],
         compete,
-        back_at: None,
+        out_until: None,
         fenced,
     };
     let mut tick = tokio::time::interval(cfg.tick.0);
@@ -500,17 +566,13 @@ impl Scheduler {
                 handles,
             };
         }
-        let still_stuck: Vec<&str> = self
-            .passes()
-            .filter(|(_, w)| w.yielded)
-            .map(|(n, _)| n)
-            .collect();
-        if !still_stuck.is_empty() {
+        let stuck = self.stuck();
+        if !stuck.is_empty() {
             tracing::error!(
                 instance = %state.instance,
-                lanes = ?still_stuck,
+                lanes = ?stuck,
                 event = "scheduler.stuck",
-                "this process has the scheduler lease again with work that got nowhere before: no other took it, or the same stops them all; the other work goes on"
+                "this process has the scheduler lease again with work that still gets nowhere; the other work goes on"
             );
         }
         // Replacing a term ends it: its passes write under the old number.
@@ -542,23 +604,39 @@ impl Scheduler {
         self.state.scheduler_active.store(false, Ordering::SeqCst);
     }
 
-    /// The passes in flight, by lane.
-    fn passes(&self) -> impl Iterator<Item = (&'static str, &Watch)> {
-        let lanes = LANES.iter().zip(&self.lanes).filter_map(|((lane, _), r)| {
+    /// The time by which this process gives the lease up and comes back.
+    fn now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(feature = "test-fixtures")]
+        let now =
+            now + Duration::from_millis(self.state.test_scheduler.ahead.load(Ordering::SeqCst));
+        now
+    }
+
+    /// The name and the watch of each lane's pass in flight, by place in
+    /// `gave_up`.
+    fn passes(&self) -> impl Iterator<Item = (usize, &'static str, &Watch)> {
+        let lanes = LANES.iter().zip(&self.lanes).enumerate();
+        let lanes = lanes.filter_map(|(i, ((lane, _), r))| {
             let p = r.pass.as_ref().filter(|p| !p.handle.is_finished())?;
-            Some((lane.name(), &p.watch))
+            Some((i, lane.name(), &p.watch))
         });
-        let build = self
-            .build_sweep
-            .as_ref()
-            .filter(|h| !h.is_finished())
-            .map(|_| ("build", &self.build_watch));
-        lanes.chain(build)
+        let build = self.build_sweep.as_ref().filter(|h| !h.is_finished());
+        lanes.chain(build.map(|_| (LANES.len(), "build", &self.build_watch)))
+    }
+
+    /// The lanes whose pass gets nowhere now.
+    fn stuck(&self) -> Vec<&'static str> {
+        let limit = stuck_after(&self.state.config.scheduler);
+        let stuck = self.passes().filter(|(_, _, w)| w.idle() > limit);
+        stuck.map(|(_, name, _)| name).collect()
     }
 
     /// One tick: starts a pass of every lane that is due and not running.
     fn tick(&mut self) {
         self.yield_when_stuck();
+        #[cfg(feature = "test-fixtures")]
+        self.state.test_scheduler.looked.send_modify(|n| *n += 1);
         let Some(term) = &mut self.term else { return };
         term.ticks += 1;
         let sweeps = term.ticks % HOUSEKEEPING_EVERY == 1;
@@ -577,7 +655,7 @@ impl Scheduler {
                 );
                 continue;
             }
-            let watch = Watch::default();
+            let watch = Watch::of(&self.state, *lane);
             let pass = Pass {
                 fencing: term.fencing,
                 term: Some(term.over.subscribe()),
@@ -620,51 +698,48 @@ impl Scheduler {
     /// The election renews the lease whatever the passes do, so one that
     /// never ends would keep its work undone for ever: only the holder does
     /// any of it. When a pass gets nowhere for [`stuck_after`], this process
-    /// yields: it stops competing for twice the lease's TTL, in which the
-    /// lease runs out and another process can take it.
+    /// stands down and stays out of the election for twice the lease's TTL,
+    /// in which the lease runs out and another process can take it.
     ///
-    /// It yields once for a pass. When it gets the lease back while that
-    /// pass is still stuck, no other process took it, or each that did got
-    /// stuck too: passing it on again would help nobody, so it keeps the
-    /// lease and the other lanes' work goes on. So a cause every process
-    /// meets passes the lease round once, not without end.
-    ///
-    /// The pass is not cut short: work that is only very slow still ends.
+    /// One lane makes it do so once in [`GIVE_UP_AGAIN`] at most. In
+    /// between it keeps the lease whatever that lane does: work that is
+    /// slow but ends gets through all its steps, and a cause that stops
+    /// every process passes the lease round no more often than that. The
+    /// pass itself is never cut short.
     fn yield_when_stuck(&mut self) {
-        let now = Instant::now();
-        if let Some(at) = self.back_at {
-            if now >= at || self.passes().all(|(_, w)| !w.yielded) {
-                self.back_at = None;
-                self.compete.send_replace(true);
-                tracing::info!(instance = %self.state.instance, "competing for the scheduler lease again");
-            }
+        let now = self.now();
+        if self.out_until.is_some_and(|t| now >= t) {
+            self.out_until = None;
+            self.compete.send_replace(true);
+        }
+        if self.term.is_none() {
             return;
         }
-        let after = stuck_after(&self.state.config.scheduler);
-        let stuck: Vec<&str> = self
+        let limit = stuck_after(&self.state.config.scheduler);
+        let again = limit.saturating_mul(GIVE_UP_AGAIN);
+        let due: Vec<(usize, &str)> = self
             .passes()
-            .filter(|(_, w)| !w.yielded && w.idle() > after)
-            .map(|(name, _)| name)
+            .filter(|(i, _, w)| {
+                w.idle() > limit && self.gave_up[*i].is_none_or(|at| now >= at + again)
+            })
+            .map(|(i, name, _)| (i, name))
             .collect();
-        if self.term.is_none() || stuck.is_empty() {
+        if due.is_empty() {
             return;
         }
+        for (i, _) in &due {
+            self.gave_up[*i] = Some(now);
+        }
+        let out = self.state.config.scheduler.lease_ttl.0.saturating_mul(2);
         tracing::error!(
             instance = %self.state.instance,
-            lanes = ?stuck,
-            stuck_after_ms = after.as_millis(),
+            lanes = ?due.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
+            stuck_after_ms = limit.as_millis(),
+            out_ms = out.as_millis(),
             event = "scheduler.stuck",
             "the scheduler's work got nowhere; giving the lease up so that another process can take over"
         );
-        for ((lane, _), r) in LANES.iter().zip(&mut self.lanes) {
-            if let Some(p) = r.pass.as_mut().filter(|_| stuck.contains(&lane.name())) {
-                p.watch.yielded = true;
-            }
-        }
-        if stuck.contains(&"build") {
-            self.build_watch.yielded = true;
-        }
-        self.back_at = Some(now + self.state.config.scheduler.lease_ttl.0.saturating_mul(2));
+        self.out_until = Some(now + out);
         self.compete.send_replace(false);
         self.stand_down("its work is stuck");
     }
@@ -710,9 +785,14 @@ impl Scheduler {
 /// store): each that ends starts the time anew ([`Watch`]). So a staging
 /// sweep of any size or a long list of proxies goes on, and only a single
 /// statement that takes a minute, or one that is never answered, counts.
+///
+/// [`GIVE_UP_AGAIN`] times it, an hour by default, is how long one lane
+/// makes this process give the lease up only once.
 fn stuck_after(cfg: &crate::config::SchedulerCfg) -> Duration {
     (cfg.tick.0.saturating_mul(6)).max(cfg.lease_ttl.0.saturating_mul(2))
 }
+
+const GIVE_UP_AGAIN: u32 = 60;
 
 /// Counts a tick once every pass it started has ended.
 struct TickDone(Arc<AppState>);
@@ -740,42 +820,68 @@ struct RunningPass {
 /// waiting for an answer that does not come is not polled at all.
 struct Watch {
     last: Arc<std::sync::Mutex<Instant>>,
-    /// This process gave the lease up for this pass already.
-    yielded: bool,
+    /// Test fixture: how far the pass's time runs ahead, in ms.
+    #[cfg(feature = "test-fixtures")]
+    ahead: Arc<AtomicU64>,
 }
 
 impl Default for Watch {
     fn default() -> Self {
         Self {
             last: Arc::new(std::sync::Mutex::new(Instant::now())),
-            yielded: false,
+            #[cfg(feature = "test-fixtures")]
+            ahead: Default::default(),
         }
     }
 }
 
 impl Watch {
+    /// The watch of a pass of `lane` about to begin.
+    fn of(state: &AppState, lane: Lane) -> Self {
+        let watch = Self::default();
+        #[cfg(feature = "test-fixtures")]
+        let watch = Self {
+            ahead: state.test_scheduler.lane(lane.name()).ahead.clone(),
+            ..watch
+        };
+        #[cfg(not(feature = "test-fixtures"))]
+        let _ = (state, lane);
+        watch.moved();
+        watch
+    }
+
+    fn now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(feature = "test-fixtures")]
+        let now = now + Duration::from_millis(self.ahead.load(Ordering::SeqCst));
+        now
+    }
+
+    fn moved(&self) {
+        *self.last.lock().unwrap_or_else(|p| p.into_inner()) = self.now();
+    }
+
     /// `pass`, watched.
     fn over<F: Future<Output = ()> + Send + 'static>(
         &self,
         pass: F,
     ) -> impl Future<Output = ()> + Send + 'static {
-        let last = self.last.clone();
+        let watch = Self {
+            last: self.last.clone(),
+            #[cfg(feature = "test-fixtures")]
+            ahead: self.ahead.clone(),
+        };
         let mut pass = Box::pin(pass);
         std::future::poll_fn(move |cx| {
-            let moved = || *last.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
-            moved();
-            let polled = pass.as_mut().poll(cx);
-            moved();
-            polled
+            watch.moved();
+            pass.as_mut().poll(cx)
         })
     }
 
     /// How long nothing has happened.
     fn idle(&self) -> Duration {
-        self.last
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .elapsed()
+        let last = *self.last.lock().unwrap_or_else(|p| p.into_inner());
+        self.now().saturating_duration_since(last)
     }
 }
 
@@ -879,7 +985,11 @@ impl Lane {
 
     async fn run(self, state: &AppState, pass: &Pass) -> std::result::Result<(), Stop> {
         #[cfg(feature = "test-fixtures")]
-        state.test_scheduler.lane(self.name()).wait().await;
+        {
+            let limit = stuck_after(&state.config.scheduler);
+            let t = &state.test_scheduler;
+            t.lane(self.name()).wait(limit, &t.looked).await;
+        }
         match self {
             Lane::Reap => return reap(state, pass).await,
             Lane::Days => return close_days(state, pass).await,
