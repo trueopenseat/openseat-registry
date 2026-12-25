@@ -847,7 +847,10 @@ async fn a_lost_replan_after_a_retry_is_planned_by_the_next_sweep() {
 
 /// Story 6.3 review (B5): a build dead for infrastructure on an R minor
 /// (or image) no longer configured is not queued again (no runner would
-/// lease it); configured again, it is.
+/// lease it); configured again, it is. Since story 6.5 the `build.scope`
+/// pass also queues it once when its minor comes back, so the scheduled
+/// retry is shown on its next death, with that pass over (code review 6.5
+/// V1).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dead_build_no_longer_configured_is_not_retried() {
     let _serial = SERIAL.lock().await;
@@ -883,8 +886,45 @@ async fn a_dead_build_no_longer_configured_is_not_retried() {
                 common::build::build_section(&["4.5"], retry)
             ))
             .await;
-        let jobs = wait_builds(&reg, 30, |j| one(j, "flakydep")["state"] == "queued").await;
-        assert_eq!(one(&jobs, "flakydep")["attempts"], 0);
+        // Story 6.5: 4.4, configured in between, has a build of its own:
+        // exactly one job for each minor.
+        let r45 = |jobs: &[Value]| -> Value {
+            let mut of: Vec<&Value> = jobs
+                .iter()
+                .filter(|j| j["payload"]["source"]["package"] == "flakydep")
+                .collect();
+            of.sort_by_key(|j| j["payload"]["r_minor"].to_string());
+            let minors: Vec<&Value> = of.iter().map(|j| &j["payload"]["r_minor"]).collect();
+            assert_eq!(minors, ["4.4", "4.5"], "{jobs:#?}");
+            of[1].clone()
+        };
+        let jobs = wait_builds(&reg, 30, |j| r45(j)["state"] == "queued").await;
+        assert_eq!(r45(&jobs)["attempts"], 0);
+        quiet(&reg).await;
+        let key = r45(&jobs)["idempotency_key"].clone();
+        let retries = async || {
+            let state = reg.state();
+            let all = registry_store::BuildRepo::build_subjects(&state.store, None);
+            let all = all.await.unwrap();
+            all.iter().find(|s| key == s.cache_key).unwrap().retries
+        };
+        let before = retries().await;
+        // Dead again on the minor configured now: only the retry sweep
+        // queues it from here.
+        let (runner, _w2) = sched::runner(&reg, &bad, &["4.5"]).await;
+        let until = Instant::now() + Duration::from_secs(60);
+        while retries().await == before {
+            assert!(Instant::now() < until, "never retried: {before} retries");
+            // Fails what is queued; a dead build waits for the sweep.
+            if r45(&reg.jobs("build").await)["state"] != "dead" {
+                runner.run_once("1s").await.unwrap();
+            } else {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        let scope = reg.jobs("build.scope").await;
+        assert!(scope.iter().all(|j| j["state"] == "done"), "{scope:#?}");
+        drop(runner);
         reg.stop().await;
     }
 }
@@ -1129,13 +1169,16 @@ async fn a_lost_lease_is_an_infrastructure_failure_and_its_refusal_names_why() {
         let all = failures(&reg, "").await;
         assert_eq!(find(&all, "vanishing")["class"], "infrastructure");
         // A job that finished meanwhile (here: called off) refuses its
-        // holder's heartbeat as `ended`.
+        // holder's heartbeat as `ended`, also when an earlier attempt's
+        // lease ran out.
         publish(&reg, "internal-r", "ending", "1.0", "").await;
         wait_builds(&reg, 60, |j| of(j, "ending").len() == 1).await;
         quiet(&reg).await;
         let until = Instant::now() + Duration::from_secs(30);
         let held = loop {
-            if let Some(j) = lease(&reg, "1s").await.into_iter().next() {
+            if let Some(j) = lease(&reg, "1s").await.into_iter().next()
+                && j["fencing"] == 2
+            {
                 break j;
             }
             assert!(Instant::now() < until, "{:#?}", reg.jobs("build").await);
@@ -1154,7 +1197,7 @@ async fn a_lost_lease_is_an_infrastructure_failure_and_its_refusal_names_why() {
         wait_gauge(
             openseat_telemetry::names::BUILD_INFRASTRUCTURE_ATTEMPTS,
             &[("target", TARGET), ("reason", "lease_lost")],
-            3.0,
+            4.0,
         )
         .await;
         reg.stop().await;
