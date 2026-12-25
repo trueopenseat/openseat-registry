@@ -186,6 +186,10 @@ impl Host for RegistryHost {
                         "repo_type() takes keyword arguments only".to_owned(),
                     ));
                 }
+                #[cfg(feature = "test-fixtures")]
+                if let Some(name) = kwargs.get("name").and_then(Json::as_str) {
+                    crate::stall::here(name);
+                }
                 // From here on the script's own api decides what it lacks
                 // (until now the newest's did): N−1 keeps what N removed.
                 if let Some(api) = kwargs

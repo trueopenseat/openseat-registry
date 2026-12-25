@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, Instant};
 
 /// The longest script the admin API takes.
 pub const MAX_SCRIPT: usize = 1 << 20;
@@ -131,6 +132,70 @@ fn load_named(
     }
     check_family(types, name, t.family())?;
     Ok(t)
+}
+
+/// The wall clock of a bundled script's load, and how long a start waits
+/// for a place to load it in: only against a start that would hang for
+/// ever.
+const BUNDLED_LOAD_WAIT: Duration = Duration::from_secs(60);
+
+/// The limits of a bundled script: the shipped ones, but for the wall clock
+/// of its load. That one bounds a script nobody has tried yet. This
+/// release's own were loaded by its tests, and what they do is bounded by
+/// the counted limits (steps, heap), which do not depend on the machine; a
+/// load that takes long can only mean a machine that is slow to run it. The
+/// operator can change neither, so it is no reason to refuse the start.
+fn bundled_limits() -> ExtLimits {
+    let mut l = ExtLimits::default();
+    l.load.wall = BUNDLED_LOAD_WAIT;
+    l
+}
+
+/// Loads a script compiled into this binary, waiting for a place in the
+/// pool. Never for a script from the configuration or the admin API.
+fn load_bundled(
+    pool: &Pool,
+    native: &BTreeSet<String>,
+    types: &TypeRegistry,
+    b: &registry_eco_agent::Bundled,
+    apis: Apis,
+) -> Result<StarlarkType, Error> {
+    let give_up = Instant::now() + BUNDLED_LOAD_WAIT;
+    loop {
+        let limits = bundled_limits();
+        let e = match load_named(
+            pool,
+            native,
+            types,
+            b.name,
+            b.file_name,
+            b.text,
+            limits,
+            apis,
+        ) {
+            Ok(t) => return Ok(t),
+            Err(e) => e,
+        };
+        match e.fault {
+            // Nothing ran: no thread was free, or the machine did not
+            // start one.
+            Some(RegistryCode::RequestBusy) if Instant::now() < give_up => {
+                tracing::warn!(repo_type = %b.name, error = %e, "waiting to load a bundled Starlark repository type");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            _ => return Err(bundled_error(b.name, e)),
+        }
+    }
+}
+
+/// Why a bundled script does not load. A limit that depends on the machine
+/// keeps its own code: the configuration is not at fault.
+fn bundled_error(name: &str, e: registry_ext::LoadError) -> Error {
+    let what = format!("bundled repository type {name}");
+    match e.fault {
+        Some(code) => Error::new(code, format!("{what}: {}", e.message)),
+        None => config_error(&what, e.message),
+    }
 }
 
 /// Story 10.3: a format (a type declaring `family`) belongs to a family
@@ -251,17 +316,7 @@ impl Extensions {
             if self.config_types.contains(b.name) {
                 continue;
             }
-            let t = load_named(
-                &self.pool,
-                &self.native,
-                types,
-                b.name,
-                b.file_name,
-                b.text,
-                ExtLimits::default(),
-                self.apis,
-            )
-            .map_err(|e| config_error(&format!("bundled repository type {}", b.name), e.message))?;
+            let t = load_bundled(&self.pool, &self.native, types, b, self.apis)?;
             tracing::debug!(repo_type = %b.name, script_digest = %t.digest(), "loaded a bundled Starlark repository type");
             let t: Arc<dyn RepoType> = Arc::new(t);
             types.replace(t.clone());
@@ -1012,6 +1067,34 @@ mod tests {
             assert!(check_family(&types, name, None).is_ok());
         }
         assert!(check_family(&types, "example-agent", Some("agent-plugin")).is_ok());
+    }
+
+    /// A bundled script has the limits of any other, but for the wall
+    /// clock of its load.
+    #[test]
+    fn a_bundled_script_is_spared_only_the_wall_clock_of_its_load() {
+        let mut l = bundled_limits();
+        assert_eq!(l.load.wall, BUNDLED_LOAD_WAIT);
+        l.load.wall = ExtLimits::default().load.wall;
+        assert_eq!(l, ExtLimits::default());
+    }
+
+    /// The machine's fault is not reported as the configuration's.
+    #[test]
+    fn a_bundled_script_the_machine_did_not_load_is_no_config_error() {
+        let failed = |fault| {
+            let message = "why".to_owned();
+            let e = registry_ext::LoadError {
+                message,
+                fault,
+                api_unsupported: None,
+            };
+            bundled_error("agent-plugin", e)
+        };
+        for code in [RegistryCode::ExtLimitExceeded, RegistryCode::RequestBusy] {
+            assert_eq!(failed(Some(code)).code.as_str(), code.as_str());
+        }
+        assert_eq!(failed(None).code.as_str(), "config.invalid");
     }
 
     fn script(text: &str) -> DecideScript {
