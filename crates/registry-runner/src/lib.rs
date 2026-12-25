@@ -16,6 +16,7 @@ pub mod config;
 pub mod engine;
 #[cfg(feature = "test-fixtures")]
 pub mod fake;
+pub mod said;
 pub mod target;
 
 use config::RunnerConfig;
@@ -1251,15 +1252,23 @@ fn sysreqs_image(
         keep: true,
         mounts: Vec::new(),
         workdir: "/".into(),
-        // None: it would be committed with the layer (see `script`).
+        // None: it would be committed with the layer (see `script`). The
+        // host's proxy settings, which podman passes on its own, are what
+        // `commit` blanks.
         env: Vec::new(),
         argv: vec!["sh".into(), "-c".into(), manager.script(&list)],
         timeout: j.left(),
-        log: log.clone(),
+        // Not the build log, which is sent to the registry: what the
+        // package manager says may quote a mirror's or a proxy's
+        // credentials, and only its cleaned text goes there.
+        log: j.dir.join("sysreqs.log"),
         limits: j.limits,
         watch_dir: None,
     };
     let outcome = engine.run(&spec, j.cancel);
+    let manager = said::clean_end(&spec.log, 4 << 20);
+    append(&log, &format!("{}\n", manager.trim_end()));
+    let manager_said = || said::end_of(&manager, 20, 2048);
     let labels = [(SYSREQS_LABEL, p.image_digest.as_str())];
     let result = match outcome {
         Ok(o) if o.success() => j
@@ -1279,7 +1288,7 @@ fn sysreqs_image(
         // builds: this end uploads no log.
         Ok(o) if o.exit == Some(SYSREQS_BROKEN) => Err(Infra::Job(format!(
             "the system requirements {list} do not install together: {}",
-            manager_said(&log)
+            manager_said()
         ))),
         Ok(o) => Err(Infra::Host(format!(
             "installing the system requirements {list} failed (exit {:?}{}): {}",
@@ -1289,7 +1298,7 @@ fn sysreqs_image(
             } else {
                 ""
             },
-            manager_said(&log)
+            manager_said()
         ))),
         Err(e) => Err(e.into()),
     };
@@ -1307,30 +1316,6 @@ fn sysreqs_image(
         }
         (r, _) => r,
     }
-}
-
-/// The end of what the package manager wrote: at most 20 lines and 2 KiB,
-/// without the credentials a mirror's URL may carry.
-fn manager_said(log: &Path) -> String {
-    let text = engine::tail(log, 2048);
-    let mut lines: Vec<&str> = text.lines().rev().take(20).collect();
-    lines.reverse();
-    let mut out = String::new();
-    let text = lines.join("\n");
-    let mut rest = text.as_str();
-    while let Some(i) = rest.find("://") {
-        let (head, tail) = rest.split_at(i + 3);
-        out.push_str(head);
-        let host = tail
-            .find(|c: char| c == '/' || c.is_whitespace())
-            .unwrap_or(tail.len());
-        rest = match tail[..host].rfind('@') {
-            Some(at) => &tail[at + 1..],
-            None => tail,
-        };
-    }
-    out.push_str(rest);
-    out
 }
 
 /// Where a system-requirements image records when, and what, it installed.
@@ -1777,6 +1762,9 @@ mod tests {
             // Review E1: an environment given to this container would be
             // committed with the layer and reach the offline build.
             assert_eq!(install.env, [], "{install:#?}");
+            // Its raw output may quote credentials: never into the build log,
+            // which is uploaded.
+            assert!(install.log.ends_with("sysreqs.log"), "{install:#?}");
             assert_eq!(failed, engine.commits() == 0);
             assert!(install.network && install.mounts.is_empty());
             let script = install.argv.join(" ");
@@ -1908,21 +1896,6 @@ mod tests {
         let (stub, said) = run_all(&engine, &[], 3, 1).await;
         assert_eq!(said.len(), 1, "{said:#?}");
         assert_eq!(stub.leases.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn what_the_package_manager_said_is_bounded_and_holds_no_password() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("log");
-        let mut text = "noise\n".repeat(5000);
-        text.push_str("Error: https://user:pw@mirror.example/a/x@y failed, ftp://h/b\n");
-        std::fs::write(&log, text).unwrap();
-        let said = manager_said(&log);
-        assert!(
-            said.ends_with("Error: https://mirror.example/a/x@y failed, ftp://h/b"),
-            "{said}"
-        );
-        assert!(said.len() <= 2048 && said.lines().count() == 20);
     }
 
     /// Review E1: a layer made before the recipe changed is never used

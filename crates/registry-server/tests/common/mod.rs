@@ -17,6 +17,7 @@ pub mod npm_clients;
 pub mod osv;
 pub mod pypi;
 pub mod replica;
+pub mod sample;
 pub mod sched;
 pub mod upstream;
 

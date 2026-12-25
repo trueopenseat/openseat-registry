@@ -124,21 +124,22 @@ mapfile -t picks < <(jq -r --arg t "$target" --arg m "$minor" \
    | .install_sample[] | "\(.package) \(.version) \(.repository)"' "$report" | head -n "$sample")
 repos_of() { echo "$registry/${repo:-$1}/bin/linux/$target/$minor"; }
 
-# What the repository says of one sampled binary, read page by page: a
-# first line `built` or `imported` (nothing when its published files do not
-# hold it), then the system packages recorded with its build, one per line.
-# A record of a build without its list of packages is an error.
-packages_of() { # packages_of <org/repo> <package> <version>
+# What the repository says of one sampled binary, read page by page: a JSON
+# object a line, {kind: built|imported, digest, packages}, for each published
+# file of it (nothing when there is none; both kinds may be there, and one is
+# served). A record of a build without its list of packages is an error.
+records_of() { # records_of <org/repo> <package> <version>
   local cursor="" page url
   while :; do
     url="$registry/api/v1/orgs/${1%%/*}/repos/${1#*/}/files?package=$2&state=published&limit=500"
     page="$(curl -fsS -H "Authorization: Bearer $OSR_TOKEN" "$url${cursor:+&cursor=$cursor}")" || return 1
-    jq -r --arg b "$target/$minor/$2_$3.tar.gz" --arg i "$target/$minor/imported/$2_$3.tar.gz" '
+    jq -c --arg b "$target/$minor/$2_$3.tar.gz" --arg i "$target/$minor/imported/$2_$3.tar.gz" '
       .items[]
+      | .artifact.digest as $d
       | if .artifact.filename == $b then
-          "built", (.provenance.sysreqs.packages
-            | if type == "array" then .[] else error("no list of system packages") end)
-        elif .artifact.filename == $i then "imported"
+          {kind: "built", digest: $d, packages: (.provenance.sysreqs.packages
+            | if type == "array" then . else error("no list of system packages") end)}
+        elif .artifact.filename == $i then {kind: "imported", digest: $d, packages: []}
         else empty end' <<<"$page" || return 1
     cursor="$(jq -r '.next_cursor // ""' <<<"$page")"
     [ -n "$cursor" ] || return 0
@@ -197,9 +198,17 @@ for p in "${picks[@]}"; do
     line="$(Rscript -e "$check" "$repos" "$pkg" "$ver" 2>/dev/null | tail -n 1 || true)"
   elif [ "$sysreqs" = 1 ]; then
     kind="" names=""
-    if said="$(packages_of "${repo:-$from}" "$pkg" "$ver")"; then
-      kind="${said%%$'\n'*}"
-      [ "$said" = "$kind" ] || names="${said#*$'\n'}"
+    if record="$(records_of "${repo:-$from}" "$pkg" "$ver")"; then
+      if [[ "$record" == *$'\n'* ]]; then
+        # A built and an imported one: the record is the served file's.
+        digest="$(curl -fsS "$repos/src/contrib/${pkg}_$ver.tar.gz" | sha256sum | cut -d ' ' -f 1)" || digest=""
+        record="$(jq -c --arg d "sha256:$digest" 'select(.digest == $d)' <<<"$record" | head -n 1)"
+        [ -n "$record" ] || kind=unreadable
+      fi
+      if [ -n "$record" ]; then
+        kind="$(jq -r .kind <<<"$record")"
+        names="$(jq -r '.packages[]' <<<"$record")"
+      fi
     else
       kind=unreadable
     fi
