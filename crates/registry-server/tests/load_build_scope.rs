@@ -70,7 +70,22 @@ const FULL_PASS_MS: f64 = 3_600_000.0;
 type Run = (f64, f64, u64);
 static HANDLED: Mutex<Vec<(String, Run)>> = Mutex::new(Vec::new());
 
-/// Collects the job workers' `jobs.handled` events.
+/// With `REGISTRY_LOAD_STATEMENTS` set, what each statement cost since it was
+/// last told: runs and seconds, by its beginning. For looking into a figure;
+/// logging every statement slows the pass.
+static STATEMENTS: Mutex<std::collections::BTreeMap<String, (u64, f64)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// The dearest statements since the last call, one a line.
+fn statements() -> String {
+    let all = std::mem::take(&mut *STATEMENTS.lock().unwrap());
+    let mut all: Vec<_> = all.into_iter().collect();
+    all.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    let line = |(s, (n, secs)): &(String, (u64, f64))| format!("  {secs:8.2} s {n:7} x {s}");
+    all.iter().take(25).map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// Collects the job workers' `jobs.handled` events, and statements.
 struct Timings;
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Timings {
@@ -102,6 +117,40 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Timings {
             }
         }
         let m = event.metadata();
+        if m.target() == "sqlx::query" {
+            #[derive(Default)]
+            struct Statement(String, f64);
+            impl tracing::field::Visit for Statement {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    if f.name() == "db.statement" {
+                        self.0 = format!("{v:?}");
+                    } else if f.name() == "summary" && self.0.len() < 3 {
+                        self.0 = format!("{v:?}");
+                    }
+                }
+                fn record_f64(&mut self, f: &tracing::field::Field, v: f64) {
+                    if f.name() == "elapsed_secs" {
+                        self.1 = v;
+                    }
+                }
+            }
+            let mut s = Statement::default();
+            event.record(&mut s);
+            let text = s.0.replace("\\n", " ").replace(['"', '\\'], "");
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            // Lists differ in length only.
+            let text = text.split(" IN ($").next().unwrap_or("");
+            let text = text.split(" VALUES ").next().unwrap_or("");
+            let text: String = if text.len() > 230 {
+                format!("{} .. {}", &text[..110], &text[text.len() - 110..])
+            } else {
+                text.to_owned()
+            };
+            let mut all = STATEMENTS.lock().unwrap();
+            let e = all.entry(text).or_default();
+            *e = (e.0 + 1, e.1 + s.1);
+            return;
+        }
         if m.target() != "registry_jobs" || *m.level() != tracing::Level::DEBUG {
             return;
         }
@@ -121,8 +170,12 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Timings {
 fn collect_timings() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Timings))
-            .unwrap();
+        let profiled = std::env::var_os("REGISTRY_LOAD_STATEMENTS").is_some();
+        let wanted = tracing_subscriber::filter::filter_fn(move |m| {
+            m.target() == "registry_jobs" || (profiled && m.target() == "sqlx::query")
+        });
+        let all = tracing_subscriber::registry().with(wanted).with(Timings);
+        tracing::subscriber::set_global_default(all).unwrap();
     });
     HANDLED.lock().unwrap().clear();
 }
@@ -695,6 +748,9 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
                 "runs": runs(&so_far),
             });
             save(&report);
+            if std::env::var_os("REGISTRY_LOAD_STATEMENTS").is_some() {
+                println!("{}", statements());
+            }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
