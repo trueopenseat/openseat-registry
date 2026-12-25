@@ -785,8 +785,8 @@ repository only, when its dependencies are in that repository.
   binary by the client's user agent.
 - **No sharing.** Each release, and CRAN, builds its own binary, even when
   two repositories hold the same source file: the dependencies differ. Two
-  repositories of the same release share a build when both hold the package
-  and every dependency it was built with.
+  repositories of the same release and R minor share a build when both hold
+  the package and every dependency it was built with.
 - **No uploads.** An uploaded binary is refused (`cran.binary_as_source`),
   and binary import does not read Bioconductor.
 

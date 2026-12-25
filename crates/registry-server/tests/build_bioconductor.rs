@@ -105,7 +105,7 @@ async fn lease(reg: &Reg, token: &str, target: &str) -> LeasedJob {
 /// Renews the lease of `job` until it is refused.
 fn renew(reg: &Reg, token: &str, job: &LeasedJob) {
     let client = HttpLeaseClient::new(&reg.base, token);
-    let (id, fencing) = (job.id, job.fencing);
+    let (id, fencing) = (job.id.clone(), job.fencing);
     tokio::spawn(async move {
         while client.heartbeat(&id, fencing).await.is_ok() {
             tokio::time::sleep(Duration::from_secs(3)).await;

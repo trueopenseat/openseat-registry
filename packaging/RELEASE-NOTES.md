@@ -73,7 +73,7 @@
   this limit. On by default where a build target is enabled, for packages
   published before as well; `[build] bioconductor = false` switches it off.
   In a proxy, each software package it publishes counts as an on-demand
-  request, at most 10,000 a day, and `daily_cpu_hours` does not hold those
+  request; past 10,000 a day the rest wait for the next day, and `daily_cpu_hours` does not hold those
   back. Switch it on only once every node runs this version. See README.md,
   "Bioconductor releases".
 
