@@ -52,8 +52,9 @@ struct Shape {
     minors: usize,
     /// The least publications while the pass runs, and the baseline's.
     publications: usize,
-    /// The longest wait for the pass, then for the walk.
+    /// The longest wait for the pass, and for the walk.
     give_up: Duration,
+    walk_give_up: Duration,
 }
 
 /// The ruling's gates, in milliseconds.
@@ -64,9 +65,10 @@ const BUILD_SWEEPS_MS: f64 = 60_000.0;
 /// Over this a pass for one repository alone is built (F481); no gate.
 const FULL_PASS_MS: f64 = 3_600_000.0;
 
-/// One handled internal job: its kind, handler and commit times in ms.
-type Handled = (String, f64, f64);
-static HANDLED: Mutex<Vec<Handled>> = Mutex::new(Vec::new());
+/// One handled internal job: its handler and commit times in ms, and how
+/// many jobs it asked for.
+type Run = (f64, f64, u64);
+static HANDLED: Mutex<Vec<(String, Run)>> = Mutex::new(Vec::new());
 
 /// Collects the job workers' `jobs.handled` events.
 struct Timings;
@@ -79,6 +81,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Timings {
             handled: bool,
             handle: u64,
             commit: u64,
+            enqueued: u64,
         }
         impl tracing::field::Visit for Seen {
             fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
@@ -86,6 +89,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Timings {
                 match f.name() {
                     "handle_us" => self.handle = v,
                     "commit_us" => self.commit = v,
+                    "enqueued" => self.enqueued = v,
                     _ => {}
                 }
             }
@@ -109,7 +113,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Timings {
             HANDLED
                 .lock()
                 .unwrap()
-                .push((s.kind, ms(s.handle), ms(s.commit)));
+                .push((s.kind, (ms(s.handle), ms(s.commit), s.enqueued)));
         }
     }
 }
@@ -123,15 +127,16 @@ fn collect_timings() {
     HANDLED.lock().unwrap().clear();
 }
 
+/// The runs of `kind` handled so far.
+fn seen(kind: &str) -> Vec<Run> {
+    let all = HANDLED.lock().unwrap();
+    all.iter().filter(|h| h.0 == kind).map(|h| h.1).collect()
+}
+
 /// The runs of `kind` handled since the last call.
-fn taken(kind: &str) -> Vec<(f64, f64)> {
-    let mut all = HANDLED.lock().unwrap();
-    let out = all
-        .iter()
-        .filter(|h| h.0 == kind)
-        .map(|h| (h.1, h.2))
-        .collect();
-    all.clear();
+fn taken(kind: &str) -> Vec<Run> {
+    let out = seen(kind);
+    HANDLED.lock().unwrap().clear();
     out
 }
 
@@ -464,11 +469,24 @@ fn stats(v: &[f64]) -> Value {
     json!({ "count": v.len(), "p50_ms": quantile(v, 0.5), "p95_ms": quantile(v, 0.95), "max_ms": max(v.iter().copied()) })
 }
 
-fn runs(v: &[(f64, f64)]) -> Value {
-    let (handled, commit): (Vec<f64>, Vec<f64>) = v.iter().copied().unzip();
-    let whole: Vec<f64> = v.iter().map(|r| r.0 + r.1).collect();
-    json!({ "run": stats(&whole), "handler": stats(&handled), "commit": stats(&commit) })
+/// The times of runs, and the five longest commits with what each asked for.
+fn runs(v: &[Run]) -> Value {
+    let of = |f: fn(&Run) -> f64| stats(&v.iter().map(f).collect::<Vec<f64>>());
+    let mut longest = v.to_vec();
+    longest.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let longest: Vec<Value> = longest
+        .iter()
+        .take(5)
+        .map(|r| json!({ "commit_ms": r.1, "jobs": r.2 }))
+        .collect();
+    json!({
+        "run": of(|r| r.0 + r.1), "handler": of(|r| r.0), "commit": of(|r| r.1),
+        "longest_commits": longest, "most_jobs": v.iter().map(|r| r.2).max().unwrap_or(0),
+    })
 }
+
+/// Writes the report as far as it is measured.
+type Save<'a> = &'a (dyn Fn(&Value) + Sync);
 
 fn gate(value: f64, limit: f64) -> Value {
     json!({ "value": value, "limit": limit, "met": value <= limit })
@@ -476,7 +494,7 @@ fn gate(value: f64, limit: f64) -> Value {
 
 /// Marks 95 of 100 builds built, with their binaries published in the
 /// proxy; 2 failed; 1 dead for want of a machine, its retry not yet due;
-/// the rest stay queued.
+/// 1 is left queued, and 1 taken out as never planned, for the walk.
 async fn settle_builds(reg: &Reg, held: &[String]) -> Value {
     let store = &reg.state().store;
     let cran = repo_id(reg, "cran").await;
@@ -490,6 +508,7 @@ async fn settle_builds(reg: &Reg, held: &[String]) -> Value {
     .unwrap();
     let facts = json!({ "extra": { "description": { "Package": "p", "Built": "R 4.5.1; ; 2030-01-01; unix" } } });
     let (mut rows, mut keys, mut dead) = (Rows::default(), Vec::new(), Vec::new());
+    let mut never = Vec::new();
     let (mut built, mut failed) = (0, 0);
     for (n, (key, package, target, minor)) in subjects.iter().enumerate() {
         let i: usize = package[1..].parse().unwrap();
@@ -517,7 +536,11 @@ async fn settle_builds(reg: &Reg, held: &[String]) -> Value {
                 dead.push(format!("'{key}'"));
                 continue;
             }
-            _ => continue,
+            98 => continue,
+            _ => {
+                never.push(format!("'{key}'"));
+                continue;
+            }
         };
         keys.push(format!(
             "('{key}','{source}','{package}','1.0','{target}','{minor}','sha256:{:064}','{state}',{binary},NULL,{failure},NULL,{now},{now})",
@@ -553,12 +576,37 @@ async fn settle_builds(reg: &Reg, held: &[String]) -> Value {
         )
         .await;
     }
-    json!({ "built": built, "failed": failed, "dead": dead.len(), "queued": subjects.len() - built - failed - dead.len() })
+    for chunk in never.chunks(500) {
+        for (table, column) in [
+            ("build_waits", "cache_key"),
+            ("build_subjects", "cache_key"),
+            ("jobs", "kind = 'build' AND idempotency_key"),
+        ] {
+            let keys = chunk.join(",");
+            run(
+                reg,
+                format!("DELETE FROM {table} WHERE {column} IN ({keys})"),
+            )
+            .await;
+        }
+    }
+    let rest = subjects.len() - built - failed - dead.len() - never.len();
+    json!({ "built": built, "failed": failed, "dead": dead.len(), "queued": rest, "never_planned": never.len() })
 }
 
 /// The whole measurement on `b`; its report.
-async fn measure(b: Backend, shape: &Shape) -> Value {
+async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
     collect_timings();
+    let mut report = json!({
+        "backend": format!("{b:?}"),
+        "runner": std::env::var("REGISTRY_LOAD_RUNNER").ok(),
+        "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "shape": {
+            "packages": shape.packages, "targets": shape.targets, "r_minors": shape.minors,
+            "closure": closure_figures(shape.packages),
+        },
+        "gates": {},
+    });
     let scope = shape.targets * shape.minors;
     let policy = "policy = [\"hosted\", \"on_demand\"]";
     let (reg, _, text) = sched::start_config(b, NONE, None).await;
@@ -631,17 +679,18 @@ async fn measure(b: Backend, shape: &Shape) -> Value {
         );
         if told.elapsed() > Duration::from_secs(60) {
             told = Instant::now();
-            let so_far: Vec<(f64, f64)> = {
-                let all = HANDLED.lock().unwrap();
-                let of_pass = all.iter().filter(|h| h.0 == kind::BUILD_SCOPE);
-                of_pass.map(|h| (h.1, h.2)).collect()
-            };
+            let so_far = seen(kind::BUILD_SCOPE);
+            let builds = planned(&reg).await;
             println!(
-                "{:.0?}: {} builds planned; {}",
+                "{:.0?}: {builds} builds planned; {}",
                 pass.elapsed(),
-                planned(&reg).await,
                 runs(&so_far)
             );
+            report["pass"] = json!({
+                "unfinished": true, "took_ms": ms(pass.elapsed()), "builds": builds,
+                "runs": runs(&so_far),
+            });
+            save(&report);
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
@@ -657,6 +706,21 @@ async fn measure(b: Backend, shape: &Shape) -> Value {
         "every source on every target and R minor"
     );
     let reg = Arc::into_inner(reg).expect("the tasks are over");
+    let of_during =
+        |f: fn(&(bool, f64, f64)) -> f64| stats(&during.iter().map(|p| f(p)).collect::<Vec<f64>>());
+    report["pass"] = json!({
+        "took_ms": took, "builds": planned, "runs": runs(&pass_runs),
+        "over_an_hour": took > FULL_PASS_MS,
+    });
+    report["publication"]["during"] =
+        json!({ "answered": of_during(|p| p.1), "published": of_during(|p| p.2) });
+    report["reads"] = json!({ "during": stats(&reads), "failed": failed_reads });
+    report["gates"]["longest_commit_ms"] =
+        gate(max(pass_runs.iter().map(|r| r.1)), LONGEST_COMMIT_MS);
+    report["gates"]["longest_run_ms"] =
+        gate(max(pass_runs.iter().map(|r| r.0 + r.1)), LONGEST_RUN_MS);
+    report["gates"]["failed_reads"] = gate(f64::from(failed_reads), 0.0);
+    save(&report);
 
     // The same publications with no pass.
     let mut base = Vec::new();
@@ -670,6 +734,9 @@ async fn measure(b: Backend, shape: &Shape) -> Value {
     let added = max(during
         .iter()
         .flat_map(|p| [p.1 - usual(&answered), p.2 - usual(&decided)]));
+    report["publication"]["after"] = json!({ "answered": answered, "published": decided });
+    report["gates"]["added_to_a_publication_ms"] = gate(added, ADDED_WAIT_MS);
+    save(&report);
 
     // One round of the scheduler's build sweeps on the store as it is once
     // most of it is built, with the coverage report's snapshot.
@@ -721,10 +788,22 @@ async fn measure(b: Backend, shape: &Shape) -> Value {
         {
             break (s, ms(walk.elapsed()));
         }
-        assert!(walk.elapsed() < shape.give_up, "no walk of {day}");
+        if walk.elapsed() >= shape.walk_give_up {
+            report["full_sweep_walk"] = json!({
+                "unfinished": true, "took_ms": ms(walk.elapsed()),
+                "runs": runs(&seen(kind::BUILD_FULL_SWEEP)),
+            });
+            save(&report);
+            panic!("no walk of {day}");
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     let walk_runs = taken(kind::BUILD_FULL_SWEEP);
+    report["full_sweep_walk"] = json!({
+        "took_ms": walk_ms, "looked": walk_state.looked, "queued": walk_state.queued,
+        "left_out": walk_state.left_out, "runs": runs(&walk_runs),
+    });
+    save(&report);
     let state = reg.state();
     let t = Instant::now();
     registry_server::scheduler::apply_build_scope(&state).await;
@@ -739,43 +818,45 @@ async fn measure(b: Backend, shape: &Shape) -> Value {
     assert_eq!(metrics.len(), shape.targets);
     reg.stop().await;
 
-    let longest_run = max(pass_runs.iter().map(|r| r.0 + r.1));
-    let longest_commit = max(pass_runs.iter().map(|r| r.1));
-    json!({
-        "backend": format!("{b:?}"),
-        "runner": std::env::var("REGISTRY_LOAD_RUNNER").ok(),
-        "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
-        "shape": {
-            "packages": shape.packages, "targets": shape.targets, "r_minors": shape.minors,
-            "closure": closure_figures(shape.packages),
-        },
-        "pass": {
-            "took_ms": took, "builds": planned, "runs": runs(&pass_runs),
-            "over_an_hour": took > FULL_PASS_MS,
-        },
-        "publication": {
-            "during": {
-                "answered": stats(&during.iter().map(|p| p.1).collect::<Vec<_>>()),
-                "published": stats(&during.iter().map(|p| p.2).collect::<Vec<_>>()),
-            },
-            "after": { "answered": answered, "published": decided },
-        },
-        "reads": { "during": stats(&reads), "failed": failed_reads },
-        "build_sweeps": {
-            "store": marked, "enter_scope_ms": scope_ms, "retry_dead_ms": retry_ms, "metrics_ms": metrics_ms,
-        },
-        "full_sweep_walk": {
-            "took_ms": walk_ms, "looked": walk_state.looked, "queued": walk_state.queued,
-            "runs": runs(&walk_runs),
-        },
-        "gates": {
-            "longest_commit_ms": gate(longest_commit, LONGEST_COMMIT_MS),
-            "added_to_a_publication_ms": gate(added, ADDED_WAIT_MS),
-            "failed_reads": gate(f64::from(failed_reads), 0.0),
-            "longest_run_ms": gate(longest_run, LONGEST_RUN_MS),
-            "build_sweeps_ms": gate(scope_ms + retry_ms + metrics_ms, BUILD_SWEEPS_MS),
-        },
-    })
+    report["build_sweeps"] = json!({
+        "store": marked, "enter_scope_ms": scope_ms, "retry_dead_ms": retry_ms,
+        "metrics_ms": metrics_ms,
+    });
+    report["gates"]["build_sweeps_ms"] = gate(scope_ms + retry_ms + metrics_ms, BUILD_SWEEPS_MS);
+    save(&report);
+    report
+}
+
+/// Whether every gate was measured, and something was measured by each: the
+/// largest of no runs is 0, which would meet them.
+fn complete(r: &Value) -> Result<(), String> {
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let has = [
+        (
+            "five gates",
+            r["gates"].as_object().is_some_and(|g| g.len() == 5),
+        ),
+        (
+            "runs of the pass",
+            n(&r["pass"]["runs"]["run"]["count"]) > 0,
+        ),
+        ("builds planned", n(&r["pass"]["builds"]) > 0),
+        (
+            "publications beside it",
+            n(&r["publication"]["during"]["published"]["count"]) > 0,
+        ),
+        ("reads beside it", n(&r["reads"]["during"]["count"]) > 0),
+        (
+            "builds queued by the walk",
+            n(&r["full_sweep_walk"]["queued"]) > 0,
+        ),
+    ];
+    let missing: Vec<&str> = has.iter().filter(|h| !h.1).map(|h| h.0).collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("not measured: {}", missing.join(", ")))
+    }
 }
 
 fn closure_figures(packages: usize) -> Value {
@@ -796,7 +877,7 @@ fn markdown(r: &Value) -> String {
         r["shape"]["targets"],
         r["shape"]["r_minors"],
         r["pass"]["builds"],
-        r["pass"]["took_ms"].as_f64().unwrap() / 1_000.0,
+        r["pass"]["took_ms"].as_f64().unwrap_or(0.0) / 1_000.0,
     );
     for (name, g) in r["gates"].as_object().unwrap() {
         writeln!(
@@ -831,20 +912,21 @@ async fn full_scale(b: Backend, name: &str) {
         targets: SUPPORTED.len(),
         minors: MINORS.len(),
         publications: 100,
-        give_up: Duration::from_secs(5 * 3_600),
+        // Within the job's 355 min, the build and the rest included.
+        give_up: Duration::from_secs(4 * 3_600),
+        walk_give_up: Duration::from_secs(3_600),
     };
-    let r = measure(b, &shape).await;
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("conformance");
     std::fs::create_dir_all(&dir).unwrap();
-    let md = markdown(&r);
     let file = dir.join(format!("load-build-scope-{name}"));
-    std::fs::write(
-        file.with_extension("json"),
-        serde_json::to_string_pretty(&r).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(file.with_extension("md"), &md).unwrap();
-    println!("{md}");
+    let save = |r: &Value| {
+        let text = serde_json::to_string_pretty(r).unwrap();
+        std::fs::write(file.with_extension("json"), text).unwrap();
+        std::fs::write(file.with_extension("md"), markdown(r)).unwrap();
+    };
+    let r = measure(b, &shape, &save).await;
+    println!("{}", markdown(&r));
+    complete(&r).unwrap();
     let count = &r["publication"]["during"]["published"]["count"];
     assert!(
         count.as_u64().unwrap() >= 100 || shape.packages < 20_000,
@@ -889,9 +971,23 @@ async fn a_small_pass_is_measured_whole() {
             targets: 2,
             minors: 2,
             publications: 5,
-            give_up: Duration::from_secs(120),
+            give_up: Duration::from_secs(300),
+            walk_give_up: Duration::from_secs(300),
         };
-        let r = measure(b, &shape).await;
+        // Each figure is written once it is measured.
+        let saved = Mutex::new(Vec::new());
+        let save = |r: &Value| saved.lock().unwrap().push(r.clone());
+        let r = measure(b, &shape, &save).await;
+        let saved = saved.into_inner().unwrap();
+        assert_eq!(saved.last(), Some(&r));
+        let first = saved
+            .iter()
+            .find(|r| r["gates"]["longest_commit_ms"].is_object());
+        let first = first.expect("the pass's figures");
+        assert!(first["build_sweeps"].is_null() && first["full_sweep_walk"].is_null());
+        assert!(markdown(first).contains("longest_commit_ms"));
+        assert!(complete(first).is_err());
+        complete(&r).unwrap();
         assert_eq!(r["pass"]["builds"], 160, "{r:#}");
         // Ten sources a run, whatever they queue.
         assert!(

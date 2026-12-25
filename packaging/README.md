@@ -564,7 +564,9 @@ Builds dead for `infrastructure` are queued again after `[build]
 retry_after` (1 h), doubling per round up to `retry_max` (24 h). Rounds
 are not capped (decision F427): a build that fails for infrastructure
 every time is retried at most once a day, and each failure shows its
-`retries`. A retry keeps its priority: `[build] daily_cpu_hours` holds back
+`retries`. A plan of another package that needs such a build does not queue
+it earlier: that package is blocked until the retry. A retry keeps its
+priority: `[build] daily_cpu_hours` holds back
 the retries of ranked builds and of a pass's backlog once it is spent, never
 those of hosted or on-demand builds. A build of a
 target, R minor or image no longer configured is not retried (see "Build
@@ -795,11 +797,31 @@ never sweeps a hosted repository: `hosted` builds everything there.
 **How it goes.** Once a UTC day a walk (`build.full_sweep` under `GET
 /api/v1/jobs`, one job a proxy) goes through the package names in short
 runs, from the proxy's first index sync on. A package with no source here
-yet has it fetched, and the next day's walk queues its builds. The job's
-`result` shows the last name handled, `looked`, `queued` and the day's
-`fetched`. A walk that is not over at midnight goes on. Restarting the
+yet has it fetched, and a later walk queues its builds: the next day's,
+when this one is over by then. The job's `result` shows the last name
+handled, `looked`, `queued`, the day's `fetched` and `left_out` (below). A
+walk that is not over at midnight goes on. Restarting the
 registry loses at most one run of it. A target or R minor added during the
 day is swept from the next walk.
+
+**How long a walk takes.** Not a day, at first. At most about 1,000 of its
+builds wait for a target at once, so once the sources are held a walk goes
+as fast as your runners build: on all of CRAN, weeks or months, as many days
+as there are builds missing, divided by the builds a day of your targets. A
+new version of a package the walk has passed waits for the next walk. When
+little is missing, a walk is over within the day. Packages that must be
+current sooner belong in the ranked tier.
+
+**A target without a runner.** Each target has its own share of 1,000
+waiting builds. One that has used it up is left out while the walk goes on
+for the others, and is named in the job's `left_out`. The walk begins again
+for it, the same day, once half its share is free. The registry logs
+`build.sweep_target_full`, or, as a warning, `build.sweep_target_stuck` when
+no runner took a build of the target in 24 hours; once a walk, and once a
+day of a longer one. Then start its runner, or switch the target off. In the
+coverage report its packages stay under `not_yet_built`, and
+`registry.jobs.queue_depth{kind="build"}` does not fall. With every target
+full the walk waits.
 
 **What it leaves alone.** A binary that is there is not built again, a
 failed build is not tried again (only one that died for want of a working
@@ -813,10 +835,13 @@ proxy with its scan and its retries, after what users ask for. A file whose
 fetch was given up is asked for again after seven days.
 
 **What it costs the others.** Its builds have the last priority (68, after
-ranked ones), and at most about 1,000 of them wait at once. While
-`max_concurrent` is above 1, one place is always left free of them. They
-stop at three quarters of `daily_cpu_hours`, so that ranked builds still
-have a quarter of it. Hosted and on-demand builds go on past the whole of
+ranked ones). While `max_concurrent` is above 1, one place is always left
+free of them. Once builds have used three quarters of `daily_cpu_hours`, no
+new one of the sweep starts. That keeps the last quarter for ranked builds
+only as far as the sweep's running builds leave it: those started just
+before go on, and can use up to `(max_concurrent - 1) x cpus x timeout`
+more. With a budget not much larger than that, the sweep can use the
+quarter, or all of the budget. Hosted and on-demand builds go on past the whole of
 it. A build that runs is not interrupted for another: a runner host busy
 with one is free again when it ends, at the latest after `timeout`. A
 target's own `max_concurrent` has no place kept free.
@@ -842,6 +867,14 @@ no failure. A running one finishes. Builds another tier wants keep their
 place, and what is built stays served. Files already asked for are still
 fetched. **On again**, the walk begins from the first name and queues what
 is missing, on the same day.
+
+**Upgrades.** Upgrade every node first and add `sweep` to the
+configuration afterwards: an earlier release refuses to start with it. While
+nodes of both run, one of the earlier release that hands out builds does not
+know the free place or the three quarters: there the sweep's builds take the
+last place too, and stop at the whole budget, never past it. The walk itself
+runs only on upgraded nodes. Nodes of different configurations: what a node
+that still has `sweep` queues late is cancelled within a minute or so.
 
 ## Binary import (E06 story 6.4)
 

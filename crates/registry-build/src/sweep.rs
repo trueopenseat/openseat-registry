@@ -10,9 +10,13 @@
 //! - It is a poll, not a subscription: it writes no build request and no
 //!   watch. What it finds with a binary, or with a build on its way, it
 //!   leaves; the rest it plans, and planning leaves a failed key alone.
-//! - It keeps at most [`SWEEP_QUEUE`] builds of its own waiting. The
-//!   scheduler ([`Builds::sweeps_due`]) sets a walk going again once there
-//!   is room, so the queue is no measure of the catalogue.
+//! - It keeps at most [`SWEEP_QUEUE`] builds of its own waiting for each
+//!   target, so the queue is no measure of the catalogue. A target at that
+//!   share is left out of the walk, which goes on for the others: one whose
+//!   runner is gone, or slow, holds nobody up. The scheduler
+//!   ([`Builds::sweeps_due`]) sets a walk going again once a target has
+//!   room, and begins a finished one again, the same day, once a target it
+//!   left out is down to half its share.
 //! - It asks the upstream for nothing the proxy does not: the names and
 //!   files are those the proxy's own sync recorded, each file is fetched by
 //!   an ordinary `proxy.fetch` at pre-scan priority, at most
@@ -30,13 +34,13 @@ use registry_types::event::{kind, priority};
 use registry_types::id::RepoId;
 use registry_types::{DecisionState, JobState, RepoKind, Result};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The default of `[build] sweep_prefetch`.
 pub const SWEEP_PREFETCH: u32 = 1_000;
 
-/// The most builds only the sweep wants that wait at once, over every
-/// proxy. The last package planned may take it past this, by its closure.
+/// The most builds only the sweep wants that wait at once for one target,
+/// over every proxy. One run may take it past this: by what it plans.
 pub const SWEEP_QUEUE: usize = 1_000;
 
 /// What one run does at most, whichever comes first: names looked at,
@@ -63,6 +67,9 @@ pub struct SweepState {
     /// Names looked at and builds asked for by this walk.
     pub looked: u64,
     pub queued: u64,
+    /// The targets this walk left out of what it planned, sorted: each had
+    /// [`SWEEP_QUEUE`] builds waiting.
+    pub left_out: BTreeSet<String>,
 }
 
 impl SweepState {
@@ -75,6 +82,12 @@ impl SweepState {
             fetched: u32::try_from(r["fetched"].as_u64()?).ok()?,
             looked: r["looked"].as_u64()?,
             queued: r["queued"].as_u64()?,
+            left_out: r["left_out"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t.as_str().map(str::to_owned))
+                .collect(),
         })
     }
 
@@ -86,13 +99,15 @@ impl SweepState {
             "fetched": self.fetched,
             "looked": self.looked,
             "queued": self.queued,
+            "left_out": self.left_out,
         })
     }
 
     /// The state a run on `day` goes on from: a new walk when the last is
-    /// over, and each day its own count of files.
+    /// over, and each day its own count of files. An earlier day (another
+    /// node's clock, around midnight) is no new one.
     fn on(self, day: &str) -> Self {
-        if self.day == day {
+        if self.day.as_str() >= day {
             return self;
         }
         let day = day.to_owned();
@@ -111,7 +126,17 @@ impl SweepState {
 
     /// Whether nothing is left to do on `day`.
     fn over(&self, day: &str) -> bool {
-        self.complete && self.day == day
+        self.complete && self.day.as_str() >= day
+    }
+
+    /// Whether the walk is over but left out a target that now has half
+    /// its share free, by `waiting`: another begins, on the same day.
+    fn again(&self, waiting: &BTreeMap<String, usize>) -> bool {
+        self.complete
+            && self
+                .left_out
+                .iter()
+                .any(|t| waiting.get(t).is_some_and(|n| *n <= SWEEP_QUEUE / 2))
     }
 }
 
@@ -124,21 +149,33 @@ impl<S: Store + Send + Sync> Builds<S> {
         registry_types::time::utc_date(self.clock.now())
     }
 
-    /// How many more builds the sweep may have waiting.
-    async fn sweep_room(&self) -> Result<usize> {
-        let waiting = self.store.waiting_builds(priority::BUILD_SWEEP).await?;
-        Ok(SWEEP_QUEUE.saturating_sub(usize::try_from(waiting).unwrap_or(usize::MAX)))
+    /// How many of the sweep's own builds wait for each enabled target.
+    async fn sweep_waiting(&self) -> Result<BTreeMap<String, usize>> {
+        let mut out: BTreeMap<String, usize> = self
+            .cfg
+            .scope()
+            .map(|s| (s.target.name.clone(), 0))
+            .collect();
+        for (cap, n) in self.store.waiting_builds(priority::BUILD_SWEEP).await? {
+            // `build:<target>:<minor>:<image>`
+            if let Some(w) = cap.split(':').nth(1).and_then(|t| out.get_mut(t)) {
+                *w += usize::try_from(n).unwrap_or(0);
+            }
+        }
+        Ok(out)
     }
 
     /// The sweep jobs to queue now, for the scheduler: of each active CRAN
     /// proxy whose index was read once and whose walk of today is neither
-    /// over nor going on, while there is room for its builds. One count,
+    /// over nor going on, while a target has room for its builds. One count,
     /// and two short reads a proxy.
     pub async fn sweeps_due(&self) -> Result<Outbox> {
         let mut ob = Outbox::new();
-        if !self.sweeps() || self.sweep_room().await? == 0 {
+        if !self.sweeps() {
             return Ok(ob);
         }
+        let waiting = self.sweep_waiting().await?;
+        let room = waiting.values().any(|n| *n < SWEEP_QUEUE);
         let day = self.today();
         for r in self.repos.repositories_of_type(CRAN).await? {
             if !hosts_builds(&r) || r.kind != RepoKind::Proxy {
@@ -150,7 +187,10 @@ impl<S: Store + Send + Sync> Builds<S> {
                 .await?;
             let due = job.is_none_or(|j| {
                 matches!(j.state, JobState::Done | JobState::Dead)
-                    && SweepState::of(j.result.as_ref()).is_none_or(|s| !s.over(&day))
+                    && SweepState::of(j.result.as_ref()).is_none_or(|s| {
+                        // With no room anywhere, a run a day says so.
+                        s.day < day || (room && !s.over(&day)) || s.again(&waiting)
+                    })
             });
             // A proxy that never read its upstream's index lists nothing yet.
             if due && self.repos.index_synced(&r).await? {
@@ -167,7 +207,11 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// The walks begin again when the sweep is switched on again.
     pub async fn cancel_sweep(&self, fence: Option<Fence<'_>>) -> Result<u64> {
         if self.cfg.policy.contains(&Tier::Sweep)
-            || self.store.waiting_builds(priority::BUILD_SWEEP).await? == 0
+            || self
+                .store
+                .waiting_builds(priority::BUILD_SWEEP)
+                .await?
+                .is_empty()
         {
             return Ok(0);
         }
@@ -198,15 +242,42 @@ impl<S: Store + Send + Sync> Builds<S> {
             return Ok(ob);
         };
         let day = self.today();
-        let state = SweepState::of(job.result.as_ref()).unwrap_or_default();
+        let waiting = self.sweep_waiting().await?;
+        let mut state = SweepState::of(job.result.as_ref()).unwrap_or_default();
         if state.over(&day) {
-            return Ok(ob);
+            if !state.again(&waiting) {
+                return Ok(ob);
+            }
+            state = SweepState {
+                day: state.day,
+                fetched: state.fetched,
+                ..SweepState::default()
+            };
         }
+        let new_day = state.day < day;
         let mut state = state.on(&day);
         if state.after.is_none() {
+            state.left_out.clear();
             tracing::info!(repo = %repo.id, event = "build.sweep_started", "the full sweep looks through the upstream's packages");
         }
-        let room = self.sweep_room().await?.min(crate::SCOPE_RUN_BUILDS);
+        // Said once a walk, and once a day of a long one.
+        let said = if new_day {
+            BTreeSet::new()
+        } else {
+            state.left_out.clone()
+        };
+        let full: BTreeSet<String> = waiting
+            .iter()
+            .filter(|(_, n)| **n >= SWEEP_QUEUE)
+            .map(|(t, _)| t.clone())
+            .collect();
+        self.say_full(&full, &said, &waiting).await?;
+        state.left_out.extend(full.iter().cloned());
+        if full.len() == waiting.len() {
+            // No target has room: the walk stays where it is.
+            ob.result = Some(state.to_json());
+            return Ok(ob);
+        }
         let names = self
             .store
             .upstream_packages(repo.id, state.after.as_deref(), RUN_NAMES)
@@ -215,7 +286,7 @@ impl<S: Store + Send + Sync> Builds<S> {
         let minors = self.cfg.releases.window(self.clock.now());
         let (mut asked, mut plans, mut fetches) = (0, 0, 0);
         for name in &names {
-            if asked >= room || plans >= RUN_PLANS || fetches >= RUN_FETCHES {
+            if asked >= crate::SCOPE_RUN_BUILDS || plans >= RUN_PLANS || fetches >= RUN_FETCHES {
                 last = false;
                 break;
             }
@@ -232,7 +303,8 @@ impl<S: Store + Send + Sync> Builds<S> {
                 }
                 SweptFile::Held(decision) => {
                     if let Some((d, repo, a)) = self.published_source(decision).await? {
-                        let wants = self.unsettled(&repo, &a, &minors).await?;
+                        let mut wants = self.unsettled(&repo, &a, &minors).await?;
+                        wants.retain(|(target, _), _| !full.contains(target));
                         if !wants.is_empty() {
                             plans += 1;
                             match self.plan_wants(&repo, &d, &a, &wants, None).await {
@@ -264,12 +336,36 @@ impl<S: Store + Send + Sync> Builds<S> {
         if last {
             state.complete = true;
             tracing::info!(repo = %repo.id, looked = state.looked, queued = state.queued, fetched = state.fetched, event = "build.sweep_done", "the full sweep looked at every package the upstream lists");
-        } else if asked < room {
-            // With no room left the scheduler sets it going again.
+        } else {
             ob.job(build_full_sweep_job(repo.id));
         }
         ob.result = Some(state.to_json());
         Ok(ob)
+    }
+
+    /// Logs each target in `full` that `said` does not name yet: its queue
+    /// of swept builds is full. Without a lease in a day its runner is
+    /// likely gone, which is a warning.
+    async fn say_full(
+        &self,
+        full: &BTreeSet<String>,
+        said: &BTreeSet<String>,
+        waiting: &BTreeMap<String, usize>,
+    ) -> Result<()> {
+        if full.is_subset(said) {
+            return Ok(());
+        }
+        let since = self.clock.now().saturating_sub(86_400_000);
+        let leased = self.store.targets_leased(since).await?;
+        for target in full.difference(said) {
+            let waiting = waiting.get(target).copied().unwrap_or(0);
+            if leased.contains(target) {
+                tracing::info!(%target, waiting, event = "build.sweep_target_full", "the full sweep leaves out a target until its queue is shorter");
+            } else {
+                tracing::warn!(%target, waiting, event = "build.sweep_target_stuck", "the full sweep leaves out a target: its queue is full and no runner took a build of it in 24 hours; check its runner, or switch the target off");
+            }
+        }
+        Ok(())
     }
 
     /// Whether the sweep may ask for a file nobody decided on: it was never
@@ -344,6 +440,30 @@ impl<S: Store + Send + Sync> Builds<S> {
 mod tests {
     use super::*;
 
+    fn done_on(day: &str) -> SweepState {
+        SweepState {
+            day: day.into(),
+            complete: true,
+            ..SweepState::default()
+        }
+    }
+
+    /// A target left out begins the walk again once half its share is free.
+    #[test]
+    fn a_finished_walk_begins_again_for_a_target_left_out() {
+        let at = |n| BTreeMap::from([("a".to_owned(), n), ("b".to_owned(), 0)]);
+        let mut s = done_on("2026-12-25");
+        assert!(!s.again(&at(0)), "none left out");
+        s.left_out.insert("a".into());
+        assert!(!s.again(&at(SWEEP_QUEUE / 2 + 1)));
+        assert!(s.again(&at(SWEEP_QUEUE / 2)));
+        s.left_out = BTreeSet::from(["gone".to_owned()]);
+        assert!(!s.again(&at(0)), "a target switched off");
+        s.left_out.insert("a".into());
+        s.complete = false;
+        assert!(!s.again(&at(0)), "it goes on by itself");
+    }
+
     #[test]
     fn a_walk_goes_on_over_midnight_and_a_new_one_begins_a_day_later() {
         let s = SweepState {
@@ -353,6 +473,7 @@ mod tests {
             fetched: 7,
             looked: 40,
             queued: 3,
+            left_out: BTreeSet::from(["rhel-9-arm64".to_owned()]),
         };
         assert_eq!(SweepState::of(Some(&s.to_json())), Some(s.clone()));
         assert_eq!(s.clone().on("2026-12-25"), s);
@@ -367,6 +488,9 @@ mod tests {
         let next = done.on("2026-12-26");
         assert_eq!(next.after, None);
         assert!(!next.complete && next.looked == 0 && next.fetched == 0);
+        // Another node's clock is still before midnight.
+        assert_eq!(next.clone().on("2026-12-26"), next);
+        assert!(done_on("2026-12-26").over("2026-12-25"));
         assert_eq!(SweepState::of(None), None);
         assert_eq!(SweepState::of(Some(&json!({}))), None);
     }

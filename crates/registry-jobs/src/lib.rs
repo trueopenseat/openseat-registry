@@ -356,6 +356,7 @@ impl<S: Store + Send + Sync> Jobs<S> {
                     Some(Ok(mut outbox)) => {
                         let result = outbox.result.take();
                         let handled = began.elapsed();
+                        let enqueued = outbox.jobs.len();
                         if let Err(e) = self
                             .complete(&job, job.fencing, &job.idempotency_key, result, outbox)
                             .await
@@ -371,6 +372,7 @@ impl<S: Store + Send + Sync> Jobs<S> {
                             handle_us = u64::try_from(handled.as_micros()).unwrap_or(u64::MAX),
                             commit_us = u64::try_from((began.elapsed() - handled).as_micros())
                                 .unwrap_or(u64::MAX),
+                            enqueued = u64::try_from(enqueued).unwrap_or(u64::MAX),
                             event = "jobs.handled",
                             "an internal job was handled"
                         );

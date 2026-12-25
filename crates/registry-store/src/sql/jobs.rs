@@ -5,7 +5,10 @@ use super::{
     Backend, SqlStore, dead_event, get, json, json_opt, map_error, parsed, parsed_opt, word,
     write_outbox,
 };
-use crate::model::{BuildScope, Completion, Dedupe, Job, LeaseCap, LeaseQuery, NewJob, Outbox};
+use crate::model::{
+    BUILD_BLOCKED_BY, BUILD_INPUTS_UNPUBLISHED, BUILD_OUT_OF_SCOPE, BuildScope, Completion, Dedupe,
+    Job, LeaseCap, LeaseQuery, NewJob, Outbox,
+};
 use crate::repo::{JobRepo, StoreError, StoreResult};
 use registry_types::id::JobId;
 use registry_types::{JobState, Millis};
@@ -126,7 +129,16 @@ pub(crate) async fn enqueue(
     let requeue_from: &[&str] = match job.dedupe {
         Dedupe::Forever => &[],
         Dedupe::Rearm => &["done", "dead"],
-        Dedupe::RearmOnDead => &["dead"],
+        Dedupe::RearmOnDead | Dedupe::RearmOnPlanDead => &["dead"],
+    };
+    // Constants, never input.
+    let why = if job.dedupe == Dedupe::RearmOnPlanDead {
+        format!(
+            " AND (last_error LIKE '{BUILD_BLOCKED_BY}%' OR last_error LIKE '{BUILD_OUT_OF_SCOPE}%'
+                OR last_error LIKE '{BUILD_INPUTS_UNPUBLISHED}%')"
+        )
+    } else {
+        String::new()
     };
     // It is the job asked for now: who may lease it and for how long too
     // (code review 6.5 E4: a build queued again after its target's pool
@@ -135,13 +147,13 @@ pub(crate) async fn enqueue(
     // root render), never less than now.
     let not_before = job.not_before.map_or(now, |t| t.max(now));
     for from in requeue_from {
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE jobs SET state = 'queued', attempts = 0, not_before = $6, payload = $2,
                 pool = $7, capabilities_required = $8, timeout_ms = $9,
                 lease_holder = NULL, lease_expires_at = NULL, finished_at = NULL,
                 last_error = NULL, updated_at = $1, revision = revision + 1
-             WHERE kind = $3 AND idempotency_key = $4 AND state = $5",
-        )
+             WHERE kind = $3 AND idempotency_key = $4 AND state = $5{why}"
+        )))
         .bind(now)
         .bind(job.payload.to_string())
         .bind(job.kind.clone())

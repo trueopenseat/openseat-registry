@@ -679,8 +679,17 @@ pub trait BuildRepo: Send + Sync {
         fence: Option<crate::model::Fence<'_>>,
         now: Millis,
     ) -> impl Future<Output = StoreResult<crate::model::ScopeEntered>> + Send;
-    /// E06 story 6.5: how many builds wait for a lease at `priority`.
-    fn waiting_builds(&self, priority: i64) -> impl Future<Output = StoreResult<i64>> + Send;
+    /// E06 story 6.5: how many builds wait for a lease at `priority`, by
+    /// the first capability they require (their target, R minor and image).
+    fn waiting_builds(
+        &self,
+        priority: i64,
+    ) -> impl Future<Output = StoreResult<BTreeMap<String, i64>>> + Send;
+    /// E06 story 6.5: the targets on which a build was leased since `since`.
+    fn targets_leased(
+        &self,
+        since: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
     /// E06 story 6.5: with the full sweep switched off, under `fence`: each
     /// build waiting for a lease in its band goes dead as one that left the
     /// scope does ([`Self::enter_build_scope`]), and the walks that queued

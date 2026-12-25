@@ -45,8 +45,8 @@ use registry_eco_r::{compare_r_versions, source_filename};
 use registry_repo::{Repos, sysreqs};
 use registry_store::kinds::{build_job, build_plan_job, build_replan_job, build_requested_job};
 use registry_store::{
-    Blob, BuildDep, BuildKey, BuildRequest, BuildScope, BuildState, BuildWrite, Decision, Job,
-    NewJob, Outbox, Repository, Store,
+    Blob, BuildDep, BuildKey, BuildRequest, BuildScope, BuildState, BuildWrite, Decision, Dedupe,
+    Job, NewJob, Outbox, Repository, Store,
 };
 use registry_types::event::{kind, priority};
 use registry_types::id::{DecisionId, RepoId};
@@ -882,7 +882,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                             continue;
                         }
                         let parked = !waits.is_empty();
-                        ob.job(build_job(
+                        let mut job = build_job(
                             &key,
                             digest,
                             &t.pool,
@@ -891,7 +891,16 @@ impl<S: Store + Send + Sync> Builds<S> {
                             self.cfg.timeout_ms,
                             tier.priority().max(floor.unwrap_or(i64::MIN)),
                             parked,
-                        ));
+                        );
+                        if *name != a.package.as_str() {
+                            // Dead for infrastructure it keeps its own
+                            // retries, however many plans need it: what
+                            // waits for it is blocked, and planned again
+                            // with the retry (scheduling.retry). It is
+                            // raised to this plan's band all the same.
+                            job.dedupe = Dedupe::RearmOnPlanDead;
+                        }
+                        ob.job(job);
                         // Always: a job parked by an earlier plan is
                         // released (or blocked) by this one's view.
                         ob.build(BuildWrite::Wait {

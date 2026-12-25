@@ -13,8 +13,9 @@ name: load-build-scope
 # more than an hour is no failure; `over_an_hour` in the report says that a
 # pass of one repository alone is due (F481).
 #
-# A workflow of its own because it takes long and only these paths can change
-# its result: it runs on those, on main and by hand.
+# A workflow of its own because it takes hours: it runs on the paths that
+# decide its result, once a week and by hand. A push to a pull request
+# cancels the run before it; on one that is still changing, start it by hand.
 on:
   push:
     branches: [main]
@@ -22,31 +23,28 @@ on:
       - .github/workflows/load-build-scope.yml
       - crates/registry-build/**
       - crates/registry-jobs/**
-      - crates/registry-lifecycle/**
       - crates/registry-server/src/scheduler.rs
       - crates/registry-server/src/lease.rs
-      - crates/registry-server/Cargo.toml
       - crates/registry-server/tests/load_build_scope.rs
-      - crates/registry-server/tests/common/sched.rs
-      - crates/registry-store/**
-      - crates/registry-types/**
-      - Cargo.toml
-      - rust-toolchain.toml
+      - crates/registry-store/migrations/**
+      - crates/registry-store/src/sql/build.rs
+      - crates/registry-store/src/sql/jobs.rs
+      - crates/registry-store/src/sql/mod.rs
   pull_request:
     paths:
       - .github/workflows/load-build-scope.yml
       - crates/registry-build/**
       - crates/registry-jobs/**
-      - crates/registry-lifecycle/**
       - crates/registry-server/src/scheduler.rs
       - crates/registry-server/src/lease.rs
-      - crates/registry-server/Cargo.toml
       - crates/registry-server/tests/load_build_scope.rs
-      - crates/registry-server/tests/common/sched.rs
-      - crates/registry-store/**
-      - crates/registry-types/**
-      - Cargo.toml
-      - rust-toolchain.toml
+      - crates/registry-store/migrations/**
+      - crates/registry-store/src/sql/build.rs
+      - crates/registry-store/src/sql/jobs.rs
+      - crates/registry-store/src/sql/mod.rs
+  # Whatever else could change it, once a week (Sunday night).
+  schedule:
+    - cron: "17 2 * * 0"
   workflow_dispatch:
 
 # A newer push to a pull request replaces its run; every main commit keeps its
@@ -66,8 +64,9 @@ jobs:
   # A machine for each backend: neither waits for the other's hours.
   scope-pass:
     runs-on: ubuntu-24.04
-    # The harness gives a pass or a walk up after 5 h; the job's own limit
-    # is the hosted runners'.
+    # The harness gives the pass up after 4 h and the walk after 1 h, and
+    # writes each figure once it has it; the job's own limit is the hosted
+    # runners'.
     timeout-minutes: 355
     strategy:
       fail-fast: false

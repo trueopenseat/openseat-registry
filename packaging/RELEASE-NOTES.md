@@ -48,7 +48,14 @@
   sweep_prefetch` (default 1000) bounds the source files it asks for a day.
   Storage grows by one binary for each package version, target and R minor,
   and nothing removes them. Taking `sweep` out of the policy cancels what
-  only the sweep had queued. See README.md, "The full sweep".
+  only the sweep had queued. A first walk of all of CRAN takes weeks or
+  months, as fast as the runners build. Upgrade every node before adding
+  `sweep`. See README.md, "The full sweep".
+
+- **A build that died for infrastructure keeps its backoff.** It was queued
+  again at once by every plan of a package that depends on it. Now only the
+  retry sweep queues it, after `[build] retry_after` and its doublings, and
+  what depends on it is blocked until then.
 
 - **A built R binary is judged by what is known of its bytes.** It is still
   published on its source's decision, with no scan of its own. But when the

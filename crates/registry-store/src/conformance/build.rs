@@ -2,7 +2,7 @@
 //! built key can turn failed, and job outputs belong to their job.
 
 use super::{Dedupe, T0, digest, enqueue, lease_query, new_job};
-use crate::model::{Blob, BuildKey, BuildState, Job};
+use crate::model::{Blob, BuildKey, BuildState, Job, NewJob};
 use crate::repo::{Store, StoreError};
 
 /// A build job leased now (lease 60 s).
@@ -1916,8 +1916,12 @@ pub async fn the_sweeps_band_spares_a_place_and_is_cancelled<S: Store>(s: &S) {
     let swept = priority::BUILD_SWEEP;
     let names = ["build:s1", "build:s2", "build:s3", "build:s4"];
     enqueue(s, names.iter().map(|k| build(k, swept)).collect(), T0).await;
-    assert_eq!(s.waiting_builds(swept).await.unwrap(), 4);
-    assert_eq!(s.waiting_builds(priority::BUILD).await.unwrap(), 0);
+    let waiting = async |band: i64| -> i64 {
+        let by = s.waiting_builds(band).await.unwrap();
+        by.values().sum()
+    };
+    assert_eq!(waiting(swept).await, 4);
+    assert_eq!(waiting(priority::BUILD).await, 0);
     let lease = async |max_leased: Option<usize>, max: usize| {
         let mut q = lease_query(&["build"], &[], max);
         q.cap = Some(LeaseCap {
@@ -1936,7 +1940,7 @@ pub async fn the_sweeps_band_spares_a_place_and_is_cancelled<S: Store>(s: &S) {
     assert!(lease(Some(3), 10).await.is_empty());
     enqueue(s, vec![build("build:h", priority::BUILD)], T0).await;
     assert_eq!(lease(Some(3), 10).await, ["build:h"], "and taken");
-    assert_eq!(s.waiting_builds(swept).await.unwrap(), 2, "none leased");
+    assert_eq!(waiting(swept).await, 2, "none leased");
 
     // Off: one more waits on a swept one, and another band wants one.
     let proxy = RepoId::new();
@@ -1980,7 +1984,7 @@ pub async fn the_sweeps_band_spares_a_place_and_is_cancelled<S: Store>(s: &S) {
         s.cancel_sweep_builds(Some(stale), T0 + 1).await,
         Err(StoreError::FencedOut)
     );
-    assert_eq!(s.waiting_builds(swept).await.unwrap(), 3, "untouched");
+    assert_eq!(waiting(swept).await, 3, "untouched");
     assert_eq!(s.cancel_sweep_builds(None, T0 + 1).await.unwrap(), 3);
     assert_eq!(s.cancel_sweep_builds(None, T0 + 2).await.unwrap(), 0);
     let job = async |key: &str| s.job_by_key("build", key).await.unwrap().unwrap();
@@ -2021,4 +2025,79 @@ pub async fn the_sweeps_band_spares_a_place_and_is_cancelled<S: Store>(s: &S) {
         (j.state, j.priority),
         (JobState::Queued, priority::BUILD_RANKED)
     );
+}
+
+/// Story 6.5 (review of PR 4, S1): a build needed as a dependency only is
+/// requeued when it is dead for what a plan ends, never past the backoff of
+/// one dead for infrastructure, whose band is raised all the same. Waiting
+/// builds are counted by what they require.
+pub async fn a_dependency_dead_for_infrastructure_keeps_its_backoff<S: Store>(s: &S) {
+    use crate::model::{BUILD_BLOCKED_BY, BUILD_INPUTS_UNPUBLISHED, BUILD_OUT_OF_SCOPE, Outbox};
+    use registry_types::JobState;
+    let (arm, x86) = ("rhel-9-arm64", "ubuntu-24.04-x86_64");
+    let build = |key: &str, target: &str, band: i64, dedupe: Dedupe| {
+        let mut j = target_build(key, target, band);
+        j.max_attempts = 1;
+        j.dedupe = dedupe;
+        j
+    };
+    let ends = [
+        ("build:lost", "runner.infrastructure: gone", false),
+        ("build:expired", "lease expired", false),
+        ("build:blocked", BUILD_BLOCKED_BY, true),
+        ("build:cancelled", BUILD_OUT_OF_SCOPE, true),
+        ("build:inputs", BUILD_INPUTS_UNPUBLISHED, true),
+    ];
+    let all = |band: i64, dedupe: Dedupe| -> Vec<NewJob> {
+        let mut out = Vec::new();
+        for (key, _, _) in ends {
+            out.push(build(key, arm, band, dedupe));
+        }
+        out
+    };
+    enqueue(s, all(68, Dedupe::RearmOnDead), T0).await;
+    enqueue(
+        s,
+        vec![build("build:other", x86, 68, Dedupe::RearmOnDead)],
+        T0,
+    )
+    .await;
+    let by = s.waiting_builds(68).await.unwrap();
+    assert_eq!(
+        by.into_iter().collect::<Vec<_>>(),
+        [(capability_of(arm), 5), (capability_of(x86), 1)]
+    );
+    let mut q = lease_query(&["build"], &[], 10);
+    q.capabilities = vec![capability_of(arm)];
+    for j in s.lease_jobs(&q, T0).await.unwrap() {
+        let (_, why, _) = ends.iter().find(|e| e.0 == j.idempotency_key).unwrap();
+        let j = s.fail_job(j.id, j.fencing, why, 0, T0).await.unwrap();
+        assert_eq!(j.state, JobState::Dead);
+    }
+    // Needed by another build, twice, and wanted itself by the last plan.
+    for _ in 0..2 {
+        enqueue(s, all(66, Dedupe::RearmOnPlanDead), T0 + 1).await;
+        for (key, _, requeued) in ends {
+            let j = s.job_by_key("build", key).await.unwrap().unwrap();
+            let want = if requeued {
+                JobState::Queued
+            } else {
+                JobState::Dead
+            };
+            assert_eq!((j.state, j.priority), (want, 66), "{key}");
+        }
+    }
+    let mut ob = Outbox::new();
+    ob.job(build("build:lost", arm, 66, Dedupe::RearmOnPlanDead));
+    ob.job(build("build:lost", arm, 60, Dedupe::RearmOnDead));
+    ob.job(build("build:lost", arm, 63, Dedupe::RearmOnPlanDead));
+    ob.drop_repeats();
+    assert_eq!(
+        ob.jobs.len(),
+        1,
+        "written once, as the plan of its own asks"
+    );
+    s.write_outbox(ob, T0 + 2).await.unwrap();
+    let j = s.job_by_key("build", "build:lost").await.unwrap().unwrap();
+    assert_eq!((j.state, j.priority), (JobState::Queued, 60));
 }

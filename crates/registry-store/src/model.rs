@@ -287,6 +287,11 @@ pub enum Dedupe {
     Rearm,
     /// Only a dead job is queued again.
     RearmOnDead,
+    /// E06 story 6.5: a build a plan needs only as a dependency. Requeued
+    /// when it is dead for a reason a plan ends: blocked by another build,
+    /// out of the scope, its inputs not published. One dead for any other
+    /// (infrastructure) keeps its backoff: the retry sweep requeues it.
+    RearmOnPlanDead,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -441,6 +446,10 @@ pub const BUILD_BLOCKED_BY: &str = "build.blocked_by";
 /// `build.out_of_scope`): dead with no key, never a failure, and queued
 /// again when it is planned again.
 pub const BUILD_OUT_OF_SCOPE: &str = "build.out_of_scope";
+
+/// The prefix of the `last_error` of a build whose source or a dependency
+/// was not published any more when its result came (story 6.1 review F69).
+pub const BUILD_INPUTS_UNPUBLISHED: &str = "build.inputs_unpublished";
 
 /// The state of the installation's `build.scope` pass (E06 story 6.5),
 /// kept as its job's result: which builds the configuration of the acting
@@ -615,12 +624,24 @@ impl Outbox {
             let key = (j.kind.clone(), j.idempotency_key.clone());
             if let Some(kept) = at.get(&key).and_then(|i| jobs.get_mut(*i)) {
                 let best = kept.priority.min(j.priority);
+                // A build one plan wants itself and another as a dependency
+                // is requeued as the first says.
+                let dedupe = match (kept.dedupe, j.dedupe) {
+                    (Dedupe::RearmOnPlanDead, Dedupe::RearmOnDead) => j.dedupe,
+                    (Dedupe::RearmOnDead, Dedupe::RearmOnPlanDead) => kept.dedupe,
+                    (_, other) => other,
+                };
                 let same = NewJob {
                     priority: kept.priority,
+                    dedupe: match (kept.dedupe, dedupe) {
+                        (Dedupe::RearmOnPlanDead, Dedupe::RearmOnDead) => kept.dedupe,
+                        _ => dedupe,
+                    },
                     ..j.clone()
                 } == *kept;
                 if same {
                     kept.priority = best;
+                    kept.dedupe = dedupe;
                     continue;
                 }
             }

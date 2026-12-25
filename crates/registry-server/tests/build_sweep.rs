@@ -45,6 +45,89 @@ async fn start(b: Backend, build: &str, up: &CranUpstream) -> (Reg, Arc<OffsetCl
     (reg, clock, text)
 }
 
+const X86: &str = common::build::TARGET;
+
+/// A made-up image digest of a test's own targets.
+fn digest(n: usize) -> String {
+    format!("sha256:{n:064}")
+}
+
+/// `[build]` with these targets, each for these R minors, in one pool.
+fn targets(lines: &str, targets: &[&str], minors: &[&str]) -> String {
+    let mut out = format!("\n[build]\ntimeout = \"20m\"\n{lines}\n");
+    for (i, t) in targets.iter().enumerate() {
+        let images: Vec<String> = minors
+            .iter()
+            .enumerate()
+            .map(|(m, r)| {
+                format!(
+                    "\"{r}\" = \"registry.invalid/r@{}\"",
+                    digest(i * 10 + m + 1)
+                )
+            })
+            .collect();
+        out.push_str(&format!(
+            "[[build.targets]]\nname = \"{t}\"\npool = \"build\"\nimages = {{ {} }}\n",
+            images.join(", ")
+        ));
+    }
+    out
+}
+
+/// The name of each package with a build on `target`.
+fn on(jobs: &[Value], target: &str) -> BTreeSet<String> {
+    let of: Vec<Value> = jobs
+        .iter()
+        .filter(|j| j["payload"]["target"] == target)
+        .cloned()
+        .collect();
+    names(&of)
+}
+
+/// Queues `n` more builds that only the sweep wants, for `target`, whose
+/// image is `image`: what a target without a runner is left with.
+async fn fill(reg: &Reg, target: &str, image: usize, from: usize, n: usize) {
+    let state = reg.state();
+    let mut ob = registry_store::Outbox::new();
+    for i in from..from + n {
+        let source: registry_types::Digest = digest(1_000_000 + i).parse().unwrap();
+        ob.job(registry_store::kinds::build_job(
+            &format!("build:fill:{target}:{i}"),
+            source,
+            "build",
+            &registry_worker_kit::build::capability(target, "4.5", &digest(image)),
+            json!({ "target": "none", "source": { "package": "fill" },
+                    "image_digest": digest(image) }),
+            1_000,
+            priority::BUILD_SWEEP,
+            false,
+        ));
+    }
+    registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now())
+        .await
+        .unwrap();
+}
+
+/// Ends `n` of them (they were built).
+async fn drain(reg: &Reg, target: &str, n: usize) {
+    sqlx::query(
+        "UPDATE jobs SET state = 'done' WHERE id IN (SELECT id FROM jobs
+            WHERE state = 'queued' AND idempotency_key LIKE $1 LIMIT $2)",
+    )
+    .bind(format!("build:fill:{target}:%"))
+    .bind(i64::try_from(n).unwrap())
+    .execute(reg.state().store.writer_pool())
+    .await
+    .unwrap();
+}
+
+/// The proxy `name`'s id.
+async fn proxy_id(reg: &Reg, name: &str) -> registry_types::id::RepoId {
+    let path = format!("/api/v1/orgs/default/repos/{name}");
+    let r = reg.admin_get(&path).await;
+    r.json()["id"].as_str().unwrap().parse().unwrap()
+}
+
 /// The proxy's sweep job, if it has one.
 async fn sweep_job(reg: &Reg) -> Option<Value> {
     let jobs = reg.jobs("build.full_sweep").await;
@@ -562,6 +645,7 @@ async fn a_walk_goes_on_where_it_was() {
                 fetched: 1,
                 looked: 100,
                 queued: 0,
+                left_out: BTreeSet::new(),
             };
             sqlx::query("UPDATE jobs SET result = $1 WHERE id = $2")
                 .bind(half.to_json().to_string())
@@ -664,6 +748,384 @@ async fn a_file_given_up_is_asked_for_a_week_later() {
         assert_eq!(up.file_hits("broken"), hits);
         assert_eq!(next_day(&reg, &clock, "2030-03-09").await.fetched, 1);
         assert!(up.file_hits("broken") > hits);
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// The names and targets of the sweep's events about a full target.
+static SAID: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+struct Said;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Said {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        #[derive(Default)]
+        struct Seen(String, String);
+        impl tracing::field::Visit for Seen {
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                if f.name() == "target" {
+                    self.1 = format!("{v:?}");
+                }
+            }
+            fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+                if f.name() == "event" {
+                    v.clone_into(&mut self.0);
+                }
+            }
+        }
+        if event.metadata().target() != "registry_build::sweep" {
+            return;
+        }
+        let mut s = Seen::default();
+        event.record(&mut s);
+        if s.0.starts_with("build.sweep_target_") {
+            SAID.lock().unwrap().push((s.0, s.1));
+        }
+    }
+}
+
+/// Review of PR 4, B2: a target whose runner is gone keeps its own share of
+/// waiting builds, is named in the log and the job's result, and holds no
+/// other target up. Once half its share is free the walk begins again for
+/// it, on the same day. With every target full the walk stays where it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_without_a_runner_holds_no_other_up() {
+    use registry_build::sweep::SWEEP_QUEUE;
+    use tracing_subscriber::layer::SubscriberExt;
+    let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Said));
+    for b in backends() {
+        SAID.lock().unwrap().clear();
+        let up = CranUpstream::start().await;
+        up.add_package("one", "1.0", "");
+        up.add_package("two", "1.0", "");
+        let text = targets(ON, &[X86, ARM], &["4.5"]);
+        let (reg, clock, _) = sched::start_leases(b, &text, Some(t0()), "30m").await;
+        sched::proxy(&reg, "cran", &up.url).await;
+        assert_eq!(walked(&reg, "2030-03-01").await.fetched, 2);
+
+        // No runner on arm64: its queue is full. The other goes on.
+        fill(&reg, ARM, 11, 0, SWEEP_QUEUE).await;
+        let s = next_day(&reg, &clock, "2030-03-02").await;
+        assert_eq!(s.left_out, set(&[ARM]));
+        assert_eq!(s.queued, 2);
+        let jobs = swept(&reg).await;
+        assert_eq!(on(&jobs, X86), set(&["one", "two"]));
+        assert_eq!(on(&jobs, ARM), set(&[]));
+        let stuck = ("build.sweep_target_stuck".to_owned(), ARM.to_owned());
+        assert_eq!(*SAID.lock().unwrap(), [stuck], "said once a walk");
+        several_ticks(&reg).await;
+        assert_eq!(on(&swept(&reg).await, ARM), set(&[]));
+
+        // A little room is not enough to look through the index again.
+        drain(&reg, ARM, SWEEP_QUEUE / 2 - 1).await;
+        several_ticks(&reg).await;
+        assert_eq!(on(&swept(&reg).await, ARM), set(&[]));
+        drain(&reg, ARM, 1).await;
+        let s = walked_again(&reg).await;
+        assert_eq!((s.day.as_str(), s.fetched), ("2030-03-02", 0));
+        assert_eq!(on(&swept(&reg).await, ARM), set(&["one", "two"]));
+
+        // Everything full: a run a day says so, and goes nowhere.
+        up.add_package("three", "1.0", "");
+        fill(&reg, ARM, 11, 2_000, SWEEP_QUEUE).await;
+        fill(&reg, X86, 1, 2_000, SWEEP_QUEUE).await;
+        SAID.lock().unwrap().clear();
+        clock.set(parse_utc_date("2030-03-03").unwrap() + 10 * 3_600_000);
+        let end = Instant::now() + WAIT;
+        loop {
+            several_ticks(&reg).await;
+            let job = sweep_job(&reg).await.unwrap();
+            let s = SweepState::of(Some(&job["result"])).unwrap();
+            if s.day == "2030-03-03" {
+                assert!(!s.complete && s.after.is_none(), "{s:?}");
+                assert_eq!(s.left_out, set(&[X86, ARM]));
+                break;
+            }
+            assert!(Instant::now() < end, "{s:?}");
+        }
+        several_ticks(&reg).await;
+        assert_eq!(SAID.lock().unwrap().len(), 2, "each target, once a day");
+        // One has room: the walk goes on, the same day.
+        drain(&reg, X86, SWEEP_QUEUE).await;
+        assert!(walked(&reg, "2030-03-03").await.complete);
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// The builds of real packages (the jobs listing is bounded).
+async fn swept(reg: &Reg) -> Vec<Value> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT payload FROM jobs WHERE kind = 'build' AND idempotency_key NOT LIKE 'build:fill:%'",
+    )
+    .fetch_all(reg.state().store.writer_pool())
+    .await
+    .unwrap();
+    rows.iter()
+        .map(|p| json!({ "payload": serde_json::from_str::<Value>(p).unwrap() }))
+        .collect()
+}
+
+/// Waits for a finished walk that left no target out.
+async fn walked_again(reg: &Reg) -> SweepState {
+    let end = Instant::now() + WAIT;
+    loop {
+        tick(reg).await;
+        quiet(reg).await;
+        let job = sweep_job(reg).await.unwrap();
+        let s = SweepState::of(Some(&job["result"])).unwrap();
+        if s.complete && s.left_out.is_empty() {
+            return s;
+        }
+        assert!(Instant::now() < end, "{s:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A run stops after 20 packages planned, or once it asked for 200 builds,
+/// and goes on after the last name it handled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_stops_at_its_plans_and_its_builds() {
+    for b in backends() {
+        // 25 packages on one pair; 12 on 24 pairs, of which the ninth
+        // passes 200.
+        let all = registry_build::target::SUPPORTED;
+        let cases: [(usize, &[&str], &[&str], u64); 2] = [
+            (25, &[X86], &["4.5"], 20),
+            (12, all, &["4.4", "4.5", "4.6"], 9),
+        ];
+        for (packages, on, minors, stops) in cases {
+            let up = CranUpstream::start().await;
+            for i in 0..packages {
+                up.add_package(&format!("pkg{i:02}"), "1.0", "");
+            }
+            let text = targets(ON, on, minors);
+            let (reg, _, _) = sched::start_leases(b, &text, Some(t0()), "30m").await;
+            sched::proxy(&reg, "cran", &up.url).await;
+            let s = walked(&reg, "2030-03-01").await;
+            assert_eq!(s.fetched, u32::try_from(packages).unwrap());
+            // The run after it, as the scheduler's next would be.
+            let state = reg.state();
+            let key = registry_store::kinds::build_full_sweep_key(proxy_id(&reg, "cran").await);
+            let mut job =
+                registry_store::JobRepo::job_by_key(&state.store, "build.full_sweep", &key)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            job.result = None;
+            let ob = state.builds.full_sweep(&job).await.unwrap();
+            let s = SweepState::of(ob.result.as_ref()).unwrap();
+            assert_eq!((s.looked, s.complete), (stops, false), "{s:?}");
+            assert_eq!(s.after, Some(format!("pkg{:02}", stops - 1)));
+            let pairs = u64::try_from(on.len() * minors.len()).unwrap();
+            assert_eq!(s.queued, stops * pairs);
+            let more = |k: &str| ob.jobs.iter().filter(|j| j.kind == k).count();
+            assert_eq!(more("build.full_sweep"), 1, "it goes on");
+            job.result = ob.result.clone();
+            let ob = state.builds.full_sweep(&job).await.unwrap();
+            let s = SweepState::of(ob.result.as_ref()).unwrap();
+            assert!(s.complete, "{s:?}");
+            assert_eq!(s.looked, u64::try_from(packages).unwrap());
+            reg.stop().await;
+            up.stop();
+        }
+    }
+}
+
+/// Two proxies: a walk, a cursor and a day's files each, and one build of
+/// the source both hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_proxies_are_swept_apart() {
+    for b in backends() {
+        let (up, other) = (CranUpstream::start().await, CranUpstream::start().await);
+        for u in [&up, &other] {
+            u.add_package("both", "1.0", "");
+        }
+        up.add_package("mine", "1.0", "");
+        up.add_package("more", "1.0", "");
+        let (reg, clock, _) = start(b, &format!("{ON}\nsweep_prefetch = 2"), &up).await;
+        sched::proxy(&reg, "second", &other.url).await;
+        let both = async |day: &str| {
+            clock.set(parse_utc_date(day).unwrap() + 10 * 3_600_000);
+            let end = Instant::now() + WAIT;
+            loop {
+                tick(&reg).await;
+                quiet(&reg).await;
+                let jobs = reg.jobs("build.full_sweep").await;
+                let mut done = std::collections::BTreeMap::new();
+                for j in &jobs {
+                    if let Some(s) = SweepState::of(Some(&j["result"]))
+                        && s.day == day
+                        && s.complete
+                    {
+                        done.insert(j["payload"]["repo_id"].as_str().unwrap().to_owned(), s);
+                    }
+                }
+                if done.len() == 2 {
+                    assert_eq!(jobs.len(), 2);
+                    let of = async |n: &str| done[&proxy_id(&reg, n).await.to_string()].clone();
+                    return (of("cran").await, of("second").await);
+                }
+                assert!(Instant::now() < end, "{jobs:#?}");
+            }
+        };
+        let (a, z) = both("2030-03-01").await;
+        assert_eq!((a.looked, a.fetched), (3, 2));
+        assert_eq!((z.looked, z.fetched), (1, 1), "a bound of its own");
+        both("2030-03-02").await;
+        both("2030-03-03").await;
+        let jobs = reg.jobs("build").await;
+        assert_eq!(names(&jobs), set(&["both", "mine", "more"]));
+        assert_eq!(jobs.len(), 3, "one build of what both hold: {jobs:#?}");
+        reg.stop().await;
+        up.stop();
+        other.stop();
+    }
+}
+
+/// Nodes of different configurations: a run leased by a node that still has
+/// `sweep` commits after the scheduler, which has it no more, cancelled the
+/// sweep's builds. The next pass cancels those too, and nothing walks on.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_older_configuration_still_queues_is_cancelled() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("one", "1.0", "");
+        up.add_package("two", "1.0", "");
+        let (reg, clock, on) = start(b, ON, &up).await;
+        walked(&reg, "2030-03-01").await;
+        // The other node's run, not committed yet.
+        let state = reg.state();
+        let key = registry_store::kinds::build_full_sweep_key(proxy_id(&reg, "cran").await);
+        let mut job = registry_store::JobRepo::job_by_key(&state.store, "build.full_sweep", &key)
+            .await
+            .unwrap()
+            .unwrap();
+        job.result = None;
+        let late = state.builds.full_sweep(&job).await.unwrap();
+        assert_eq!(late.jobs.iter().filter(|j| j.kind == "build").count(), 2);
+        drop(state);
+        let reg = reg
+            .restart_clocked(&on.replace(ON, OFF), clock.clone())
+            .await;
+        several_ticks(&reg).await;
+        assert!(reg.jobs("build").await.is_empty());
+        let state = reg.state();
+        registry_store::LifecycleRepo::write_outbox(&state.store, late, state.clock.now())
+            .await
+            .unwrap();
+        drop(state);
+        let end = Instant::now() + WAIT;
+        loop {
+            several_ticks(&reg).await;
+            let jobs = reg.jobs("build").await;
+            assert_eq!(jobs.len(), 2);
+            if jobs.iter().all(cancelled) {
+                break;
+            }
+            assert!(Instant::now() < end, "{jobs:#?}");
+        }
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// Review of PR 4, S1: a dependency whose build died for infrastructure is
+/// not queued again by the plan of a package that needs it, a publication's
+/// or the sweep's, before its backoff is over: what needs it is blocked.
+/// The retry sweep queues it when it is due, and what it blocked follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_dependency_keeps_its_backoff() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("zdep", "1.0", "");
+        up.add_package("aone", "1.0", "Imports: zdep\n");
+        up.add_package("btwo", "1.0", "Imports: zdep\n");
+        let lines = format!("{ON}\nretry_after = \"1h\"\nsweep_prefetch = 1");
+        let (reg, clock, _) = start(b, &lines, &up).await;
+        hosted(&reg, "internal-r").await;
+        publish(&reg, "internal-r", "basepkg", "1.0", "").await;
+        let dep = async |reg: &Reg, p: &str| {
+            let j = one(&reg.jobs("build").await, p).clone();
+            (
+                j["state"].as_str().unwrap().to_owned(),
+                j["last_error"].clone(),
+            )
+        };
+        let kill = async |reg: &Reg, p: &str| {
+            let id = one(&reg.jobs("build").await, p)["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            sqlx::query(
+                "UPDATE jobs SET state = 'dead', attempts = 3, finished_at = $1,
+                    last_error = 'runner.infrastructure: gone' WHERE id = $2",
+            )
+            .bind(clock.now())
+            .bind(id)
+            .execute(reg.state().store.writer_pool())
+            .await
+            .unwrap();
+        };
+        // A publication's plan.
+        wait_builds(&reg, 30, |j| of(j, "basepkg").len() == 1).await;
+        kill(&reg, "basepkg").await;
+        publish(&reg, "internal-r", "app", "1.0", "Imports: basepkg\n").await;
+        wait_builds(&reg, 30, |j| of(j, "app").len() == 1).await;
+        quiet(&reg).await;
+        assert_eq!(dep(&reg, "basepkg").await.0, "dead");
+        let (state, why) = dep(&reg, "app").await;
+        assert_eq!(state, "dead");
+        assert!(
+            why.as_str().unwrap().starts_with("build.blocked_by"),
+            "{why}"
+        );
+        // Due: queued again, and what it blocked with it.
+        clock.set(clock.now() + 3_700_000);
+        let end = Instant::now() + WAIT;
+        while dep(&reg, "basepkg").await.0 != "queued" || dep(&reg, "app").await.0 != "queued" {
+            assert!(Instant::now() < end);
+            tick(&reg).await;
+            quiet(&reg).await;
+        }
+
+        // The walks: one file a day, in name order; aone is first planned
+        // whole once zdep is held.
+        for day in 2..=4 {
+            next_day(&reg, &clock, &format!("2030-03-{day:02}")).await;
+        }
+        let jobs = reg.jobs("build").await;
+        assert_eq!(of(&jobs, "zdep").len(), 1, "{jobs:#?}");
+        kill(&reg, "zdep").await;
+        // Whatever waited on it is planned again by this day's walk.
+        sqlx::query("DELETE FROM jobs WHERE kind = 'build' AND idempotency_key IN (SELECT cache_key FROM build_subjects WHERE package IN ('aone', 'btwo'))")
+            .execute(reg.state().store.writer_pool())
+            .await
+            .unwrap();
+        let state = reg.state();
+        let key = registry_store::kinds::build_full_sweep_key(proxy_id(&reg, "cran").await);
+        let mut job = registry_store::JobRepo::job_by_key(&state.store, "build.full_sweep", &key)
+            .await
+            .unwrap()
+            .unwrap();
+        job.result = None;
+        let mut ob = state.builds.full_sweep(&job).await.unwrap();
+        ob.jobs.retain(|j| j.kind == "build");
+        assert!(ob.jobs.iter().any(|j| j.priority == priority::BUILD_SWEEP));
+        registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now())
+            .await
+            .unwrap();
+        assert_eq!(dep(&reg, "zdep").await.0, "dead", "not by the sweep either");
+        for p in ["aone", "btwo"] {
+            let (state, why) = dep(&reg, p).await;
+            assert_eq!(state, "dead", "{p}");
+            assert!(
+                why.as_str().unwrap().starts_with("build.blocked_by"),
+                "{why}"
+            );
+        }
+        drop(state);
         reg.stop().await;
         up.stop();
     }

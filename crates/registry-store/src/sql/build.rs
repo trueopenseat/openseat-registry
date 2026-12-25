@@ -15,6 +15,7 @@ use registry_types::{DecisionState, Digest, JobState, Millis, Principal, Princip
 use serde_json::{Value, json};
 use sqlx::any::AnyRow;
 use sqlx::{Any, Transaction};
+use std::collections::BTreeMap;
 
 /// Applies an outbox's build scheduler writes inside `tx`, after its jobs
 /// (E06 story 6.2). Every writer of build keys and of these rows runs in a
@@ -1330,13 +1331,34 @@ impl BuildRepo for SqlStore {
         Ok(ScopeEntered { cancelled, queued })
     }
 
-    async fn waiting_builds(&self, priority: i64) -> StoreResult<i64> {
-        sqlx::query_scalar(
-            "SELECT COUNT(*) FROM jobs WHERE kind = 'build' AND state IN ('queued', 'failed')
-                AND priority = $1",
+    async fn waiting_builds(&self, priority: i64) -> StoreResult<BTreeMap<String, i64>> {
+        let rows = sqlx::query(
+            "SELECT capabilities_required, COUNT(*) AS n FROM jobs
+             WHERE kind = 'build' AND state IN ('queued', 'failed') AND priority = $1
+             GROUP BY capabilities_required",
         )
         .bind(priority)
-        .fetch_one(&self.readers)
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        let mut out = BTreeMap::new();
+        for r in &rows {
+            let caps = super::json(r, "capabilities_required")?;
+            let first = caps.get(0).and_then(Value::as_str).unwrap_or("").to_owned();
+            *out.entry(first).or_insert(0) += get::<i64>(r, "n")?;
+        }
+        Ok(out)
+    }
+
+    async fn targets_leased(&self, since: Millis) -> StoreResult<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT s.target FROM build_attempts a
+             JOIN jobs j ON j.id = a.job_id
+             JOIN build_subjects s ON s.cache_key = j.idempotency_key
+             WHERE a.started_at >= $1 ORDER BY s.target",
+        )
+        .bind(since)
+        .fetch_all(&self.readers)
         .await
         .map_err(map_error)
     }
