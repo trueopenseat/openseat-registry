@@ -165,7 +165,8 @@ async fn sqlite_raises_at_first_use_and_says_so() {
         e[0].payload,
         serde_json::json!({ "from": 1, "to": SUPERSESSION, "cause": "single_node", "instance": "only" })
     );
-    // Never past this process, nor to a level the store does not have.
+    // Never past this process, though the store knows a later migration.
+    s.record_fake_migration(NEXT, 1, T0).await.unwrap();
     assert_eq!(s.require_level(NEXT, T0).await, Err(StoreError::NotFound));
 
     // The rows of processes that ended are not its fleet.
@@ -294,6 +295,74 @@ async fn manual_waits_for_the_operator() {
         s.require_level(SUPERSESSION, T0).await.unwrap();
         s.close().await;
     }
+}
+
+/// The lock of `sql/fleet.rs`, as its two numbers.
+const LOCK: &str = "(1718382447, hashtext(current_schema()))";
+
+/// A raise in progress holds back a look and a start, and both see its floor:
+/// a node it did not count never goes on below it. A look in progress holds
+/// back a raise, which then counts that node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_a_raise_and_a_look_exclude_each_other() {
+    use std::time::Duration;
+    let Some(db) = postgres().await else { return };
+    let new = open(&db, &newer("new")).await;
+    new.record_fake_migration(NEXT, 1, T0).await.unwrap();
+    let old = open(&db, &node("old")).await;
+    let begin = async |lock: &str| {
+        let mut tx = new.writer_pool().begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {lock}{LOCK}")))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    };
+
+    // A look in progress: the raise waits for it, and sees it.
+    unseen_for(&new, "old", 100_000).await;
+    let mut look = begin("pg_advisory_xact_lock_shared").await;
+    sqlx::query("UPDATE nodes SET seen_at = seen_at + 100000 WHERE instance = 'old'")
+        .execute(&mut *look)
+        .await
+        .unwrap();
+    let raise = tokio::spawn({
+        let new = new.clone();
+        async move { new.require_level(NEXT, T0).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!raise.is_finished());
+    look.commit().await.unwrap();
+    let why = waits(raise.await.unwrap());
+    assert_eq!(why, (FleetWait::OlderNodes, vec!["old".to_owned()]));
+
+    // A raise in progress: the look and the start wait for it, and see it.
+    let mut raise = begin("pg_advisory_xact_lock").await;
+    let look = tokio::spawn({
+        let old = old.clone();
+        async move { old.heartbeat(T0).await }
+    });
+    let start = tokio::spawn({
+        let target = db.target.clone();
+        async move { SqlStore::open_as(&target, &node("starts"), T0).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!look.is_finished() && !start.is_finished());
+    sqlx::query("UPDATE schema_migrations SET min_compatible = number WHERE number = $1")
+        .bind(NEXT)
+        .execute(&mut *raise)
+        .await
+        .unwrap();
+    raise.commit().await.unwrap();
+    assert_eq!(look.await.unwrap(), Ok(NEXT));
+    let start = start.await.unwrap();
+    assert!(
+        matches!(start, Err(StoreError::SchemaTooNew { db: NEXT, .. })),
+        "{:?}",
+        start.err()
+    );
+    old.close().await;
+    new.close().await;
 }
 
 /// Test 4: an older node that starts while the floor rises is either seen
