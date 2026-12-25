@@ -7,7 +7,8 @@ name: load-julia-general
 # `conformance/load/first-sync/julia-general.toml` says whether a miss of the
 # 30 s hold fails the run. Until it does, a read that is only slow is a
 # warning on the run and `missed` in its summary, and the run is green; a
-# server that dies, a wrong registry or a row that cannot be judged is red.
+# server that dies, a wrong registry, a row that cannot be judged or a
+# comparison with the base commit that did not come about is red.
 #
 # A workflow of its own because it takes long and only these paths can change
 # its result. release.yml does not run it while the gate is not enforced: the
@@ -53,12 +54,12 @@ env:
 
 jobs:
   # One job, so that one machine measures every profile. Its worst case is
-  # six reads, and two of the base's, given up after 10 min each, or served
-  # late and followed by 2 min of waiting for a render; and two release
-  # builds.
+  # nine reads: the five of the comparison with the base given up after
+  # 20 min each and the other four after 10, or served late and followed by
+  # 2 min of waiting for a render; and two release builds.
   first-sync:
     runs-on: ubuntu-24.04
-    timeout-minutes: 170
+    timeout-minutes: 220
     services:
       postgres:
         image: postgres:16

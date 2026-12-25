@@ -32,6 +32,7 @@ use registry_eco_julia::upstream::parse_registry;
 use registry_repo::types::UpstreamIndex;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -68,6 +69,7 @@ struct GateCfg {
 #[serde(deny_unknown_fields)]
 struct Limits {
     give_up_after: String,
+    compared_give_up_after: String,
     second_render_within: String,
 }
 
@@ -77,8 +79,16 @@ struct Runs {
     profiles: Vec<String>,
     reads: Vec<String>,
     /// The profiles whose `proxy` read is measured on another build too
-    /// ([`BASE`]), just before this one's.
-    compare: Vec<String>,
+    /// ([`BASE`]), and the order the two run in.
+    compare: BTreeMap<String, Vec<Build>>,
+}
+
+/// A build of the comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Build {
+    Base,
+    This,
 }
 
 /// Names the server binary of the commit to compare with: a test build, as
@@ -777,52 +787,80 @@ fn counted(row: &Value, field: &str) -> String {
     }
 }
 
-/// The rows measured on the base build, each over this build's own.
-fn compared(out: &mut String, doc: &Value) {
-    let base = doc["base"].as_array().map_or(&[][..], Vec::as_slice);
-    if base.is_empty() {
-        return;
-    }
-    out.push_str("\nAgainst the base, on this machine, the base first:\n\n| profile | build | served after (ms) | sync (ms) | observe | package_render | documents checked | documents written | peak RSS (kB) |\n|---|---|---|---|---|---|---|---|---|\n");
-    for b in base {
-        let head = doc["runs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|h| h["profile"] == b["profile"] && h["read"] == b["read"]);
-        for (name, r) in [("base", Some(b)), ("this", head)] {
-            let Some(r) = r else { continue };
-            let phase = |name: &str| {
-                let ps = r["sync"]["phases"].as_array().into_iter().flatten();
-                let p = ps.into_iter().find(|p| p["phase"] == name);
-                p.map_or_else(|| "not ended".to_owned(), |p| cell(&p["ms"]))
+/// Why the comparison with the base says nothing: the rows of it that are
+/// not there or did not finish. Empty: there is one for every profile that
+/// is to have it.
+fn no_comparison(doc: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let rows = doc["compared"].as_array().map_or(&[][..], Vec::as_slice);
+    for (profile, order) in doc["compare"].as_object().into_iter().flatten() {
+        let ran: Vec<&Value> = rows.iter().filter(|r| r["profile"] == **profile).collect();
+        for (i, build) in order.as_array().into_iter().flatten().enumerate() {
+            let why = match ran.get(i) {
+                None => "did not run",
+                Some(r) if cell(&r["gate"]).starts_with("broken") => "broke",
+                Some(r) if r["served_ms"].is_null() => "was not served",
+                Some(r) if r["sync"]["finished"] != true => "did not finish",
+                Some(_) => continue,
             };
-            let _ = writeln!(
-                out,
-                "| {} | {name} | {} | {} | {} | {} | {} | {} | {} |",
-                cell(&r["profile"]),
-                r["served_ms"].as_u64().map_or_else(
-                    || format!("not served ({})", cell(&r["gate"])),
-                    |n| n.to_string()
-                ),
-                if r["sync"]["finished"] == true {
-                    cell(&r["sync"]["ms"])
-                } else {
-                    "not finished".to_owned()
-                },
-                phase("observe"),
-                phase("package_render"),
-                counted(r, "blob_checks"),
-                counted(r, "blob_writes"),
-                cell(&r["peak_rss_kb"]),
-            );
+            out.push(format!(
+                "{profile} proxy, run {} ({}): {why}",
+                i + 1,
+                cell(build)
+            ));
         }
     }
+    out
+}
+
+/// The rows measured to compare this build with the base, as they ran.
+fn compared(out: &mut String, doc: &Value) {
+    let rows = doc["compared"].as_array().map_or(&[][..], Vec::as_slice);
+    if rows.is_empty() {
+        return;
+    }
+    out.push_str("\nAgainst the base, on this machine, in the order they ran:\n\n| profile | build | served after (ms) | sync (ms) | observe | package_render | documents checked | documents written | peak RSS (kB) |\n|---|---|---|---|---|---|---|---|---|\n");
+    for r in rows {
+        let phase = |name: &str| {
+            let ps = r["sync"]["phases"].as_array().into_iter().flatten();
+            let p = ps.into_iter().find(|p| p["phase"] == name);
+            p.map_or_else(|| "not ended".to_owned(), |p| cell(&p["ms"]))
+        };
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            cell(&r["profile"]),
+            cell(&r["compared_build"]),
+            r["served_ms"].as_u64().map_or_else(
+                || format!("not served ({})", cell(&r["gate"])),
+                |n| n.to_string()
+            ),
+            if r["sync"]["finished"] == true {
+                cell(&r["sync"]["ms"])
+            } else {
+                "not finished".to_owned()
+            },
+            phase("observe"),
+            phase("package_render"),
+            counted(r, "blob_checks"),
+            counted(r, "blob_writes"),
+            cell(&r["peak_rss_kb"]),
+        );
+    }
+    out.push_str("\nWhere the base ran first and each build once, the order and the spread are in the difference: only a clear margin counts. Where this build ran before and after the base, the base differs only if it is outside both.\n");
 }
 
 /// The report as a page (the job's summary).
 fn page(doc: &Value) -> String {
     let mut out = String::from("## Julia General-scale first sync\n\n");
+    let missing = no_comparison(doc);
+    if !missing.is_empty() {
+        let _ = writeln!(
+            out,
+            "**No comparison with the base:** {}.\n",
+            missing.join("; ")
+        );
+    }
     let m = &doc["machine"];
     let _ = writeln!(
         out,
@@ -982,7 +1020,8 @@ async fn run_all(
         },
         "notes": NOTES,
         "runs": [],
-        "base": [],
+        "compare": file.runs.compare,
+        "compared": [],
     });
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("conformance");
     std::fs::create_dir_all(&out).unwrap();
@@ -993,24 +1032,44 @@ async fn run_all(
     let mut verdicts = Vec::new();
     for profile in &file.runs.profiles {
         for read in &file.runs.reads {
-            if let Some(bin) = base
-                && read == "proxy"
-                && file.runs.compare.contains(profile)
-            {
-                // Judged by nobody: it is there to compare with.
-                let (row, _) = row_of(file, &up, bin, profile, read).await;
-                doc["base"].as_array_mut().unwrap().push(row);
+            // Without a base, this build once, as any other row.
+            let order = base
+                .filter(|_| read == "proxy")
+                .and_then(|_| file.runs.compare.get(profile));
+            let mut patient = file.clone();
+            if order.is_some() {
+                patient
+                    .limits
+                    .give_up_after
+                    .clone_from(&file.limits.compared_give_up_after);
             }
-            let (row, verdict) = row_of(file, &up, Path::new(BIN), profile, read).await;
-            doc["runs"].as_array_mut().unwrap().push(row);
-            verdicts.push((format!("{profile} {read}"), verdict));
-            // After each run: one that fails keeps those before it.
-            std::fs::write(
-                out.join(format!("{report}.json")),
-                serde_json::to_vec_pretty(&doc).unwrap(),
-            )
-            .unwrap();
-            std::fs::write(out.join(format!("{report}.md")), page(&doc)).unwrap();
+            let mut judged = false;
+            for build in order.map_or(&[Build::This][..], Vec::as_slice) {
+                let bin = match (build, base) {
+                    (Build::Base, Some(bin)) => bin,
+                    _ => Path::new(BIN),
+                };
+                let (row, verdict) = row_of(&patient, &up, bin, profile, read).await;
+                if order.is_some() {
+                    let mut row = row.clone();
+                    row["compared_build"] = json!(build);
+                    doc["compared"].as_array_mut().unwrap().push(row);
+                }
+                // The gate judges this build's first run; the others are
+                // there to compare with.
+                if *build == Build::This && !judged {
+                    judged = true;
+                    doc["runs"].as_array_mut().unwrap().push(row);
+                    verdicts.push((format!("{profile} {read}"), verdict));
+                }
+                // After each run: one that fails keeps those before it.
+                std::fs::write(
+                    out.join(format!("{report}.json")),
+                    serde_json::to_vec_pretty(&doc).unwrap(),
+                )
+                .unwrap();
+                std::fs::write(out.join(format!("{report}.md")), page(&doc)).unwrap();
+            }
         }
     }
     eprintln!("{}", page(&doc));
@@ -1019,13 +1078,14 @@ async fn run_all(
 
 /// Story 3 crit 1, 2 and 4, as `julia-general.toml` says: today a
 /// baseline. A read that was only slow is reported and does not fail it;
-/// anything else wrong does, once every row is written.
+/// anything else wrong does, a comparison with the base that is not there
+/// too, once every row is written.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a load run of minutes, on the gate's runner: the workflow load-julia-general.yml"]
 async fn general_scale_first_sync() {
     let file = run_file();
     let base = std::env::var_os(BASE).map(PathBuf::from);
-    let (_, verdicts) = run_all(&file, base.as_deref(), "load-julia-general-report").await;
+    let (doc, verdicts) = run_all(&file, base.as_deref(), "load-julia-general-report").await;
     for (run, v) in verdicts.iter().filter(|(_, v)| *v != Verdict::Met) {
         // A line GitHub shows on the run.
         println!(
@@ -1035,7 +1095,12 @@ async fn general_scale_first_sync() {
             file.gate.enforced
         );
     }
-    let failed = failures(file.gate.enforced, &verdicts);
+    let mut failed = failures(file.gate.enforced, &verdicts);
+    failed.extend(
+        no_comparison(&doc)
+            .into_iter()
+            .map(|why| format!("no comparison with the base: {why}")),
+    );
     assert!(failed.is_empty(), "the gate: {failed:#?}");
 }
 
@@ -1059,11 +1124,13 @@ async fn the_harness_measures_a_small_first_sync() {
     // no root render left to wait for.
     file.limits.second_render_within = "2s".to_owned();
     // The comparison too, here with this build itself.
-    file.runs.compare = vec!["sqlite-fs".to_owned()];
+    let twice = vec![Build::This, Build::Base, Build::This];
+    file.runs.compare = BTreeMap::from([("sqlite-fs".to_owned(), twice)]);
     let (doc, verdicts) = run_all(&file, Some(Path::new(BIN)), "load-julia-general-small").await;
-    let base = doc["base"].as_array().unwrap();
-    assert_eq!(base.len(), 1, "{doc:#}");
-    assert_eq!(base[0]["sync"]["finished"], true, "{doc:#}");
+    let compared = doc["compared"].as_array().unwrap();
+    let builds: Vec<&Value> = compared.iter().map(|r| &r["compared_build"]).collect();
+    assert_eq!(builds, ["this", "base", "this"], "{doc:#}");
+    assert_eq!(no_comparison(&doc), Vec::<String>::new(), "{doc:#}");
     assert!(
         verdicts
             .iter()
@@ -1258,9 +1325,13 @@ fn the_page_shows_a_miss() {
                    "sync": { "finished": false, "statements": 41,
                              "phases": [{ "phase": "parse", "ms": 7 }] } },
                  { "profile": "postgres-fs", "read": "proxy", "gate": "broken: x" }],
-        "base": [{ "profile": "sqlite-fs", "read": "proxy", "gate": "missed", "served_ms": 9_000,
-                   "sync": { "finished": true, "ms": 8_000, "blob_checks": 12,
-                             "phases": [{ "phase": "observe", "ms": 77 }] } }],
+        "compare": { "sqlite-fs": ["base", "this"] },
+        "compared": [{ "profile": "sqlite-fs", "compared_build": "base", "gate": "missed",
+                       "served_ms": 9_000,
+                       "sync": { "finished": true, "ms": 8_000, "blob_checks": 12,
+                                 "phases": [{ "phase": "observe", "ms": 77 }] } },
+                     { "profile": "sqlite-fs", "compared_build": "this", "gate": "missed",
+                       "served_ms": null, "sync": { "finished": false } }],
     });
     let text = page(&doc);
     for want in [
@@ -1273,7 +1344,50 @@ fn the_page_shows_a_miss() {
         "| sqlite-fs | base | 9000 | 8000 | 77 | not ended | 12 |",
         "| sqlite-fs | this | not served (missed) | not finished |",
         "broken: x",
+        "only a clear margin counts",
     ] {
         assert!(text.contains(want), "{want}: {text}");
+    }
+    // At the top, before any number.
+    let no = "**No comparison with the base:** sqlite-fs proxy, run 2 (this): was not served.";
+    let at = text.find(no).unwrap_or_else(|| panic!("{text}"));
+    assert!(at < text.find("Commit").unwrap(), "{text}");
+}
+
+/// A comparison is there only when each of its runs came to its end.
+#[test]
+fn a_comparison_needs_every_run_of_it() {
+    let row = |build: &str, served: Value, finished: bool, gate: &str| {
+        json!({ "profile": "postgres-fs", "compared_build": build, "gate": gate,
+                "served_ms": served, "sync": { "finished": finished } })
+    };
+    let good = |build: &str| row(build, json!(9), true, "missed");
+    let missing = |rows: Vec<Value>| {
+        no_comparison(
+            &json!({ "compare": { "postgres-fs": ["this", "base", "this"] },
+                               "compared": rows }),
+        )
+    };
+    let all = missing(vec![good("this"), good("base"), good("this")]);
+    assert!(all.is_empty(), "{all:?}");
+    for (bad, why) in [
+        (row("base", Value::Null, false, "missed"), "was not served"),
+        (row("base", json!(9), false, "missed"), "did not finish"),
+        (row("base", json!(9), true, "broken: x"), "broke"),
+    ] {
+        assert_eq!(
+            missing(vec![good("this"), bad, good("this")]),
+            [format!("postgres-fs proxy, run 2 (base): {why}")]
+        );
+    }
+    assert_eq!(missing(vec![good("this"), good("base")]).len(), 1);
+    // No base to compare with, on a run that should have one.
+    assert_eq!(missing(Vec::new()).len(), 3);
+    // The run file asks for a comparison, with the base in each.
+    let compare = run_file().runs.compare;
+    assert!(!compare.is_empty());
+    for (profile, order) in compare {
+        assert!(order.contains(&Build::Base), "{profile}");
+        assert!(order.contains(&Build::This), "{profile}");
     }
 }
