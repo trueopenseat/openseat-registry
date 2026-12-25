@@ -267,13 +267,24 @@ impl Replica {
     /// Starts the binary with `config` and `roles` (e.g. `serve,scheduler`),
     /// as `nobody` when running as root, and waits for its address.
     pub fn spawn(name: &str, config: &Path, roles: &str, log: &Path) -> Replica {
+        Self::spawn_with(name, config, roles, log, &[("OPENSEAT_LOG", "info")])
+    }
+
+    /// [`Replica::spawn`] with these environment variables.
+    pub fn spawn_with(
+        name: &str,
+        config: &Path,
+        roles: &str,
+        log: &Path,
+        env: &[(&str, &str)],
+    ) -> Replica {
         use std::os::unix::process::CommandExt;
         let err = std::fs::File::create(log).unwrap();
         let mut cmd = Command::new(BIN);
         cmd.args(["serve", "--config"])
             .arg(config)
             .args(["--role", roles])
-            .env("OPENSEAT_LOG", "info")
+            .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .stderr(err);
         if running_as_root() {

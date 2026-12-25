@@ -1138,8 +1138,16 @@ async fn update_repo(
     let mut ob = Outbox::new();
     // A virtual resolves through its own settings and its members': a save
     // of either renders the virtual's documents again.
+    // Any other's own documents depend on two of them: what a proxy lists
+    // (`index_mode`) and the type's parameters.
+    let lists = |x: &Repository| {
+        RepoSettings::parse(x.kind, &x.config)
+            .ok()
+            .map(|s| (s.index_mode, s.params))
+    };
     let mut rerender = match r.kind {
         RepoKind::Virtual => vec![r.id],
+        _ if lists(&r) != lists(&next) => vec![r.id],
         _ => Vec::new(),
     };
     rerender.extend(state.store.virtuals_with_member(r.id).await?);

@@ -6,13 +6,38 @@ use super::{
     event_from, get, index_doc_from, map_error,
 };
 use crate::model::{
-    AppliedMigration, Blob, BootstrapAdmin, ColumnInfo, Event, IndexDoc, Lease, ViewDoc,
+    AppliedMigration, Blob, BootstrapAdmin, ColumnInfo, Event, IndexDoc, Lease, Render, ViewDoc,
 };
 use crate::repo::{BootstrapRepo, EventRepo, IndexDocRepo, LeaseRepo, StoreMeta, StoreResult};
 use registry_types::Millis;
 use registry_types::id::{RepoId, RowId};
 
+/// The order of index documents (`put_index_doc`, `delete_index_doc`): by
+/// `rendered_seq`, then by the order an ordered id begins with
+/// ([`Render::doc_id`]: characters 1 to 13, compared bytewise whatever the
+/// database's collation; character 15 is its version).
+/// A row a build from before that order wrote has an id without one, and
+/// gives way at an equal seq, as it does to that build.
 impl IndexDocRepo for SqlStore {
+    async fn begin_render(&self, now: Millis) -> StoreResult<Render> {
+        // `last_at` rises by at least 1 per render, so no two renders of
+        // the fleet share an order; `value` stays, so `seq` has no gap
+        // (AD-26: later events take a time no earlier, as from each other).
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE event_seq SET last_at = {}(last_at + 1, $1)
+             WHERE id = 1 RETURNING value, last_at",
+            self.greatest()
+        )))
+        .bind(now)
+        .fetch_one(&self.writer)
+        .await
+        .map_err(map_error)?;
+        Ok(Render {
+            seq: get(&row, "value")?,
+            order: get(&row, "last_at")?,
+        })
+    }
+
     async fn put_index_doc(&self, doc: &IndexDoc, blob: &Blob) -> StoreResult<()> {
         let mut tx = self.begin().await?;
         sqlx::query(
@@ -25,16 +50,21 @@ impl IndexDocRepo for SqlStore {
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO index_docs (id, repo_id, doc_key, variant, digest, media_type,
                 rendered_seq, script_digest, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (repo_id, doc_key, variant) DO UPDATE SET
-                digest = excluded.digest, media_type = excluded.media_type,
+                id = excluded.id, digest = excluded.digest, media_type = excluded.media_type,
                 rendered_seq = excluded.rendered_seq, script_digest = excluded.script_digest,
                 updated_at = excluded.updated_at
-             WHERE index_docs.rendered_seq <= excluded.rendered_seq",
-        )
+             WHERE index_docs.rendered_seq < excluded.rendered_seq
+                OR (index_docs.rendered_seq = excluded.rendered_seq
+                    AND (substr(index_docs.id, 15, 1) <> '8'
+                         OR substr(excluded.id, 15, 1) <> '8'
+                         OR substr(index_docs.id, 1, 13){bytewise} <= substr(excluded.id, 1, 13)))",
+            bytewise = self.bytewise()
+        )))
         .bind(doc.id.to_string())
         .bind(doc.repo_id.to_string())
         .bind(doc.doc_key.clone())
@@ -56,16 +86,21 @@ impl IndexDocRepo for SqlStore {
         repo: RepoId,
         doc_key: &str,
         variant: &str,
-        rendered_seq: i64,
+        render: Render,
     ) -> StoreResult<()> {
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM index_docs
-             WHERE repo_id = $1 AND doc_key = $2 AND variant = $3 AND rendered_seq <= $4",
-        )
+             WHERE repo_id = $1 AND doc_key = $2 AND variant = $3
+                AND (rendered_seq < $4
+                     OR (rendered_seq = $4
+                         AND (substr(id, 15, 1) <> '8' OR substr(id, 1, 13){bytewise} <= $5)))",
+            bytewise = self.bytewise()
+        )))
         .bind(repo.to_string())
         .bind(doc_key.to_owned())
         .bind(variant.to_owned())
-        .bind(rendered_seq)
+        .bind(render.seq)
+        .bind(render.doc_id().to_string()[..13].to_owned())
         .execute(&self.writer)
         .await
         .map_err(map_error)?;
