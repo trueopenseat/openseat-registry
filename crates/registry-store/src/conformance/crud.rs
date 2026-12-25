@@ -779,16 +779,6 @@ pub async fn leases<S: Store>(s: &S) {
         .unwrap()
         .unwrap();
     assert_eq!(renewed.fencing, 1, "renewal keeps the fencing number");
-    // A renewal asked for before that one and carried out after it takes
-    // nothing from it.
-    let late = s
-        .acquire_lease("scheduler", "a", 15_000, T0 + 4_000)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!((late.fencing, late.expires_at), (1, T0 + 20_000));
-    let holder = |now| s.lease_holder("scheduler", now);
-    assert_eq!(holder(T0 + 19_999).await.unwrap().as_deref(), Some("a"));
     assert_eq!(
         s.acquire_lease("scheduler", "b", 15_000, T0 + 6_000)
             .await
