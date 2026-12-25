@@ -25,6 +25,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The commit and what it merges into (its first parent).
+          fetch-depth: 2
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - name: Format
@@ -35,6 +38,11 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Dependency rule
         run: cargo xtask check-deps
+      # Story 6.7: a node's level is its migrations' highest number. The
+      # first parent is the branch a pull request merges into as it was when
+      # this ran, and main before the merge on main itself.
+      - name: Migration numbers only grow
+        run: cargo xtask migrations --base HEAD^1
       # Story 5.3 review F44: the vendored r-hub rules' commands (run as
       # root by clients) match their committed list and digest.
       - name: Vendored sysreqs rules
@@ -320,6 +328,13 @@ jobs:
       # feed entry on the bytes it replaced.
       - name: R rebuilds supersede binaries (story 6.7) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test build_supersede --locked
+      # Story 6.7 (rulings F535-F539): the fleet floor: node records, raises
+      # against starts and looks (advisory locks: Postgres only), and a node
+      # that stops itself.
+      - name: Fleet floor (story 6.7) on Postgres ${{ matrix.postgres }}
+        run: |
+          cargo test -p registry-store --test fleet --locked
+          cargo test -p registry-server --features test-fixtures --test fleet --locked
       # Story 7.1 crit 1-6 (E07 R1-R5): the pypi type's Simple API, legacy
       # upload, proxy hold, virtuals and dated views, proxy timings.
       - name: PyPI repositories (story 7.1) on Postgres ${{ matrix.postgres }}

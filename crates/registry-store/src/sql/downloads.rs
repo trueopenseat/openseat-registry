@@ -126,7 +126,7 @@ impl DownloadRepo for SqlStore {
         if rows.is_empty() {
             return Ok(());
         }
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_ungated().await?;
         for d in rows {
             sqlx::query(
                 "INSERT INTO download_log (id, at, principal_kind, principal_id, token_id, org_id,
@@ -161,7 +161,7 @@ impl DownloadRepo for SqlStore {
         if counts.is_empty() {
             return Ok(());
         }
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_ungated().await?;
         for c in counts {
             sqlx::query(
                 "INSERT INTO download_agg (day, repo_id, digest, decision_id, count)

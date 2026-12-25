@@ -12,6 +12,7 @@ mod blobs;
 mod builds;
 mod eco;
 mod federation;
+mod fleet;
 mod gate;
 mod git;
 mod identity;
@@ -46,7 +47,27 @@ pub fn router(state: State) -> Router {
             state.clone(),
             session_origin,
         ))
+        // Outermost: a node the fleet left behind answers nothing else.
+        .layer(axum::middleware::from_fn_with_state(state.clone(), fenced))
         .with_state(state)
+}
+
+/// E06 story 6.7 (F535): nothing but the health probes is answered by a node
+/// that may be, or is, older than the fleet floor.
+async fn fenced(
+    axum::extract::State(state): axum::extract::State<State>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !matches!(req.uri().path(), "/healthz" | "/readyz")
+        && let Err(e) = state.fleet.admit().await.map_err(Error::from)
+    {
+        let code = HeaderValue::from_static(e.code.as_str());
+        let mut resp = ApiError(e).into_response();
+        resp.headers_mut().insert(eco::ERROR_HEADER, code);
+        return resp;
+    }
+    next.run(req).await
 }
 
 /// `/oauth/token` requests per source IP and minute
@@ -247,6 +268,7 @@ impl IntoResponse for ApiError {
 pub fn retry_after(resp: &mut Response, e: &Error, pending: Option<u64>) {
     let secs = match e.code {
         RegistryCode::RequestBusy => Some(registry_repo::UPLOAD_RETRY_AFTER_SECS),
+        RegistryCode::FleetNodeStale => Some(5),
         RegistryCode::ProxyFirstFetchPending => Some(pending.unwrap_or(5)),
         RegistryCode::SnapshotRenderPending => Some(registry_repo::RENDER_PENDING_RETRY_AFTER_SECS),
         _ => None,
@@ -315,18 +337,25 @@ async fn healthz() -> &'static str {
 }
 
 async fn readyz(axum::extract::State(state): axum::extract::State<State>) -> Response {
-    let (store, blobs) = state.readiness().await;
+    // As a request is answered: a node whose last look is old looks again.
+    let looked = tokio::time::timeout(std::time::Duration::from_secs(2), state.fleet.admit());
+    let ((store, blobs), looked) = tokio::join!(state.readiness(), looked);
     let word = |ok: bool| if ok { "ok" } else { "error" };
-    let status = if store && blobs {
+    let fleet = match looked {
+        Ok(Ok(())) => "ok",
+        Ok(Err(registry_store::StoreError::SchemaTooNew { .. })) => "fenced",
+        Ok(Err(_)) | Err(_) => "stale",
+    };
+    let status = if store && blobs && fleet == "ok" {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (
-        status,
-        axum::Json(serde_json::json!({ "store": word(store), "blobs": word(blobs) })),
-    )
-        .into_response()
+    let mut body = serde_json::json!({ "store": word(store), "blobs": word(blobs) });
+    if fleet != "ok" {
+        body["fleet"] = serde_json::json!(fleet);
+    }
+    (status, axum::Json(body)).into_response()
 }
 
 #[cfg(test)]
