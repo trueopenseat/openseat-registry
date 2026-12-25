@@ -14,6 +14,7 @@ pub mod imports;
 pub mod jobs;
 pub mod reopen;
 pub mod signin_logs;
+pub mod supersede;
 pub mod trust;
 pub mod upstream;
 pub mod upstream_bulk;
@@ -122,6 +123,15 @@ where
     build::a_cancelled_build_loses_its_band(&open().await).await;
     build::a_scope_and_a_publication_never_miss_each_other(&open().await).await;
     imports::import_sources_and_binary_imports(&open().await).await;
+    supersede::a_rebuild_takes_the_name_over(&open().await).await;
+    supersede::a_lost_race_writes_nothing(&open().await).await;
+    supersede::an_unpublished_source_gets_no_rebuild(&open().await).await;
+    supersede::only_built_binaries_are_superseded(&open().await).await;
+    supersede::a_superseded_binary_comes_back(&open().await).await;
+    supersede::a_hold_follows_the_bytes(&open().await).await;
+    supersede::a_verdict_in_between_is_seen(&open().await).await;
+    supersede::a_move_between_two_pages_is_not_missed(&open().await).await;
+    supersede::one_name_two_rebuilds(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
     concurrency::concurrent_leases_grant_each_job_once(&open().await).await;
@@ -251,6 +261,7 @@ pub(crate) fn stage_write(
             publish_basis: None,
             published_required: None,
             derived_from: None,
+            superseded_by: None,
         },
         artifact,
         hold: None,

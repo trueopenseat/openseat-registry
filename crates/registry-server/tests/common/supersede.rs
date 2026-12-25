@@ -1,0 +1,103 @@
+//! E06 story 6.7: a rebuild handed over as the planner will (the story's
+//! second pull request), for the tests of the store and the gate.
+
+use super::Reg;
+use super::build::TARGET;
+use registry_lifecycle::{SupersedeCause, Supersession};
+use registry_store::{Decision, LifecycleRepo};
+use registry_types::{Digest, Result};
+use sqlx::Connection;
+
+pub fn why(cause: SupersedeCause) -> Supersession {
+    Supersession {
+        cause,
+        old_key: "build:old".into(),
+        new_key: "build:new".into(),
+    }
+}
+
+pub async fn holder(reg: &Reg, repo: &str, package: &str, filename: &str) -> Decision {
+    let st = reg.state();
+    let r = repository(reg, repo).await;
+    st.store
+        .current_decision_for_file(r.id, package, "1.0", filename)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("{repo} holds no {filename}"))
+}
+
+pub async fn repository(reg: &Reg, repo: &str) -> registry_store::Repository {
+    use registry_store::{OrgRepo, RepositoryRepo};
+    let store = &reg.state().store;
+    let org = store.org_by_name("default").await.unwrap().unwrap();
+    store
+        .repository_by_name(org.id, repo)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+pub async fn digest_of(reg: &Reg, d: &Decision) -> Digest {
+    let a = reg.state().store.artifact(d.artifact_id).await.unwrap();
+    a.unwrap().digest
+}
+
+/// Another build of `package` 1.0 (told apart by `r_version`), stored as a
+/// runner's output and recorded as built with `deps`; its bytes.
+pub async fn rebuilt(
+    reg: &Reg,
+    package: &str,
+    r_version: &str,
+    source: Digest,
+    deps: &[Digest],
+) -> Vec<u8> {
+    let bytes = registry_eco_r::fixture::binary_package(package, "1.0", r_version);
+    let body = registry_blob::bytes_stream(bytes::Bytes::from(bytes.clone()));
+    let blob = reg.state().repos.put_output(body, 1 << 24).await.unwrap();
+    let mut db = super::writable_db(reg).await;
+    let key = format!("build:{package}:{r_version}");
+    let size = i64::try_from(bytes.len()).unwrap();
+    sqlx::query(
+        "INSERT INTO build_keys (cache_key, source_digest, package, version, target, r_minor,
+            image_digest, state, binary_digest, binary_size, created_at, updated_at)
+         VALUES ($1, $2, $3, '1.0', $4, '4.5', 'sha256:bb', 'built', $5, $6, 1, 1)",
+    )
+    .bind(key.clone())
+    .bind(source.to_string())
+    .bind(package.to_owned())
+    .bind(TARGET.to_owned())
+    .bind(blob.digest().to_string())
+    .bind(size)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    for d in deps {
+        sqlx::query("INSERT INTO build_deps (cache_key, digest) VALUES ($1, $2)")
+            .bind(key.clone())
+            .bind(d.to_string())
+            .execute(&mut db)
+            .await
+            .unwrap();
+    }
+    db.close().await.unwrap();
+    bytes
+}
+
+pub fn digest(bytes: &[u8]) -> Digest {
+    registry_blob::digest_of(bytes)
+}
+
+/// The rebuild `bytes` over the binary `old` of `repo`.
+pub async fn supersede(
+    reg: &Reg,
+    repo: &str,
+    old: &Decision,
+    bytes: &[u8],
+    cause: SupersedeCause,
+) -> Result<Decision> {
+    let r = repository(reg, repo).await;
+    let st = reg.state();
+    st.repos
+        .supersede_derived(&r, old, digest(bytes), &why(cause))
+        .await
+}

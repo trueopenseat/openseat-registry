@@ -462,7 +462,7 @@ impl TrustRepo for SqlStore {
             .collect();
         let sql = format!(
             "SELECT DISTINCT a.digest FROM decisions d JOIN artifacts a ON a.id = d.artifact_id
-             WHERE d.current = 1
+             WHERE d.current IN (1, 2)
                AND (d.state IN ('scanning', 'published', 'yanked', 'awaiting_review')
                     OR (d.state = 'quarantined'
                         AND (d.reason IS NULL OR d.reason <> 'lifecycle.admin_quarantine')))

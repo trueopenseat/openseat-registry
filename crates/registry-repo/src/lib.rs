@@ -769,6 +769,66 @@ impl<S: Store + Send + Sync> Repos<S> {
         digest: Digest,
         names: (&str, &str, &str),
     ) -> Result<Decision> {
+        let (artifact, blob, facts) = self.derived_file(repo, digest, names).await?;
+        let d = match self
+            .lifecycle
+            .stage_derived(
+                &Principal::system(),
+                repo,
+                artifact,
+                &blob,
+                facts,
+                source.id,
+            )
+            .await?
+        {
+            Staged::New(d, _) => d,
+            Staged::Existing(d) if d.state == DecisionState::Staged => d,
+            Staged::Existing(d) => return Ok(d),
+        };
+        match self.lifecycle.publish_derived(repo, &d).await {
+            Ok(d) => Ok(d),
+            // Another result published the same bytes first.
+            Err(e) if e.code == RegistryCode::ConflictRevision => Ok(self
+                .store
+                .decision(d.id)
+                .await?
+                .ok_or(StoreError::NotFound)?),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Replaces the published built binary of decision `old` in `repo` with
+    /// the stored blob `digest`, another build of its source, under the same
+    /// file name (E06 story 6.7, owner decision F244): validated as
+    /// [`Self::ingest_derived`] does, then
+    /// [`Lifecycle::supersede_derived`]. A refusal by the type writes nothing.
+    pub async fn supersede_derived(
+        &self,
+        repo: &Repository,
+        old: &Decision,
+        digest: Digest,
+        why: &registry_lifecycle::Supersession,
+    ) -> Result<Decision> {
+        let names = (
+            old.package.as_str(),
+            old.version.as_str(),
+            old.filename.as_str(),
+        );
+        let (artifact, blob, facts) = self.derived_file(repo, digest, names).await?;
+        self.lifecycle
+            .supersede_derived(repo, old, artifact, &blob, facts, why)
+            .await
+    }
+
+    /// The stored blob `digest` as the repository type reads it under
+    /// `names` (package, version, file name), as it does an upload.
+    async fn derived_file(
+        &self,
+        repo: &Repository,
+        digest: Digest,
+        names: (&str, &str, &str),
+    ) -> Result<(NewArtifact, PromotedBlob, serde_json::Value)> {
         if !matches!(repo.kind, RepoKind::Hosted | RepoKind::Proxy) {
             return Err(Error::new(
                 RegistryCode::RepoKindMismatch,
@@ -814,32 +874,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             purl: v.purl.clone(),
             script_digest: t.script_digest().map(str::to_owned),
         };
-        let d = match self
-            .lifecycle
-            .stage_derived(
-                &Principal::system(),
-                repo,
-                artifact,
-                &blob,
-                facts,
-                source.id,
-            )
-            .await?
-        {
-            Staged::New(d, _) => d,
-            Staged::Existing(d) if d.state == DecisionState::Staged => d,
-            Staged::Existing(d) => return Ok(d),
-        };
-        match self.lifecycle.publish_derived(repo, &d).await {
-            Ok(d) => Ok(d),
-            // Another result published the same bytes first.
-            Err(e) if e.code == RegistryCode::ConflictRevision => Ok(self
-                .store
-                .decision(d.id)
-                .await?
-                .ok_or(StoreError::NotFound)?),
-            Err(e) => Err(e),
-        }
+        Ok((artifact, blob, facts))
     }
 
     /// The rows and event of `attestations` about `file`, for the stage's

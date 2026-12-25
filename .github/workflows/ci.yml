@@ -315,6 +315,11 @@ jobs:
       # target switched off and on, the per-target cap.
       - name: R build matrix control plane (story 6.5) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test build_matrix --locked
+      # Story 6.7 (E06 R2, R3; owner decision F244): a rebuild takes a built
+      # binary's file name over; dated views, holds, yanks, verdicts and a
+      # feed entry on the bytes it replaced.
+      - name: R rebuilds supersede binaries (story 6.7) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test build_supersede --locked
       # Story 7.1 crit 1-6 (E07 R1-R5): the pypi type's Simple API, legacy
       # upload, proxy hold, virtuals and dated views, proxy timings.
       - name: PyPI repositories (story 7.1) on Postgres ${{ matrix.postgres }}
