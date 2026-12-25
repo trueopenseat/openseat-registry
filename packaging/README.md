@@ -769,20 +769,28 @@ bioconductor = true
   are installed from source where a build needs them and get no binary.
 - **Which dependencies.** Every dependency, and theirs, other than R's base
   and recommended packages must be published in the same release repository,
-  in any tree. A package that needs one from CRAN is not built, and nothing
-  shows it as failed: publish the dependency there, and the package is
-  planned again. Most software packages of a real release depend on CRAN
-  packages. Story 6.6 lifts this limit.
+  in any tree. A package that needs one from CRAN is not built, and is not a
+  failure: publish the dependency there, and the package is planned again.
+  Most software packages of a real release depend on CRAN packages, so
+  expect this often. `not_built` of the source's decision (`GET
+  /api/v1/decisions/{id}`) names what is missing, with the reason
+  `dependency_not_in_repository`. The coverage report counts these packages
+  per release repository and lists the packages they lack, the most needed
+  first. Story 6.6 lifts this limit.
 - **Which R.** The release's own R minor (the repository's `r_minor`
   parameter), not the three minors CRAN packages get. A target without an
   image for that minor builds nothing for the release.
 - **Hosted repositories** are built at the hosted tier. **Proxies** are built
-  on demand: each software package the proxy publishes counts as a request
-  for each target, while `on_demand` is in `[build] policy`. Once a proxy has
-  made 10,000 such requests in a UTC day, its further packages are planned
-  after midnight. Like every on-demand build, they do not stop at
-  `daily_cpu_hours`; only `max_concurrent` holds them back. Leave
-  Bioconductor off if you proxy a release and do not want that.
+  on demand, while `on_demand` is in `[build] policy`: anyone who may read
+  the proxy and fetches a source causes its builds. They run in the backlog
+  (priority 63): after hosted publications and CRAN's on-demand requests,
+  before ranked builds. **Set `[build] daily_cpu_hours` to limit them.** Once
+  the day's hours are spent they wait for the next day, as ranked builds do.
+  With no `daily_cpu_hours`, only `max_concurrent` limits them: at the
+  defaults (4 builds of 2 CPUs) up to 192 CPU-hours a day, and ranked builds
+  wait behind them. Apart from that, a proxy makes at most about 10,000
+  requests a UTC day, one per package version and target, and plans the rest
+  after midnight. A package spends none while a dependency is missing.
 - **Where they are.** Under
   `/<org>/<repo>/packages/<release>/bioc/bin/linux/<target>/<r-minor>/src/contrib/`,
   as `PACKAGES`, `PACKAGES.gz` and the files; in virtual repositories and
@@ -804,21 +812,25 @@ Switching it off again leaves CRAN's builds alone. Waiting builds are
 cancelled, a running one finishes and is published, and every binary stays
 listed and served, as for a target.
 
-**Coverage report.** It counts CRAN packages only, so it never counts these
-binaries as covered or missing. While the switch is off, its failure counts
-leave out the failed builds of releases, and it does not say that they
-exist; the list of failures (`GET /api/v1/builds/failures`) still shows
-them. While it is on, the counts include them.
+**Coverage report.** Its shares count CRAN packages only, so these binaries
+are never covered or missing there. Releases have a section of their own
+(`bioconductor`). While the switch is off it says `built: false`, and the
+failure counts leave out the failed builds of releases; the list of failures
+(`GET /api/v1/builds/failures`) still shows them. While it is on, the counts
+include them.
 
 **Upgrading.** Do not switch it on while a node of an older version runs or
-is paused. Such a node never publishes a release's binary anywhere, because
-it cannot read these jobs. But:
+is paused. Such a node cannot read these jobs, so it never publishes a
+release's binary, in a CRAN repository or anywhere else, and it does not end
+them. But:
 
-- it writes a release's listing without the binaries. They then stay
-  unlisted, also after the upgrade, until the package's listing is written
-  again (its next version, for example);
-- a build that a runner leases from it fails and is retried, and it takes no
-  result of one.
+- it writes a release's listing without the binaries;
+- if it is the scheduler, a package published then is not planned;
+- a build that a runner leases from it fails, and is retried later.
+
+If this happened, or after a rollback to an older version, upgrade every
+node, switch Bioconductor off, restart, and on again: the binaries are
+listed again and what is missing is built.
 
 ## Binary import (E06 story 6.4)
 

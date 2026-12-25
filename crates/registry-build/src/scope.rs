@@ -184,15 +184,14 @@ mod tests {
             c.in_scope(Family::Bioconductor, "rhel-8-arm64", "4.5", None)
                 .is_some()
         };
-        let mut off = cfg.clone();
-        off.bioconductor = false;
-        let mut cfg = cfg;
-        cfg.bioconductor = true;
-        assert!(bioc(&cfg) && cfg.builds_for(Family::Bioconductor));
+        let off = cfg.clone();
+        let mut on = cfg.clone();
+        on.bioconductor = true;
+        assert!(bioc(&on) && on.builds_for(Family::Bioconductor));
         assert!(!bioc(&off) && !off.builds_for(Family::Bioconductor));
         assert!(off.builds() && off.builds_for(Family::Cran));
         let cap = s.capability();
-        assert_eq!(cfg.scope_text(), [BIOCONDUCTOR_SCOPE, &cap]);
+        assert_eq!(on.scope_text(), [BIOCONDUCTOR_SCOPE, &cap]);
         assert_eq!(off.scope_text(), [cap]);
         let none = BuildConfig::default();
         assert!(!none.bioconductor, "off by default");

@@ -1052,7 +1052,7 @@ mod tests {
         let mut report = report(&c, &["4.5"], &[], &[]);
         assert!(
             report
-                .to_markdown()
+                .evidence_markdown()
                 .contains("Bioconductor releases: not built")
         );
         report.releases = Some(vec![r]);
