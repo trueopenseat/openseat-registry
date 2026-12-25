@@ -14,6 +14,7 @@
 mod build;
 mod downloads;
 mod federation;
+mod fleet;
 mod identity;
 mod imports;
 mod jobs;
@@ -28,10 +29,10 @@ mod trust;
 mod upstream;
 mod views;
 
-use crate::model::{AppliedMigration, NewEvent, Outbox};
+use crate::model::{AppliedMigration, NewEvent, Opening, Outbox};
 use crate::repo::{StoreError, StoreResult};
 use registry_types::Millis;
-use registry_types::id::EventId;
+use registry_types::id::{EventId, RowId};
 use sqlx::any::{AnyPoolOptions, AnyRow};
 use sqlx::{Any, AnyPool, Executor, Row, Transaction};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -113,6 +114,12 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         26,
         include_str!("../../migrations/sqlite/0026_binary_imports.sql"),
     ),
+    // 0028 is the fleet floor's (story 6.7); a renumbering at merge changes
+    // `level::FLEET` with it.
+    (
+        28,
+        include_str!("../../migrations/sqlite/0028_fleet_nodes.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -188,6 +195,12 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
         26,
         include_str!("../../migrations/postgres/0026_binary_imports.sql"),
     ),
+    // 0028 is the fleet floor's (story 6.7); a renumbering at merge changes
+    // `level::FLEET` with it.
+    (
+        28,
+        include_str!("../../migrations/postgres/0028_fleet_nodes.sql"),
+    ),
 ];
 
 /// Serialises migrations between Postgres replicas (`pg_advisory_xact_lock`).
@@ -231,7 +244,28 @@ pub struct SqlStore {
     pub(crate) backend: Backend,
     pub(crate) writer: AnyPool,
     pub(crate) readers: AnyPool,
+    /// This process as `nodes` records it.
+    pub(crate) node: Arc<Node>,
     _process_lock: Option<Arc<File>>,
+}
+
+/// The process that opened the store.
+pub(crate) struct Node {
+    pub(crate) id: RowId,
+    pub(crate) opening: Opening,
+    pub(crate) level: i64,
+}
+
+impl Node {
+    fn new(backend: Backend, opening: &Opening) -> Self {
+        Self {
+            id: RowId::new(),
+            level: opening
+                .test_level
+                .unwrap_or_else(|| SqlStore::newest_migration(backend)),
+            opening: opening.clone(),
+        }
+    }
 }
 
 impl std::fmt::Debug for SqlStore {
@@ -248,17 +282,49 @@ impl SqlStore {
     /// database holds a migration this binary cannot run on, and with
     /// [`StoreError::Unavailable`] if another process has the SQLite file.
     pub async fn open(target: &StoreTarget, now: Millis) -> StoreResult<SqlStore> {
+        Self::open_as(target, &Opening::default(), now).await
+    }
+
+    /// [`Self::open`] by a process that says who it is. It is recorded in
+    /// `nodes` before this returns, whoever it is, so that the fleet floor
+    /// never rises past a process that has the store open.
+    pub async fn open_as(
+        target: &StoreTarget,
+        opening: &Opening,
+        now: Millis,
+    ) -> StoreResult<SqlStore> {
         sqlx::any::install_default_drivers();
-        match target {
-            StoreTarget::Sqlite { path, readers } => Self::open_sqlite(path, *readers, now).await,
+        let store = match target {
+            StoreTarget::Sqlite { path, readers } => {
+                Self::open_sqlite(path, *readers, opening, now).await?
+            }
             StoreTarget::Postgres {
                 url,
                 max_connections,
-            } => Self::open_postgres(url, *max_connections, now).await,
+            } => Self::open_postgres(url, *max_connections, opening, now).await?,
+        };
+        // Migrated and recorded are two commits: the record waits for a
+        // raise in progress, which may itself wait for a table a migration
+        // holds. The floor is read again with the record, and nothing is
+        // served in between.
+        let floor = store.beat(now).await?;
+        if floor > store.node.level {
+            store.close().await;
+            return Err(StoreError::SchemaTooNew {
+                db: floor,
+                binary: store.node.level,
+            });
         }
+        Ok(store)
     }
 
-    async fn open_sqlite(path: &Path, readers: u32, now: Millis) -> StoreResult<SqlStore> {
+    async fn open_sqlite(
+        path: &Path,
+        readers: u32,
+        opening: &Opening,
+        now: Millis,
+    ) -> StoreResult<SqlStore> {
+        let node = Node::new(Backend::Sqlite, opening);
         let process_lock = lock_for_this_process(path)?;
         let url = format!("sqlite://{}", encode_path(path));
         let writer = AnyPoolOptions::new()
@@ -276,7 +342,7 @@ impl SqlStore {
             .connect(&format!("{url}?mode=rwc"))
             .await
             .map_err(map_error)?;
-        migrate(&writer, Backend::Sqlite, now).await?;
+        migrate(&writer, Backend::Sqlite, node.level, now).await?;
         let readers = AnyPoolOptions::new()
             .max_connections(readers.max(1))
             .after_connect(|conn, _| {
@@ -293,22 +359,30 @@ impl SqlStore {
             backend: Backend::Sqlite,
             writer,
             readers,
+            node: Arc::new(node),
             _process_lock: Some(Arc::new(process_lock)),
         })
     }
 
-    async fn open_postgres(url: &str, max: u32, now: Millis) -> StoreResult<SqlStore> {
+    async fn open_postgres(
+        url: &str,
+        max: u32,
+        opening: &Opening,
+        now: Millis,
+    ) -> StoreResult<SqlStore> {
+        let node = Node::new(Backend::Postgres, opening);
         let pool = AnyPoolOptions::new()
             .max_connections(max.max(2))
             .acquire_timeout(Duration::from_secs(10))
             .connect(url)
             .await
             .map_err(|e| StoreError::Unavailable(redact_url_error(&e.to_string(), url)))?;
-        migrate(&pool, Backend::Postgres, now).await?;
+        migrate(&pool, Backend::Postgres, node.level, now).await?;
         Ok(SqlStore {
             backend: Backend::Postgres,
             writer: pool.clone(),
             readers: pool,
+            node: Arc::new(node),
             _process_lock: None,
         })
     }
@@ -501,7 +575,7 @@ fn min_compatible(sql: &str) -> i64 {
 /// Applies pending migrations, each with its record in one transaction
 /// (AD-27). On Postgres the whole run holds an advisory lock, so one
 /// replica migrates and the others wait and then find nothing to do.
-async fn migrate(pool: &AnyPool, backend: Backend, now: Millis) -> StoreResult<()> {
+async fn migrate(pool: &AnyPool, backend: Backend, level: i64, now: Millis) -> StoreResult<()> {
     let mut tx = pool.begin().await.map_err(map_error)?;
     if backend == Backend::Postgres {
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -530,11 +604,11 @@ async fn migrate(pool: &AnyPool, backend: Backend, now: Millis) -> StoreResult<(
     .await
     .map_err(map_error)?;
     let applied = applied_migrations_on(&mut *tx).await?;
-    let newest = SqlStore::newest_migration(backend);
-    if let Some(too_new) = applied.iter().find(|m| m.min_compatible > newest) {
+    let floor = applied.iter().map(|m| m.min_compatible).max();
+    if let Some(floor) = floor.filter(|f| *f > level) {
         return Err(StoreError::SchemaTooNew {
-            db: too_new.min_compatible,
-            binary: newest,
+            db: floor,
+            binary: level,
         });
     }
     let done: Vec<i64> = applied.iter().map(|m| m.number).collect();
@@ -555,6 +629,11 @@ async fn migrate(pool: &AnyPool, backend: Backend, now: Millis) -> StoreResult<(
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;
+    }
+    if applied.is_empty() {
+        // A store born tracked: nothing that is not recorded in `nodes` has
+        // opened it, and from now on nothing can.
+        fleet::set_floor(&mut tx, crate::level::FLEET).await?;
     }
     tx.commit().await.map_err(map_error)?;
     Ok(())

@@ -1683,3 +1683,95 @@ mod tests {
         );
     }
 }
+
+/// Who opens the store, as `nodes` records it (E06 story 6.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opening {
+    pub instance: String,
+    /// The process's roles, comma separated.
+    pub roles: String,
+    /// Whether this process may raise the fleet floor itself, at the first
+    /// use of a feature that needs it (`fleet.finalize = "auto"`).
+    pub auto_finalize: bool,
+    /// Tests: the process is of a build whose newest migration is this one.
+    #[doc(hidden)]
+    pub test_level: Option<i64>,
+}
+
+impl Default for Opening {
+    fn default() -> Self {
+        Self {
+            instance: "unnamed".to_owned(),
+            roles: String::new(),
+            auto_finalize: true,
+            test_level: None,
+        }
+    }
+}
+
+/// A process that has the store open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FleetNode {
+    pub id: RowId,
+    pub instance: String,
+    pub roles: String,
+    /// The newest migration it knows.
+    pub level: i64,
+    pub started_at: Millis,
+    pub seen_at: Millis,
+    /// Seen within [`NODE_LIVE_MS`].
+    pub live: bool,
+}
+
+/// A process unseen for this long serves nothing any more: it stops
+/// answering [`NODE_FRESH_MS`] after its last look at the floor.
+pub const NODE_LIVE_MS: i64 = 90_000;
+
+/// How long a process may answer on one look at the floor.
+pub const NODE_FRESH_MS: i64 = 30_000;
+
+/// The fleet as this process reads it now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fleet {
+    /// The lowest level that may have the store open.
+    pub floor: i64,
+    /// This process.
+    pub id: RowId,
+    pub level: i64,
+    /// Every process that can start records itself.
+    pub tracked: bool,
+    /// Live ones first, then by instance and start.
+    pub nodes: Vec<FleetNode>,
+}
+
+/// Why the floor does not rise to `needs` by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FleetWait {
+    /// `fleet.finalize = "manual"`.
+    Manual,
+    /// The store is older than the record of its processes: nobody but the
+    /// operator knows whether an unrecorded one still runs.
+    Untracked,
+    /// Recorded processes below the level are live.
+    OlderNodes,
+}
+
+impl FleetWait {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Untracked => "untracked",
+            Self::OlderNodes => "older_nodes",
+        }
+    }
+}
+
+/// A feature's level is above the floor, and the floor does not rise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotFinalized {
+    pub needs: i64,
+    pub floor: i64,
+    pub why: FleetWait,
+    /// The live processes below `needs`, by instance.
+    pub blocked_by: Vec<String>,
+}

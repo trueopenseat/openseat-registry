@@ -62,7 +62,16 @@ openseat_error::codes! {
         BlobNoSpace => "blob.no_space", Some(503), Operator;
         StoreUnavailable => "store.unavailable", Some(503), Operator;
         StoreNoSpace => "store.no_space", Some(503), Operator;
-        StoreSchemaTooNew => "store.schema_too_new", None, Operator;
+        // E06 story 6.7: a running node answers it too, once the fleet
+        // floor rose past it.
+        StoreSchemaTooNew => "store.schema_too_new", Some(503), Operator;
+        // E06 story 6.7 (F536): a write that older nodes would misread, and
+        // the fleet floor cannot rise to it now (detail: needs, floor, why,
+        // blocked_by). Nothing is written.
+        FleetNotFinalized => "fleet.not_finalized", Some(409), Operator;
+        // E06 story 6.7 (F535): this node has not read the fleet floor for
+        // too long and cannot now; it answers again once it can.
+        FleetNodeStale => "fleet.node_stale", Some(503), Operator;
         StoreFencedOut => "store.fenced_out", None, Registry;
         ConfigInvalid => "config.invalid", None, Operator;
         ConfigUnknownKey => "config.unknown_key", None, Operator;
