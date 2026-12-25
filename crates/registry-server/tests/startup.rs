@@ -111,6 +111,47 @@ fn a_bundled_script_waits_for_a_place_in_the_pool() {
     holder.join().unwrap();
 }
 
+/// No thread is free for the operator's scripts: no change of the
+/// configuration helps, so it is not blamed. The place is held for as long
+/// as the test process lives.
+#[test]
+fn a_configured_script_no_thread_ran_is_no_config_error() {
+    let _one = ONE.blocking_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let mut conf = "[extensions.pool]\nthreads = 1\n".to_owned();
+    // All bundled names, so that no bundled script waits first.
+    for b in BUNDLED {
+        let path = dir.path().join(b.file_name);
+        std::fs::write(&path, script(b.name)).unwrap();
+        conf.push_str(&format!(
+            "[extensions.repo_types.{}]\nscript = \"{}\"\n",
+            b.name,
+            path.display()
+        ));
+    }
+    let c = config::parse(&conf).unwrap();
+    let types = registry_server::app::type_registry();
+    let ext = Extensions::new(&c, &types, Apis::HOST);
+    let pool = ext.pool().clone();
+    let long = Duration::from_secs(24 * 3600);
+    stall::next_load("holder", long);
+    std::thread::spawn(move || {
+        let mut l = ExtLimits::default();
+        l.load.wall = long;
+        StarlarkType::try_load_in(&pool, "holder.star", &script("holder"), l)
+    });
+    while ext.pool().live() == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let e = ext.load_config(&c, &types).unwrap_err();
+    assert_eq!(e.code.as_str(), "request.busy", "{}", e.message);
+    assert!(
+        e.message.contains("extensions.repo_types.") && e.message.contains("threads are in use"),
+        "{}",
+        e.message
+    );
+}
+
 /// The operator's script has the wall clock it is given, also in place of a
 /// bundled one.
 #[tokio::test(flavor = "multi_thread")]

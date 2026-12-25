@@ -134,9 +134,12 @@ fn load_named(
     Ok(t)
 }
 
-/// The wall clock of a bundled script's load, and how long a start waits
-/// for a place to load it in: only against a start that would hang for
-/// ever.
+/// The wall clock of a bundled script's load, and how long a start goes on
+/// asking for a place to load it in: only against a start that would hang
+/// for ever. The two add up, per script: a last attempt begun just before
+/// the 60 s are over may wait 5 s for its thread to start and then 60.1 s
+/// for the load, about 125 s; the three scripts load one after another, so
+/// a start takes at most about 375 s over them.
 const BUNDLED_LOAD_WAIT: Duration = Duration::from_secs(60);
 
 /// The limits of a bundled script: the shipped ones, but for the wall clock
@@ -178,23 +181,36 @@ fn load_bundled(
         };
         match e.fault {
             // Nothing ran: no thread was free, or the machine did not
-            // start one.
+            // create or start one.
             Some(RegistryCode::RequestBusy) if Instant::now() < give_up => {
                 tracing::warn!(repo_type = %b.name, error = %e, "waiting to load a bundled Starlark repository type");
                 std::thread::sleep(Duration::from_millis(100));
             }
-            _ => return Err(bundled_error(b.name, e)),
+            _ => {
+                let what = format!("bundled repository type {}", b.name);
+                return Err(bundled_error(&what, e));
+            }
         }
     }
 }
 
 /// Why a bundled script does not load. A limit that depends on the machine
 /// keeps its own code: the configuration is not at fault.
-fn bundled_error(name: &str, e: registry_ext::LoadError) -> Error {
-    let what = format!("bundled repository type {name}");
+fn bundled_error(what: &str, e: registry_ext::LoadError) -> Error {
     match e.fault {
         Some(code) => Error::new(code, format!("{what}: {}", e.message)),
-        None => config_error(&what, e.message),
+        None => config_error(what, e.message),
+    }
+}
+
+/// Why a script from the configuration does not load. Its wall clock is the
+/// configuration's to set (`limits.load.wall`, up to the host cap) and
+/// stays a configuration error; that no thread ran it is the machine's
+/// fault.
+fn configured_error(key: &str, e: registry_ext::LoadError) -> Error {
+    match e.fault {
+        Some(code @ RegistryCode::RequestBusy) => Error::new(code, format!("{key}: {}", e.message)),
+        _ => config_error(key, e.message),
     }
 }
 
@@ -348,7 +364,7 @@ impl Extensions {
                 limits,
                 self.apis,
             )
-            .map_err(|p| config_error(&key, p.message))?;
+            .map_err(|e| configured_error(&key, e))?;
             tracing::info!(repo_type = %name, script_digest = %t.digest(), "loaded a Starlark repository type from config");
             types.replace(Arc::new(t));
         }
@@ -1089,7 +1105,7 @@ mod tests {
                 fault,
                 api_unsupported: None,
             };
-            bundled_error("agent-plugin", e)
+            bundled_error("bundled repository type agent-plugin", e)
         };
         for code in [RegistryCode::ExtLimitExceeded, RegistryCode::RequestBusy] {
             assert_eq!(failed(Some(code)).code.as_str(), code.as_str());
