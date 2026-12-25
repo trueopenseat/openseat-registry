@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 starlark.workspace = true
+starlark_syntax.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true

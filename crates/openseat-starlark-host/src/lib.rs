@@ -21,13 +21,13 @@
 //! functions, `struct`, and whatever the prelude binds.
 
 mod convert;
+mod syntax;
 
 use starlark::codemap::FileSpanRef;
 use starlark::collections::SmallMap;
 use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, LibraryExtension, Module};
 use starlark::eval::{BeforeStmtFunc, BeforeStmtFuncDyn, Evaluator};
 use starlark::starlark_module;
-use starlark::syntax::{AstModule, Dialect, DialectTypes};
 use starlark::values::tuple::UnpackTuple;
 use starlark::values::{Heap, Value};
 use std::cell::{Cell, RefCell};
@@ -550,22 +550,6 @@ fn fault<T>(message: impl Into<String>) -> starlark::Result<T> {
     Err(starlark::Error::new_other(Fault(message.into())))
 }
 
-/// Starlark without `load`, types or f-strings (the Hub's dialect).
-fn dialect() -> Dialect {
-    Dialect {
-        enable_def: true,
-        enable_lambda: true,
-        enable_load: false,
-        enable_keyword_only_arguments: true,
-        enable_positional_only_arguments: false,
-        enable_types: DialectTypes::Disable,
-        enable_load_reexport: false,
-        enable_top_level_stmt: false,
-        enable_f_strings: false,
-        ..Dialect::Standard
-    }
-}
-
 /// The integer literal a script passes as `kwarg` to a top-level call of
 /// `call` (`repo_type(api = 2, ...)`), read from its syntax tree without
 /// running it, as decimal digits; `None` when the script does not parse,
@@ -592,8 +576,19 @@ pub fn declared_int(file_name: &str, text: &str, call: &str, kwarg: &str) -> Opt
             _ => None,
         }
     }
-    let ast = AstModule::parse(file_name, text.to_owned(), &dialect()).ok()?;
-    find(ast.statement(), call, kwarg)
+    // On a stack like an evaluation's: the caller's may be smaller.
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("openseat-starlark".to_owned())
+            .stack_size(THREAD_STACK)
+            .spawn_scoped(s, || {
+                let ast = syntax::parse(file_name, text.to_owned()).ok()?;
+                find(ast.statement(), call, kwarg)
+            })
+            .ok()?
+            .join()
+            .ok()?
+    })
 }
 
 /// What a script sees: standard functions and `struct`.
@@ -718,8 +713,8 @@ fn load_on_thread(
     state: &State,
 ) -> Result<FrozenModule, Failure> {
     let start = Instant::now();
-    let prelude_ast = AstModule::parse("prelude.star", prelude.to_owned(), &dialect())
-        .map_err(|e| Failure::Script(format!("the prelude: {}", describe(&e))))?;
+    let prelude_ast = syntax::parse("prelude.star", prelude.to_owned())
+        .map_err(|e| Failure::Script(format!("the prelude: {e}")))?;
     let prelude = Module::with_temp_heap(|module| {
         {
             let mut eval = evaluator(&module, state);
@@ -740,8 +735,7 @@ fn load_on_thread(
             .freeze()
             .map_err(|e| Failure::Script(format!("the prelude could not be kept: {e:?}")))
     })?;
-    let ast =
-        AstModule::parse(file_name, text, &dialect()).map_err(|e| Failure::Script(describe(&e)))?;
+    let ast = syntax::parse(file_name, text).map_err(Failure::Script)?;
     if !ast.loads().is_empty() {
         return Err(Failure::Script(
             "`load` is not available in a script".to_owned(),
