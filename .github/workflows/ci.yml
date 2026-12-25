@@ -330,6 +330,10 @@ jobs:
       # feed entry on the bytes it replaced.
       - name: R rebuilds supersede binaries (story 6.7) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test build_supersede --locked
+      # Story 6.5 crit 2, control plane (E06 R10): binaries of Bioconductor
+      # releases with the fake engine; one real build is in runner-podman.
+      - name: R builds of Bioconductor releases (story 6.5) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test build_bioconductor --locked
       # Story 6.7 (rulings F535-F539): the fleet floor: node records, raises
       # against starts and looks (advisory locks: Postgres only), and a node
       # that stops itself.
@@ -633,6 +637,14 @@ jobs:
           one ppm crit1_binaries_arrive_by_user_agent_on_ppm_paths
           one build_farm crit5_a_dependant_of_a_system_library_package_builds
           one r_clients r_clients_pass_uj7_leaving_ppm
+      # Story 6.5 crit 2: a package of a release repository and its
+      # dependency there, built in podman and listed in that repository.
+      - name: Bioconductor release package on podman
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          cargo test -p registry-server --features test-fixtures --locked --test build_bioconductor -- --exact --nocapture a_release_package_is_built_and_served 2>&1 | tee "$RUNNER_TEMP/build_bioconductor.log"
+          grep -q '^test result: ok\. 1 passed;' "$RUNNER_TEMP/build_bioconductor.log" || { echo "not exactly one test passed" >&2; exit 1; }
       # Story 6.3 crit 4 tooling at fixture scale: the evidence export and
       # the install-sample procedure (scripts/coverage-install-sample.sh)
       # on binaries built with this runner's pinned R (REGISTRY_TEST_REQUIRE_R

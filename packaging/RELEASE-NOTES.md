@@ -138,12 +138,30 @@
   **A runner configured for another architecture's target, which started
   before, no longer does.** There is a static runner archive for arm64
   hosts. CI has built a fixture closure of ten packages for R 4.5 on each of
-  the eight targets, on GitHub's hosted runners (run 51678078206,
-  2026-12-24); no reference build, and no build on another arm64 host, has
-  run.
+  the eight targets, on GitHub's hosted runners (run 51827355598,
+  2026-12-25), one of them with system libraries that only its dependencies
+  need; no reference build, and no build on another arm64 host, has run.
 
 - **`coverage-install-sample.sh --sysreqs`** installs each sampled binary's
   recorded system requirements in its container first.
+
+- **Binaries for Bioconductor release repositories.** A package published in
+  a Bioconductor release repository gets binaries on each enabled target,
+  listed in that repository only, when its dependencies are in that
+  repository. They are built for the release's one R minor. The limit: only
+  the software tree is built, and a package builds only when every package
+  it depends on, directly or not, is published in its own release
+  repository. One that needs a CRAN package is not built. Story 6.6 lifts
+  this limit; the decision view and the coverage report say which packages
+  wait for it. Off by default: switch it on with `[build] bioconductor =
+  true` once every node runs this version. A node of an older version writes
+  a release's listing without its binaries, and a dated view it wrote stays
+  that way. In a rare case it also publishes a release's binary into a CRAN
+  repository that holds the same source and dependencies; README.md says how
+  to find and remove one. Switching it on also builds the packages published before. In a
+  proxy, fetching a software package builds it. These builds run in the
+  backlog: set `daily_cpu_hours` to limit them, since without it only
+  `max_concurrent` does. See README.md, "Bioconductor releases".
 
 ### Fixed
 
@@ -186,6 +204,15 @@
 
 ### Known limitations
 
+- **Enable one R build target. More than one is not supported yet.**
+  Planning the builds has been measured with 20,000
+  packages on eight targets and three R minors, about 480,000 builds, and
+  did not end within the test's 5 hours: 124,200 builds were planned on
+  Postgres and 270,360 on SQLite, more slowly the more there were. The
+  longest commit took 4.7 s on Postgres and 1.6 s on SQLite, and a
+  publication waits for it. The test ran the scheduler's sweeps more often
+  than the default settings do, so an installation may do better; how much
+  has not been measured. Serving packages does not depend on it.
 - **A Starlark script can still end the server by the values it makes.** Two
   ways are known: a value nested tens of thousands deep that the script
   keeps or prints, and one very large allocation (`[0] * 2147483647`).
