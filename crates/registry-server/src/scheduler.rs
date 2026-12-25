@@ -395,8 +395,8 @@ where
     true
 }
 
-/// The build sweeps (story 6.3): dead builds retried and the build
-/// metrics computed. A pass that outlives this process's lease retries
+/// The build sweeps (story 6.3): dead builds retried, failed ones examined
+/// once (ruling F515) and the build metrics computed. A pass that outlives this process's lease retries
 /// nothing twice: each retry is conditional on the dead instance it read
 /// (`retry_dead_build` matches `finished_at`; conformance
 /// `build_subjects_triage_and_retry`).
@@ -466,7 +466,9 @@ async fn housekeeping_on_loop(
 }
 
 /// E06 story 6.3 crit 3: builds dead for infrastructure whose backoff is
-/// over are queued again, and what they blocked is planned again.
+/// over are queued again, and what they blocked is planned again. Ruling
+/// F515: failed builds not yet compared with the system requirements they
+/// would be sent now are planned again, a bounded number per sweep.
 async fn retry_dead_builds(state: &AppState) {
     if state.builds.config().targets.is_empty() {
         return;
@@ -475,8 +477,10 @@ async fn retry_dead_builds(state: &AppState) {
         Ok((n, ob)) => {
             // The re-plans of what a retried build blocked: one lost here
             // is planned again by the next sweep (story 6.3 review).
+            // So are the stamps of the failed keys it examined (ruling F515),
+            // written with their re-plans or not at all.
             let replans = ob.jobs.len();
-            if replans > 0
+            if (replans > 0 || !ob.builds.is_empty())
                 && let Err(e) =
                     registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now())
                         .await
