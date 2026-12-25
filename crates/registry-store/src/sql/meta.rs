@@ -165,6 +165,30 @@ impl IndexDocRepo for SqlStore {
         rows.iter().map(index_doc_from).collect()
     }
 
+    async fn index_doc_everywhere(
+        &self,
+        doc_key: &str,
+        variant: &str,
+    ) -> StoreResult<Vec<IndexDoc>> {
+        // `CROSS JOIN` has SQLite go through the repositories first.
+        let cols: Vec<String> = INDEX_DOC_COLS
+            .split(',')
+            .map(|c| format!("d.{}", c.trim()))
+            .collect();
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM repositories r CROSS JOIN index_docs d
+             WHERE d.repo_id = r.id AND d.doc_key = $1 AND d.variant = $2
+             ORDER BY r.id",
+            cols.join(", ")
+        )))
+        .bind(doc_key.to_owned())
+        .bind(variant.to_owned())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter().map(index_doc_from).collect()
+    }
+
     async fn index_docs_of_variant(
         &self,
         repo: RepoId,

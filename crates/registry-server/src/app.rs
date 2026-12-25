@@ -814,6 +814,10 @@ pub async fn start_with_apis(
         public_url.clone(),
     )
     .with_max_package_doc(config.limits.max_package_doc.0)
+    .with_store_connections(match config.store.backend {
+        StoreBackend::Sqlite => config.store.sqlite_readers,
+        StoreBackend::Postgres => config.store.max_connections,
+    })
     .with_proxy(
         ProxyConfig {
             max_held: usize::try_from(config.first_fetch.max_held).unwrap_or(usize::MAX),

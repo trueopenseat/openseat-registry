@@ -358,11 +358,38 @@ pub const DEFAULT_MAX_PACKAGE_DOC: u64 = 64 << 20;
 /// asked for it, so the package renders meanwhile share it (review F17).
 pub const ROOT_RENDER_DEBOUNCE_MS: i64 = 500;
 
-/// How many never rendered packages root renders render at once, all of
-/// this process's together (E09 story 3): half of the store's default
-/// connections (`store.max_connections`, `store.sqlite_readers`), each
-/// package using one at a time and holding its own files only.
-const FILLS: usize = 8;
+/// How many never rendered packages root renders render at once at most,
+/// all of this process's together (E09 story 3).
+const MAX_FILLS: usize = 8;
+
+/// That number on a machine of `cores` with `connections` to the store:
+/// half of these, each package using one at a time, so that requests and
+/// jobs have the rest; and two for each core, as a render waits for the
+/// store and the blobs about as long as it works.
+fn fills(connections: usize, cores: usize) -> usize {
+    (connections / 2).min(cores * 2).clamp(1, MAX_FILLS)
+}
+
+/// The packages a repository's root leaves out because they fail to render
+/// (E09 story 3), kept beside the root: `packages` at most
+/// [`NOT_RENDERED_LISTED`] of `count`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NotRendered {
+    pub count: usize,
+    pub packages: BTreeMap<String, RenderFailure>,
+}
+
+/// Why a package does not render, and since when.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RenderFailure {
+    pub error: String,
+    pub since: registry_types::Millis,
+}
+
+const NOT_RENDERED_LISTED: usize = 1_000;
+/// Where [`NotRendered`] is stored: no path is served from it.
+const NOT_RENDERED_KEY: &str = "@packages";
+const NOT_RENDERED_VARIANT: &str = "@not_rendered";
 
 /// Seconds a refused upload is told to wait (`Retry-After`).
 pub const UPLOAD_RETRY_AFTER_SECS: u64 = 1;
@@ -407,12 +434,23 @@ impl<S: Store + Send + Sync> Repos<S> {
             mcp_cache: Arc::new(search::CorpusCache::new(mcp::parse_corpus)),
             parts_read: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             parts_spliced: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            fills: Arc::new(Semaphore::new(FILLS)),
+            fills: Arc::new(Semaphore::new(1)),
             last_sync: Arc::default(),
             provenance: true,
             demand_jobs: Arc::new(|_, _, _, _| Vec::new()),
             max_package_doc: DEFAULT_MAX_PACKAGE_DOC,
         }
+    }
+
+    /// How many connections to its store this process has
+    /// (`store.max_connections`, `store.sqlite_readers`): bounds how many
+    /// packages a root render renders at once.
+    #[must_use]
+    pub fn with_store_connections(mut self, connections: u32) -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let connections = usize::try_from(connections).unwrap_or(usize::MAX);
+        self.fills = Arc::new(Semaphore::new(fills(connections, cores)));
+        self
     }
 
     /// The jobs written with each binary demand record (E06 story 6.2).
@@ -2087,11 +2125,13 @@ impl<S: Store + Send + Sync> Repos<S> {
         let shared = Arc::new((repo, t, ctx));
         let mut running = tokio::task::JoinSet::new();
         let mut rendered = 0usize;
-        let mut failed: Vec<(String, Error)> = Vec::new();
+        let mut failed: BTreeMap<String, Error> = BTreeMap::new();
         let mut ended = |r: std::result::Result<(String, Result<()>), tokio::task::JoinError>| {
             match r {
                 Ok((_, Ok(()))) => rendered += 1,
-                Ok((pkg, Err(e))) if of_the_type(&e) => failed.push((pkg, e)),
+                Ok((pkg, Err(e))) if of_the_type(&e) => {
+                    failed.insert(pkg, e);
+                }
                 Ok((_, Err(e))) => return Err(e),
                 Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
                 Err(e) => return Err(StoreError::Unavailable(e.to_string()).into()),
@@ -2120,21 +2160,107 @@ impl<S: Store + Send + Sync> Repos<S> {
         while let Some(r) = running.join_next().await {
             ended(r)?;
         }
+        let repo = &shared.0;
+        self.note_not_rendered(repo, &shared.1, &failed, render)
+            .await?;
         if failed.is_empty() {
             return Ok(());
         }
-        let repo = &shared.0;
         let mut ob = Outbox::new();
         for (pkg, e) in &failed {
             tracing::error!(repo = %repo.id, package = %pkg, code = %e.code, error = %e.message, "a package failed to render; the root does not list it until its render job succeeds");
             ob.job(registry_store::kinds::render_job(repo.id, Some(pkg)));
         }
-        if all && rendered == 0 {
-            return Err(failed.swap_remove(0).1);
+        if all
+            && rendered == 0
+            && let Some((_, e)) = failed.pop_first()
+        {
+            return Err(e);
         }
         self.store.write_outbox(ob, self.clock.now()).await?;
         (self.notify_jobs)();
         Ok(())
+    }
+
+    /// Keeps which packages of `repo` fail to render for its admins
+    /// ([`Self::not_rendered`]): readers of its index see nothing of them.
+    async fn note_not_rendered(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        failed: &BTreeMap<String, Error>,
+        render: Render,
+    ) -> Result<()> {
+        let before = self
+            .store
+            .index_doc(repo.id, NOT_RENDERED_KEY, NOT_RENDERED_VARIANT)
+            .await?;
+        if failed.is_empty() {
+            if before.is_some() {
+                self.store
+                    .delete_index_doc(repo.id, NOT_RENDERED_KEY, NOT_RENDERED_VARIANT, render)
+                    .await?;
+            }
+            return Ok(());
+        }
+        let before = self.not_rendered(repo).await?;
+        let now = self.clock.now();
+        let packages = failed.iter().take(NOT_RENDERED_LISTED).map(|(pkg, e)| {
+            let detail = e.detail.as_ref().and_then(|d| d["type_message"].as_str());
+            let failure = RenderFailure {
+                error: format!("{}: {}", e.code, detail.unwrap_or(&e.message)),
+                since: before.packages.get(pkg).map_or(now, |b| b.since),
+            };
+            (pkg.clone(), failure)
+        });
+        let missing = NotRendered {
+            count: failed.len(),
+            packages: packages.collect(),
+        };
+        let doc = types::Doc {
+            key: NOT_RENDERED_KEY.to_owned(),
+            variant: NOT_RENDERED_VARIANT.to_owned(),
+            media_type: "application/json".to_owned(),
+            bytes: serde_json::to_vec(&missing).unwrap_or_default(),
+        };
+        self.store_docs(repo, t, vec![doc], render).await
+    }
+
+    /// The packages the repository's root leaves out because they fail to
+    /// render, as its last root render found.
+    pub async fn not_rendered(&self, repo: &Repository) -> Result<NotRendered> {
+        let doc = self
+            .store
+            .index_doc(repo.id, NOT_RENDERED_KEY, NOT_RENDERED_VARIANT)
+            .await?;
+        Ok(match doc {
+            Some(d) => serde_json::from_slice(&self.doc_bytes(d.digest).await?).unwrap_or_default(),
+            None => NotRendered::default(),
+        })
+    }
+
+    /// How many packages are left out so, over all repositories of each
+    /// type this process has.
+    pub async fn not_rendered_by_type(&self) -> Result<BTreeMap<String, i64>> {
+        let mut out: BTreeMap<String, i64> = self
+            .types
+            .all()
+            .iter()
+            .map(|t| (t.manifest().name.clone(), 0))
+            .collect();
+        for d in self
+            .store
+            .index_doc_everywhere(NOT_RENDERED_KEY, NOT_RENDERED_VARIANT)
+            .await?
+        {
+            let missing: NotRendered =
+                serde_json::from_slice(&self.doc_bytes(d.digest).await?).unwrap_or_default();
+            if let Some(repo) = self.store.repository(d.repo_id).await? {
+                let n = i64::try_from(missing.count).unwrap_or(i64::MAX);
+                *out.entry(repo.repo_type).or_default() += n;
+            }
+        }
+        Ok(out)
     }
 
     /// Deletes the stored documents a type derives (story 9.1) that root
@@ -2367,20 +2493,26 @@ impl<S: Store + Send + Sync> Repos<S> {
         let (call_ctx, call_pkg) = (ctx.clone(), pkg.to_owned());
         // A type that panics on a package fails that package: not the root
         // that renders others beside it, nor the worker of its render job.
-        let docs = self
-            .with_type(t, move |t| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    t.render_package(&call_ctx, &call_pkg, &files)
-                }))
-                .unwrap_or_else(|_| {
-                    Err(TypeError::new(
-                        RegistryCode::ExtScriptError.as_str(),
-                        "the type panicked",
-                    ))
-                })
+        let run = move |t: &dyn RepoType| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                t.render_package(&call_ctx, &call_pkg, &files)
+            }))
+            .unwrap_or_else(|_| {
+                let code = RegistryCode::ExtScriptError;
+                Err(TypeError::new(code.as_str(), "the type panicked"))
             })
-            .await
-            .map_err(types::TypeError::into_render_error)?;
+        };
+        // Off the runtime's threads, a native type too: a package of
+        // hundreds of versions is work, and several render at once.
+        let rendered = if t.script_digest().is_none() {
+            let t = Arc::clone(t);
+            tokio::task::spawn_blocking(move || run(t.as_ref()))
+                .await
+                .map_err(|e| StoreError::Unavailable(e.to_string()))?
+        } else {
+            self.with_type(t, run).await
+        };
+        let docs = rendered.map_err(types::TypeError::into_render_error)?;
         let docs = qualify_parts(t.as_ref(), pkg, docs)?;
         for key in old_parts {
             if !docs
@@ -2570,6 +2702,9 @@ impl<S: Store + Send + Sync> Repos<S> {
             self.render_never_rendered(repo, names).await?;
             // With each package's own reads and writes of the stores.
             phases.end("package_render", &self.blobs);
+        } else {
+            self.note_not_rendered(repo, t, &BTreeMap::new(), render)
+                .await?;
         }
         let stored = self.store.index_doc_parts(repo.id).await?;
         // Story 5.3 (story 5.1 review F17): splice. Each aggregate doc is
@@ -3713,6 +3848,22 @@ pub(crate) fn key_members(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Half the connections and two a core, eight at most, one at least.
+    #[test]
+    fn packages_rendered_at_once_leave_connections_and_cores() {
+        for (connections, cores, want) in [
+            (16, 4, 8),
+            (16, 2, 4),
+            (100, 64, 8),
+            (8, 16, 4),
+            (2, 4, 1),
+            (1, 1, 1),
+            (0, 0, 1),
+        ] {
+            assert_eq!(fills(connections, cores), want, "{connections}, {cores}");
+        }
+    }
 
     #[tokio::test]
     async fn listings_are_read_to_their_end_page_by_page() {

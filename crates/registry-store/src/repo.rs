@@ -988,6 +988,13 @@ pub trait IndexDocRepo: Send + Sync {
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
+    /// The doc under `doc_key` and `variant` of each repository that has
+    /// one: two reads a repository, whatever its other docs.
+    fn index_doc_everywhere(
+        &self,
+        doc_key: &str,
+        variant: &str,
+    ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
     /// Every doc of one variant (story 9.1: a package's alias docs,
     /// `alias:<package>`), by key.
     fn index_docs_of_variant(

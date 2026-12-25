@@ -75,6 +75,9 @@ pub mod names {
     /// the packages that do not fit, code review 10.3 F1; a dated one is
     /// not written), by repository type.
     pub const AGGREGATE_OVERSIZE: &str = "registry.index.aggregate_oversize";
+    /// E09 story 3: packages that no repository's root lists because they
+    /// never rendered, now, by repository type.
+    pub const PACKAGES_NOT_RENDERED: &str = "registry.index.packages_not_rendered";
     /// E06 story 6.3 (R7, OKR-2; AD-21): the share of the imported top-N
     /// CRAN packages plus closure with a binary for R's current minor, by
     /// target (0 when the target has no image for it; review F424).
@@ -187,6 +190,7 @@ pub struct Metrics {
     pub jobs_dead: Counter<u64>,
     pub upstream_attempts: Counter<u64>,
     pub aggregate_oversize: Counter<u64>,
+    pub packages_not_rendered: Gauge<i64>,
     pub build_coverage: Gauge<f64>,
     pub build_minor_coverage: Gauge<f64>,
     pub build_untriaged_failures: Gauge<f64>,
@@ -314,6 +318,12 @@ impl Metrics {
                 .u64_counter(names::AGGREGATE_OVERSIZE)
                 .with_description(
                     "Aggregate documents not written because they would pass their type's max_bytes, by repository type.",
+                )
+                .build(),
+            packages_not_rendered: meter
+                .i64_gauge(names::PACKAGES_NOT_RENDERED)
+                .with_description(
+                    "Packages left out of their repository's root because they fail to render, by repository type.",
                 )
                 .build(),
             build_coverage: meter
@@ -476,6 +486,12 @@ impl Metrics {
     /// `n` policy quarantines released clean.
     pub fn released_clean(&self, n: u64) {
         self.quarantine_released_clean.add(n, &[]);
+    }
+
+    /// Packages of `repo_type` repositories left out of their roots now.
+    pub fn packages_not_rendered(&self, repo_type: &str, n: i64) {
+        self.packages_not_rendered
+            .record(n, &[KeyValue::new(attr::REPO_TYPE, repo_type.to_owned())]);
     }
 
     /// The false-quarantine rate now.

@@ -471,6 +471,7 @@ async fn housekeeping_on_loop(
         expire_exemptions(state).await;
         rearm_rescan_runs(state).await;
         report_false_quarantine_rate(state).await;
+        report_not_rendered(state).await;
         sweep_staging(state).await;
         sweep_sign_ins(state).await;
         sweep_federation_jti(state).await;
@@ -763,6 +764,21 @@ async fn expire_exemptions(state: &AppState) {
 async fn rearm_rescan_runs(state: &AppState) {
     if let Err(e) = state.lifecycle().rearm_rescan_runs().await {
         tracing::warn!(error = %e, "the rescan run sweep failed");
+    }
+}
+
+/// `registry.index.packages_not_rendered{repo_type}` of every type (E09
+/// story 3): 0 again once all render.
+async fn report_not_rendered(state: &AppState) {
+    match state.repos.not_rendered_by_type().await {
+        Ok(counts) => {
+            for (t, n) in counts {
+                state.lease.metrics.packages_not_rendered(&t, n);
+            }
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "counting the packages that do not render failed");
+        }
     }
 }
 

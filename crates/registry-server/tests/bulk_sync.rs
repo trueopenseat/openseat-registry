@@ -25,6 +25,8 @@ mod common;
 use common::cran_upstream::CranUpstream;
 use common::julia_upstream::FakePkgServer;
 use common::{Backend, Reg, backends};
+use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
 use registry_eco_julia::fixture::GENERAL_UUID;
 use registry_store::{
     IndexDocRepo, JobRepo, LeaseRepo, OrgRepo, Repository, RepositoryRepo, UpstreamFile,
@@ -758,6 +760,48 @@ async fn a_dead_nodes_turn_ends_with_its_lease() {
 struct Failing {
     cran: registry_eco_r::CranType,
     fails: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The threads its packages were rendered on.
+    on: std::sync::Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>>,
+}
+
+/// The process-wide meter provider, installed once.
+fn meters() -> &'static (SdkMeterProvider, InMemoryMetricExporter) {
+    static M: std::sync::OnceLock<(SdkMeterProvider, InMemoryMetricExporter)> =
+        std::sync::OnceLock::new();
+    M.get_or_init(|| {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        opentelemetry::global::set_meter_provider(provider.clone());
+        (provider, exporter)
+    })
+}
+
+/// `registry.index.packages_not_rendered` of `repo_type` after a sweep.
+async fn left_out(reg: &Reg, repo_type: &str) -> Option<i64> {
+    registry_server::scheduler::housekeeping(&reg.state(), true)
+        .await
+        .unwrap();
+    let (provider, exporter) = meters();
+    provider.force_flush().unwrap();
+    let mut last = None;
+    for rm in exporter.get_finished_metrics().unwrap() {
+        for m in rm.scope_metrics().flat_map(|sm| sm.metrics()) {
+            if m.name() != openseat_telemetry::names::PACKAGES_NOT_RENDERED {
+                continue;
+            }
+            let AggregatedMetrics::I64(MetricData::Gauge(g)) = m.data() else {
+                panic!("not a gauge");
+            };
+            for p in g.data_points() {
+                if p.attributes().any(|kv| kv.value.to_string() == repo_type) {
+                    last = Some(p.value());
+                }
+            }
+        }
+    }
+    last
 }
 
 mod failing {
@@ -791,6 +835,8 @@ mod failing {
             package: &str,
             files: &[MemberFileView],
         ) -> Result<Vec<Doc>, TypeError> {
+            let here = std::thread::current().id();
+            self.on.lock().unwrap().push(here);
             if self.fails.load(std::sync::atomic::Ordering::SeqCst) {
                 match package {
                     "p0002" => return Err(TypeError::new("cran.broken", "it does not render")),
@@ -821,6 +867,8 @@ mod failing {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_package_that_fails_to_render_is_left_to_its_job() {
     let _turn = turn().await;
+    // Before any registry of this test, which takes its instruments of it.
+    meters();
     for b in backends() {
         let up = CranUpstream::start().await;
         publish(&up, 6);
@@ -829,6 +877,7 @@ async fn a_package_that_fails_to_render_is_left_to_its_job() {
         types.replace(std::sync::Arc::new(Failing {
             cran: registry_eco_r::CranType::new(),
             fails: fails.clone(),
+            on: std::sync::Arc::default(),
         }));
         let dir = tempfile::tempdir().unwrap();
         let text = common::config_text(b, dir.path()).await.replacen(
@@ -849,6 +898,28 @@ async fn a_package_that_fails_to_render_is_left_to_its_job() {
         assert_eq!(r.status, StatusCode::OK, "{b:?}");
         assert_eq!(listed(r.body), ["p0000", "p0001", "p0004", "p0005"]);
         assert_eq!(renders(&reg, &repo).await, ["p0002", "p0003"], "{b:?}");
+        // Its admin sees which, why and since when; a reader does not.
+        let status = "/api/v1/orgs/default/repos/cran";
+        let seen = reg.admin_get(status).await.json()["not_rendered"].clone();
+        assert_eq!(seen["count"], 2, "{b:?}: {seen}");
+        for (i, (package, error)) in [
+            ("p0002", "ext.script_error: it does not render"),
+            ("p0003", "ext.script_error: the type panicked"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(seen["packages"][i]["package"], *package, "{seen}");
+            assert_eq!(seen["packages"][i]["error"], *error, "{seen}");
+        }
+        let since = seen["packages"][0]["since"].clone();
+        assert!(since.is_string(), "{seen}");
+        let public = reg.http.get(format!("{}{status}", reg.base)).send().await;
+        let public: Value = public.unwrap().json().await.unwrap();
+        assert_eq!(public["name"], "cran", "{public}");
+        assert_eq!(public.get("not_rendered"), None, "{public}");
+        assert_eq!(left_out(&reg, "cran").await, Some(2), "{b:?}");
+        assert_eq!(left_out(&reg, "julia").await, Some(0), "{b:?}");
         // It fails until it is dead, and says so.
         let end = Instant::now() + Duration::from_secs(60);
         loop {
@@ -865,11 +936,18 @@ async fn a_package_that_fails_to_render_is_left_to_its_job() {
             assert!(Instant::now() < end, "{b:?}: {dead:?}");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // A later failure of the same package is the same failure.
+        reg.state().repos.render_root(&repo).await.unwrap();
+        let seen = reg.admin_get(status).await.json()["not_rendered"].clone();
+        assert_eq!(seen["packages"][0]["since"], since, "{b:?}: {seen}");
         // The next render of the root takes them up again.
         fails.store(false, std::sync::atomic::Ordering::SeqCst);
         reg.state().repos.render_root(&repo).await.unwrap();
         let r = reg.get(&path).await;
         assert_eq!(listed(r.body).len(), 6, "{b:?}");
+        let now = reg.admin_get(status).await.json();
+        assert_eq!(now.get("not_rendered"), None, "{b:?}: {now}");
+        assert_eq!(left_out(&reg, "cran").await, Some(0), "{b:?}");
 
         fails.store(true, std::sync::atomic::Ordering::SeqCst);
         let bad = CranUpstream::start().await;
@@ -1042,4 +1120,31 @@ async fn a_cran_virtual_lists_a_member_from_its_first_sync_on() {
     })
     .await;
     up.stop();
+}
+
+/// A native type's render of a package is work for the processor: it does
+/// not hold up the threads that answer requests. Here there is one, which
+/// is this test's.
+#[tokio::test(flavor = "current_thread")]
+async fn a_package_is_not_rendered_on_a_thread_of_the_runtime() {
+    let _turn = turn().await;
+    let up = CranUpstream::start().await;
+    publish(&up, 6);
+    let on = std::sync::Arc::<std::sync::Mutex<Vec<_>>>::default();
+    let types = registry_server::app::type_registry();
+    types.replace(std::sync::Arc::new(Failing {
+        cran: registry_eco_r::CranType::new(),
+        fails: std::sync::Arc::default(),
+        on: on.clone(),
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let text = common::config_text(Backend::Sqlite, dir.path()).await;
+    let reg = common::start_text_with_types(Backend::Sqlite, dir, &text, types).await;
+    proxy(&reg, "cran", "cran", &up.url).await;
+    let r = reg.get(&format!("/default/cran/{INDEX}")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let on = on.lock().unwrap();
+    assert!(on.len() >= 6, "{on:?}");
+    let here = std::thread::current().id();
+    assert!(on.iter().all(|t| *t != here), "on the runtime's thread");
 }
