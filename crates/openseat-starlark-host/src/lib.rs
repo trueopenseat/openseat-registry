@@ -31,10 +31,9 @@ use starlark::starlark_module;
 use starlark::values::tuple::UnpackTuple;
 use starlark::values::{Heap, Value};
 use std::cell::{Cell, RefCell};
-use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 pub use serde_json::Value as Json;
@@ -42,37 +41,18 @@ pub use serde_json::Value as Json;
 /// The deepest call chain of a script. Starlark has no recursion.
 const MAX_CALL_DEPTH: usize = 64;
 
-/// The most heap one evaluation may have; a higher limit counts as this.
-/// The stack grows with the heap ([`stack_for`]), so this bounds it too.
-pub const MAX_HEAP: u64 = 1 << 30;
+/// The stack of an evaluation thread. A script's text nested as deep as is
+/// taken ([`syntax::MAX_NESTING`]) needs less than a quarter of it in a
+/// debug build. It is not enough for every value: `starlark` recurses over
+/// one that it freezes or formats, with no bound of its own, at up to 1.9
+/// KB a level, and tens of thousands of levels fit in the heap limits. Such
+/// a script still ends the process. A stack for all of them would take
+/// gigabytes, which a machine or a container may not have.
+const THREAD_STACK: usize = 64 << 20;
 
-/// Stack for each byte of heap. `starlark` recurses over a value when it
-/// freezes it, formats it (`str`, `%r`, `fail`, an error's message) and
-/// collects garbage, with no bound of its own. The worst measured is
-/// `str((1, (1, ...)))` in a debug build: 685 bytes of stack for a level of
-/// 32 bytes, so 21.4 to one (13.5 in a release build; tuples of one, when
-/// frozen, 17.8 and 14.6; everything else less).
-const STACK_PER_HEAP: u64 = 28;
-
-/// Stack for what a script nests past its heap limit before that is seen.
-/// The limit is checked before each statement and every thousand ticks. In
-/// between, each tick can add the levels of one expression, which
-/// [`syntax::MAX_NESTING`] bounds: at most 250 functions of 1851 bytes of
-/// stack each, or 500 tuples of 685; 463 MB for a thousand ticks.
-const STACK_PAST_HEAP: u64 = 640 << 20;
-
-/// The smallest stack an evaluation runs on, where the machine refuses a
-/// larger one. A script nested as deep as is taken needs less than a
-/// quarter of it in a debug build.
-const MIN_STACK: usize = 64 << 20;
-
-/// The stack of an evaluation that may use `heap` bytes and starts from
-/// values that took `kept` (the script's own, from its load): enough for
-/// the deepest value that fits. It is address space: only what is touched
-/// takes memory, and the system has it back when the thread ends.
-fn stack_for(kept: u64, heap: u64) -> usize {
-    let heap = kept.min(MAX_HEAP) + heap.min(MAX_HEAP);
-    usize::try_from(heap * STACK_PER_HEAP + STACK_PAST_HEAP).unwrap_or(usize::MAX / 2)
+/// No thread could be made (the system's limits, no memory for its stack).
+fn no_thread(e: &std::io::Error) {
+    tracing::error!(error = %e, stack = THREAD_STACK, "could not start a Starlark evaluation thread");
 }
 
 /// Bounds on the arguments of one host-function call.
@@ -96,7 +76,7 @@ pub struct Limits {
     /// every thousand).
     pub ticks: u64,
     /// Peak bytes of the script's heap plus bytes charged by host
-    /// functions; at most [`MAX_HEAP`].
+    /// functions.
     pub heap: u64,
     /// Host-side wall clock, from when the evaluation's thread starts
     /// running (not from when it is spawned). The caller waits at most 5 s
@@ -122,10 +102,8 @@ pub struct Limits {
 /// A bound on live evaluation threads, shared by everything that evaluates
 /// through it. A thread counts from its start until it ends, so one
 /// abandoned at its wall clock keeps its place until it stops: worst-case
-/// memory is the pool's size times the largest heap limit, and up to 21
-/// times that in stack while scripts format or keep values nested as deep
-/// as their heap allows. A full pool refuses the evaluation with
-/// [`Failure::Busy`] at once.
+/// memory is the pool's size times the largest heap limit. A full pool
+/// refuses the evaluation with [`Failure::Busy`] at once.
 #[derive(Clone, Debug)]
 pub struct Pool {
     inner: Arc<PoolInner>,
@@ -372,8 +350,6 @@ pub struct Script {
     module: FrozenModule,
     digest: String,
     pool: Pool,
-    /// The heap limit of its load: how large what it keeps may be.
-    kept: u64,
 }
 
 /// The result of an evaluation and what it used.
@@ -423,13 +399,11 @@ impl Script {
         let functions: Vec<String> = functions.iter().map(|f| (*f).to_owned()).collect();
         let digest = sha256_hex(text.as_bytes());
         let script_pool = pool.clone();
-        let kept = limits.heap;
-        on_thread(pool, limits, 0, host, move |state| {
+        on_thread(pool, limits, host, move |state| {
             load_on_thread(&file_name, text, &prelude, &functions, state).map(|module| Script {
                 module,
                 digest,
                 pool: script_pool,
-                kept,
             })
         })
     }
@@ -450,7 +424,7 @@ impl Script {
     ) -> Outcome<Json> {
         let module = self.module.clone();
         let function = function.to_owned();
-        let out = on_thread(&self.pool, limits, self.kept, host, move |state| {
+        let out = on_thread(&self.pool, limits, host, move |state| {
             call_on_thread(&module, &function, &args, state)
         });
         Outcome {
@@ -613,15 +587,16 @@ pub fn declared_int(file_name: &str, text: &str, call: &str, kwarg: &str) -> Opt
             _ => None,
         }
     }
-    // On a stack that holds what is taken: the caller's may be smaller.
+    // On a stack like an evaluation's: the caller's may be smaller.
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("openseat-starlark".to_owned())
-            .stack_size(MIN_STACK)
+            .stack_size(THREAD_STACK)
             .spawn_scoped(s, || {
                 let ast = syntax::parse(file_name, text.to_owned()).ok()?;
                 find(ast.statement(), call, kwarg)
             })
+            .inspect_err(no_thread)
             .ok()?
             .join()
             .ok()?
@@ -858,56 +833,28 @@ fn call_on_thread(
     })
 }
 
-/// Runs `job`, which starts from values that took `kept` bytes of heap, on
-/// a new thread with a fresh [`State`] holding `host`, and waits for it at
-/// most [`START_WAIT`] to start, then the wall-clock limit plus [`GRACE`].
+/// Runs `job` on a new thread with a fresh [`State`] holding `host`, and
+/// waits for it at most [`START_WAIT`] to start, then the wall-clock limit
+/// plus [`GRACE`].
 fn on_thread<H: Host, T: Send + 'static>(
     pool: &Pool,
     limits: &Limits,
-    kept: u64,
     host: H,
     job: impl FnOnce(&State) -> Result<T, Failure> + Send + 'static,
 ) -> Outcome<(T, H)> {
-    let stack = MIN_STACK..=stack_for(kept, limits.heap);
-    on_thread_after(pool, limits, host, START_WAIT, stack, || (), job)
-}
-
-/// Starts `run` on a thread with the largest `stack` the system gives,
-/// halving it down to the smallest. Linux refuses a stack larger than the
-/// machine's memory: there a script with ordinary values must still run,
-/// though one whose values nest deeper than the smaller stack holds ends
-/// the process, as it would by using up the memory.
-fn spawn(stack: RangeInclusive<usize>, run: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-    // Kept here until a thread takes it: `spawn` drops what it cannot run.
-    let run = Arc::new(Mutex::new(Some(run)));
-    let (smallest, mut stack) = stack.into_inner();
-    loop {
-        let run = Arc::clone(&run);
-        let spawned = std::thread::Builder::new()
-            .name("openseat-starlark".to_owned())
-            .stack_size(stack)
-            .spawn(move || {
-                let run = run.lock().ok().and_then(|mut r| r.take());
-                if let Some(run) = run {
-                    run();
-                }
-            });
-        match spawned {
-            Err(_) if stack / 2 >= smallest => stack /= 2,
-            other => return other.map(drop),
-        }
-    }
+    on_thread_after(pool, limits, host, START_WAIT, THREAD_STACK, || (), job)
 }
 
 /// As [`on_thread`], waiting `start_wait` for the thread to start.
 /// `before_start` runs on the new thread ahead of everything else: tests
-/// hold the thread there, as a machine that does not schedule it would.
+/// hold the thread there, as a machine that does not schedule it would, or
+/// ask for a `stack` no machine has, so that none is created.
 fn on_thread_after<H: Host, T: Send + 'static>(
     pool: &Pool,
     limits: &Limits,
     host: H,
     start_wait: Duration,
-    stack: RangeInclusive<usize>,
+    stack: usize,
     before_start: impl FnOnce() + Send + 'static,
     job: impl FnOnce(&State) -> Result<T, Failure> + Send + 'static,
 ) -> Outcome<(T, H)> {
@@ -923,58 +870,59 @@ fn on_thread_after<H: Host, T: Send + 'static>(
     let (tx, rx) = mpsc::channel::<(Result<(T, H), Failure>, Usage)>();
     let (start_tx, start_rx) = mpsc::channel::<()>();
     let abandoned = Arc::new(AtomicBool::new(false));
-    let thread_limits = Limits {
-        heap: limits.heap.min(MAX_HEAP),
-        ..limits.clone()
-    };
+    let thread_limits = limits.clone();
     let thread_abandoned = Arc::clone(&abandoned);
-    let spawned = spawn(stack, move || {
-        // Held until this thread is done, abandoned or not.
-        let slot = slot;
-        before_start();
-        // The wall clock starts here, where the thread runs, not where
-        // it was spawned.
-        let started = Instant::now();
-        // The caller gave up on the start: run nothing. (Giving up
-        // just after this send sets `abandoned`, which stops the
-        // evaluation at its first check.)
-        if start_tx.send(()).is_err() {
-            return;
-        }
-        // A limit too large for the clock means no deadline in
-        // practice.
-        let deadline = started
-            .checked_add(thread_limits.wall)
-            .unwrap_or_else(|| started + Duration::from_secs(100 * 365 * 24 * 3600));
-        let host = Rc::new(RefCell::new(host));
-        let state = Rc::new(State {
-            limits: thread_limits,
-            deadline,
-            abandoned: thread_abandoned,
-            charged: Cell::new(0),
-            read: Cell::new(0),
-            limit_hit: RefCell::new(None),
-            failure: RefCell::new(None),
-            host: host.clone(),
+    let spawned = std::thread::Builder::new()
+        .name("openseat-starlark".to_owned())
+        .stack_size(stack)
+        .spawn(move || {
+            // Held until this thread is done, abandoned or not.
+            let slot = slot;
+            before_start();
+            // The wall clock starts here, where the thread runs, not where
+            // it was spawned.
+            let started = Instant::now();
+            // The caller gave up on the start: run nothing. (Giving up
+            // just after this send sets `abandoned`, which stops the
+            // evaluation at its first check.)
+            if start_tx.send(()).is_err() {
+                return;
+            }
+            // A limit too large for the clock means no deadline in
+            // practice.
+            let deadline = started
+                .checked_add(thread_limits.wall)
+                .unwrap_or_else(|| started + Duration::from_secs(100 * 365 * 24 * 3600));
+            let host = Rc::new(RefCell::new(host));
+            let state = Rc::new(State {
+                limits: thread_limits,
+                deadline,
+                abandoned: thread_abandoned,
+                charged: Cell::new(0),
+                read: Cell::new(0),
+                limit_hit: RefCell::new(None),
+                failure: RefCell::new(None),
+                host: host.clone(),
+            });
+            CURRENT.with(|c| *c.borrow_mut() = Some(Rc::clone(&state)));
+            record_usage(Usage::default());
+            let result = job(&state);
+            let usage = USAGE.with(Cell::get);
+            CURRENT.with(|c| *c.borrow_mut() = None);
+            drop(state);
+            let result = match (result, Rc::try_unwrap(host)) {
+                (Ok(t), Ok(h)) => Ok((t, h.into_inner())),
+                (Err(f), _) => Err(f),
+                (Ok(_), Err(_)) => Err(Failure::Script("the host is still in use".to_owned())),
+            };
+            // Given back before the result, so a caller that goes on to
+            // the next evaluation finds the place free.
+            drop(slot);
+            let _ = tx.send((result, usage));
         });
-        CURRENT.with(|c| *c.borrow_mut() = Some(Rc::clone(&state)));
-        record_usage(Usage::default());
-        let result = job(&state);
-        let usage = USAGE.with(Cell::get);
-        CURRENT.with(|c| *c.borrow_mut() = None);
-        drop(state);
-        let result = match (result, Rc::try_unwrap(host)) {
-            (Ok(t), Ok(h)) => Ok((t, h.into_inner())),
-            (Err(f), _) => Err(f),
-            (Ok(_), Err(_)) => Err(Failure::Script("the host is still in use".to_owned())),
-        };
-        // Given back before the result, so a caller that goes on to
-        // the next evaluation finds the place free.
-        drop(slot);
-        let _ = tx.send((result, usage));
-    });
     if let Err(e) = spawned {
         // The system refused a thread or its stack: not the script's doing.
+        no_thread(&e);
         return Outcome {
             result: Err(Failure::Busy(format!(
                 "could not start an evaluation thread: {e}"

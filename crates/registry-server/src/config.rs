@@ -1094,9 +1094,7 @@ impl ExtensionsCfg {
     }
 
     /// Evaluation threads per process (`extensions.pool.threads`, default
-    /// 4): worst-case Starlark memory is this times the largest heap limit,
-    /// and up to 21 times that in stack for scripts that format or keep
-    /// values nested as deep as their heap allows.
+    /// 4): worst-case Starlark memory is this times the largest heap limit.
     pub fn threads(&self) -> usize {
         self.pool
             .as_ref()

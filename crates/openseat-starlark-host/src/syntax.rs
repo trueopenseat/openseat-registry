@@ -13,12 +13,11 @@ use starlark_syntax::lexer::{Lexer, Token};
 
 /// How deep a script may nest, as [`nesting`] counts it: at most 500
 /// brackets, 250 lambdas, or 1000 of what counts once. A debug build takes
-/// 20 KB of stack for a bracket, so 10 MB; the smallest stack is 64 MiB.
-/// The room for run-time values rests on it too ([`crate::stack_for`]).
+/// 20 KB of stack for a bracket, so 10 MB of an evaluation's 64 MiB.
 pub(crate) const MAX_NESTING: usize = 1000;
 
-/// What a `lambda` counts: a chain of them makes as many functions at
-/// once, which take the most stack of all values.
+/// What a `lambda` counts: of all that nests, a function takes the most
+/// stack when it is kept.
 const LAMBDA: usize = 4;
 
 /// Starlark without `load`, types or f-strings (the Hub's dialect).

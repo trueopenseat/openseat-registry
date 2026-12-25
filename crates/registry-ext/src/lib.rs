@@ -142,7 +142,7 @@ impl ExtLimits {
         let d = Self::default();
         let cap = |l: &Limits| Limits {
             ticks: l.ticks * 4,
-            heap: (l.heap * 4).min(openseat_starlark_host::MAX_HEAP),
+            heap: (l.heap * 4).min(1024 * MIB),
             wall: (l.wall * 4).min(Duration::from_secs(30)),
             result_nodes: l.result_nodes * 4,
             result_text: l.result_text * 4,
@@ -198,11 +198,7 @@ impl ExtLimits {
                     return Err(zero("heap"));
                 }
                 if v > cap.heap {
-                    return Err(format!(
-                        "{} of {} MiB (a call's stack grows with its heap)",
-                        over("heap"),
-                        cap.heap / MIB
-                    ));
+                    return Err(over("heap"));
                 }
                 l.heap = v;
             }
@@ -953,19 +949,6 @@ mod tests {
         ] {
             assert!(ExtLimits::with_overrides(&[(f.into(), o)]).is_err(), "{f}");
         }
-        // A heap over its cap is told what the cap is.
-        let e = ExtLimits::with_overrides(&[(
-            "load".into(),
-            LimitOverrides {
-                heap: Some(65 << 20),
-                ..Default::default()
-            },
-        )])
-        .unwrap_err();
-        assert_eq!(
-            e,
-            "`load.heap` is above the host cap of 64 MiB (a call's stack grows with its heap)"
-        );
         // Zero is refused as zero, not as over the cap.
         let e = ExtLimits::with_overrides(&[(
             "validate".into(),

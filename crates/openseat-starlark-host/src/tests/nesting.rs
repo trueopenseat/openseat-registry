@@ -143,12 +143,14 @@ fn nested(outer: &Form, run: usize, inner: &Form, times: usize) -> String {
             let ((a, d), (b, c)) = (outer(run), inner(1));
             format!("{}x{}", (a + &b).repeat(times), (c + &d).repeat(times))
         }
-        // An expression holds no block: each head has a run of it.
+        // An expression holds no block: the innermost head has the run.
         (Form::Expr(outer), Form::Block(inner)) => {
             let (a, b) = outer(run);
-            let (lines, to) = inner(times, at, &format!("{a}x{b}"));
-            text += &lines;
-            at = to;
+            for (n, e) in [(times, "x"), (1, &format!("{a}x{b}"))] {
+                let (lines, to) = inner(n, at, e);
+                text += &lines;
+                at = to;
+            }
             "x".to_owned()
         }
         // Half of the depth in blocks, the other in the innermost line.
@@ -174,19 +176,19 @@ fn nested(outer: &Form, run: usize, inner: &Form, times: usize) -> String {
 }
 
 /// `text`, loaded and called on a quarter of the
-/// smallest stack, and freed on one of 2 MiB, as the server's threads
+/// usual stack, and freed on one of 2 MiB, as the server's threads
 /// have; whether it was refused for its nesting, and else loaded.
 fn take_in(text: String) -> Result<bool, String> {
     let l = Limits {
         heap: 256 << 20,
         ..patient()
     };
-    let stack = MIN_STACK / 4..=MIN_STACK / 4;
+    let stack = THREAD_STACK / 4;
     let (one, start) = (Pool::new(1), START_WAIT);
     let free = move || {
         let f = ["f".to_owned()];
         let load = move |s: &State| load_on_thread("t.star", text, PRELUDE, &f, s);
-        let out = on_thread_after(&one, &l, TestHost, start, stack.clone(), || (), load);
+        let out = on_thread_after(&one, &l, TestHost, start, stack, || (), load);
         match out.result {
             Ok((module, _)) => {
                 let called = module.clone();
@@ -239,26 +241,23 @@ fn one_form() {
         assert_eq!(declared_int("t.star", &alone(n), "t", "api"), None);
     }
 
+    // Runs of it that each hold one of another form.
+    let run = 40;
     for (name, inner) in FORMS {
-        for run in [1, 40] {
-            let what = format!("{case} {run}, {name}");
-            // Far deeper than is taken, however it is counted.
-            // (An expression in the heads of blocks is no deeper for it.)
-            let limit = match (outer, inner) {
-                (Form::Expr(_), Form::Block(_)) => MAX_NESTING + 1,
-                _ => 2 * MAX_NESTING / run,
-            };
-            let deep = match inner {
-                Form::Block(_) => limit,
-                Form::Expr(_) => 4 * limit,
-            };
-            let make = |n| nested(outer, run, inner, n);
-            assert!(syntax::too_deep(&make(deep)), "{what} {deep}");
+        let what = format!("{case}, {name}");
+        // (Blocks around one run: as many as are taken.)
+        let limit = match (outer, inner) {
+            (Form::Expr(_), Form::Block(_)) => MAX_NESTING + 1,
+            _ => 2 * MAX_NESTING / run,
+        };
+        let make = |n| nested(outer, run, inner, n);
+        assert!(syntax::too_deep(&make(4 * limit)), "{what}");
+        let taken = most_taken(limit, make);
+        match take_in(make(taken)) {
+            Ok(true) => {}
             // Some pairs are no Starlark (`- not x`).
-            if run > 1 && syntax::parse("t.star", make(2)).is_ok() {
-                let taken = most_taken(limit, make);
-                assert_eq!(take_in(make(taken)), Ok(true), "{what} {taken}");
-            }
+            Err(e) if e.contains("Parse error") => {}
+            other => panic!("{what} {taken}: {other:?}"),
         }
     }
 }
@@ -404,77 +403,20 @@ fn a_flat_script_of_hundreds_of_terms_is_taken() {
     }
 }
 
-/// Ways to put a value in another: a function's parameter `p` holds the
-/// value so far.
-const VALUES: &[(&str, &str)] = &[
-    ("list", "[v]"),
-    ("list, appended", "append(v)"),
-    ("tuple", "(v,)"),
-    ("tuple of two", "(1, v)"),
-    ("dict", "{1: v}"),
-    ("struct", "struct(a = v)"),
-    ("struct in a dict", "{1: struct(a = v)}"),
-    ("closure", "closure(v)"),
-    ("default", "default(v)"),
-    ("method", "[(v,)].index"),
-    // Many for one tick, so that the heap limit is what ends them.
-    (
-        "tuples",
-        "((((((((((((((((v,),),),),),),),),),),),),),),),)",
-    ),
-    (
-        "tuples of two",
-        "(1, (1, (1, (1, (1, (1, (1, (1, (1, (1, (1, (1, (1, (1, (1, (1, v))))))))))))))))",
-    ),
-    (
-        "structs",
-        "struct(a = struct(a = struct(a = struct(a = struct(a = struct(a = v))))))",
-    ),
+/// Ways to put a value `v` in another, and how often: well within what the
+/// stack holds in a debug build. Values nested several times deeper still
+/// overflow it ([`THREAD_STACK`]).
+const VALUES: &[(&str, &str, usize)] = &[
+    ("lists", "[v]", 60_000),
+    ("tuples", "(v,)", 50_000),
+    ("tuples of two", "(1, v)", 40_000),
+    ("dicts", "{1: v}", 50_000),
+    ("structs", "struct(a = v)", 30_000),
+    ("closures", "closure(v)", 15_000),
 ];
 
-/// What recurses over a value: at the call, and at the load.
-const USES: &[&str] = &[
-    "len(str(v))",
-    "len(repr(v))",
-    "len(\"%r\" % (v,))",
-    "len(\"%s\" % [v])",
-    "len(\"{}\".format(v))",
-    "fail(v)",
-    "fail(\"no\", v)",
-    "{}[v]",
-    "v + 1",
-    "v()",
-    "v == [v]",
-    "sorted([v, v])",
-    "len({v: 1})",
-    "v",
-];
-
-/// A script that nests `n` values made by `step`, and then does `then`.
-fn values(step: &str, n: &str, then: &str) -> String {
-    format!(
-        "def append(p):
-    l = []
-    l.append(p)
-    return l
-def closure(p):
-    return lambda: p
-def default(p):
-    def g(a = p):
-        return a
-    return g
-def make(n):
-    v = ()
-    for i in range(n):
-        v = {step}
-    return v
-{then}
-",
-    )
-    .replace("make(N)", &format!("make({n})"))
-}
-
-/// The limits scripts load under in the server.
+/// The limits policies and types have in the server for a load, but for
+/// the wall clock.
 fn default_load() -> Limits {
     Limits {
         ticks: 100_000,
@@ -483,178 +425,89 @@ fn default_load() -> Limits {
     }
 }
 
-/// Loads `text` and calls its `f`, both under [`default_load`]: how it
-/// ended does not matter, that it did does. Whether the values were made.
-fn survives(text: &str) -> (bool, bool) {
-    let load = Script::load(
-        "t.star",
-        text,
-        "echo = lambda *a: _host(\"echo\", *a)\n",
-        &["f"],
-        &default_load(),
-        TestHost,
-    );
-    let Ok((s, _)) = load.result else {
-        return (false, false);
-    };
-    let called = s.call("f", vec![], &default_load(), TestHost).result;
-    (true, !matches!(called, Err(Failure::Limit { .. })))
-}
-
-/// Run by the test below: values of one kind, as deep as the limits
-/// allow.
+/// Run by the test below: values of one kind, kept by the load and printed
+/// by the calls.
 #[test]
 fn one_value() {
     let Ok(case) = std::env::var(CASE) else {
         return;
     };
-    let (_, step) = VALUES.iter().find(|(v, _)| *v == case).unwrap();
-    // The deepest that loads: it is frozen.
-    let global = |n: usize| {
-        let then = "y = make(N)\nz = [1]\nz2 = [2]\ndef f():\n    return 1";
-        values(step, &n.to_string(), then)
+    let (_, step, n) = VALUES.iter().find(|(v, ..)| *v == case).unwrap();
+    let text = format!(
+        "def closure(p):
+    return lambda: p
+def make(n):
+    v = ()
+    for i in range(n):
+        v = {step}
+    return v
+y = make({n})
+def f(how):
+    if how == 0:
+        fail(y)
+    return len(str(y) if how == 1 else \"%r\" % (y,)) > 0
+"
+    );
+    let (s, _) = Script::load("t.star", &text, "", &["f"], &default_load(), TestHost)
+        .result
+        .unwrap();
+    let call = |how| {
+        s.call("f", vec![json!(how)], &default_load(), TestHost)
+            .result
     };
-    let (mut most, mut over) = (1_000, 100_000);
-    assert!(survives(&global(most)).0);
-    while over - most > 1_000 {
-        let n = most.midpoint(over);
-        if survives(&global(n)).0 {
-            most = n
-        } else {
-            over = n
-        }
-    }
-    eprintln!("{case}: {most} levels");
-    assert!(most >= 10_000, "{case}: only {most} levels");
-    for used in USES {
-        // Nested by the call, and by the call on what the load kept.
-        for v in ["()", "y"] {
-            let n = most - most / 20;
-            let then = format!(
-                "y = make({most})\ndef f():\n    v = {v}\n    for i in range({n}):\n        v = {step}\n    return {used}"
-            );
-            let (loads, runs) = survives(&values(step, "0", &then));
-            assert!(loads && runs, "{case}: {used} on {v}");
-        }
-    }
+    assert!(matches!(call(0), Err(Failure::Script(_))));
+    assert_eq!(call(1), Ok(json!(true)));
+    assert_eq!(call(2), Ok(json!(true)));
 }
 
-/// However deep a script nests values as it runs, it ends with a result or
-/// an error, and the process goes on.
 #[test]
-fn a_nested_value_never_overflows_the_stack() {
-    let cases: Vec<_> = VALUES.iter().map(|(v, _)| *v).collect();
+fn values_nested_tens_of_thousands_deep_are_kept_and_printed() {
+    let cases: Vec<_> = VALUES.iter().map(|(v, ..)| *v).collect();
     in_children("one_value", &cases);
 }
 
-/// Run by the test below: one statement that nests as fast as one can,
-/// so that a thousand ticks pass between two looks at the heap.
-#[test]
-fn one_fast_statement() {
-    let Ok(case) = std::env::var(CASE) else {
-        return;
-    };
-    let (n, before, after) = match case.as_str() {
-        "tuples" => (490, "(", ",)"),
-        "tuples of two" => (490, "(1, ", ")"),
-        "structs" => (245, "{1: struct(a = ", ")}"),
-        "functions" => (240, "lambda a = ", ": a"),
-        other => panic!("{other}"),
-    };
-    let one = format!("{}l.pop(){}", before.repeat(n), after.repeat(n));
-    // All but as deep as the heap allows, then a statement that nests on
-    // and prints, in the call and in the load.
-    let sixteen = format!("{}v{}", "(1, ".repeat(16), ")".repeat(16));
-    let text = format!(
-        "def f():
-    v = ()
-    for i in range(15000):
-        v = {sixteen}
-    l = [v]
-    [str(l) if i == 200 else l.append({one}) for i in range(990)]
-    return 1
-"
-    );
-    assert!(survives(&text).0);
-    survives(&format!("{text}y = f()\n"));
-}
-
-#[test]
-fn a_statement_that_nests_past_the_heap_limit_does_not_overflow_the_stack() {
-    in_children(
-        "one_fast_statement",
-        &["tuples", "tuples of two", "structs", "functions"],
-    );
-}
-
-/// Memory of this process that is in use, in bytes.
-#[cfg(target_os = "linux")]
-fn resident() -> usize {
-    let s = std::fs::read_to_string("/proc/self/statm").unwrap();
-    s.split(' ').nth(1).unwrap().parse::<usize>().unwrap() * 4096
-}
-
 /// Run by the test below.
-#[cfg(target_os = "linux")]
 #[test]
-fn one_full_pool() {
+fn one_ordinary_script() {
     if std::env::var(CASE).is_err() {
         return;
     }
-    // The largest stacks there are, as many as a pool may hold by default.
-    let pool = Pool::new(64);
+    let entries: String = (0..5_000)
+        .map(|i| format!("    \"k{i}\": [{i}, -{i}, \"a\" + \"b\"],\n"))
+        .collect();
+    let text = format!("d = {{\n{entries}}}\ndef f(k):\n    return d[k][0]\n");
     let l = Limits {
-        heap: MAX_HEAP,
+        heap: 64 << 20,
         ..default_load()
     };
-    let text = "def f(n):\n    v = ()\n    for i in range(n):\n        v = (1, v)\n    s = str(v)\n    sleep(300)\n    return len(s)\n";
-    let load = |l: &Limits| {
-        Script::load_in(&pool, "t.star", text, PRELUDE, &["f"], l, TestHost)
-            .result
-            .unwrap()
-            .0
-    };
-    let (small, large) = (load(&default_load()), load(&l));
-    let call = |s: &Script, n: u64, l: &Limits| s.call("f", vec![json!(n)], l, TestHost).result;
-    std::thread::scope(|s| {
-        for _ in 0..64 {
-            s.spawn(|| assert_eq!(call(&large, 1, &l), Ok(json!(7))));
+    let (s, _) = Script::load("t.star", &text, "", &["f"], &default_load(), TestHost)
+        .result
+        .unwrap();
+    std::thread::scope(|t| {
+        for _ in 0..4 {
+            t.spawn(|| {
+                for _ in 0..5 {
+                    let r = s.call("f", vec![json!("k7")], &l, TestHost).result;
+                    assert_eq!(r, Ok(json!(7)));
+                }
+            });
         }
     });
-    // One that touches tens of MiB of its stack gives them back.
-    let before = resident();
-    for _ in 0..5 {
-        assert!(call(&small, 90_000, &default_load()).is_ok());
-    }
-    // (The last thread may still be on its way out.)
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while resident() > before + (30 << 20) {
-        assert!(Instant::now() < deadline, "{} bytes are held", resident());
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
-/// The stacks are address space: a full pool of the largest starts, and a
-/// thread gives back what it touched.
-#[cfg(target_os = "linux")]
+/// Evaluations leave the rest of the process its address space: a machine
+/// or a service may limit it.
+#[cfg(unix)]
 #[test]
-fn a_full_pool_of_the_largest_stacks_runs_and_gives_them_back() {
-    in_children("one_full_pool", &["pool"]);
-}
-
-/// A higher heap limit has a larger stack, up to the most there is.
-#[test]
-fn the_stack_grows_with_the_heap_limit() {
-    let mib = 1 << 20;
-    assert_eq!(stack_for(0, 16 * mib), (16 * 28 + 640) << 20);
-    assert!(stack_for(16 * mib, 64 * mib) > stack_for(0, 64 * mib));
-    assert_eq!(stack_for(u64::MAX, u64::MAX), stack_for(MAX_HEAP, MAX_HEAP));
-    // No limit has more than that either.
-    let s = load("def f():\n    return charge(1100 << 20)\n").unwrap();
-    let l = Limits {
-        heap: u64::MAX,
-        ..patient()
-    };
-    let out = s.call("f", vec![], &l, TestHost).result;
-    assert_eq!(limit_kind(out), LimitKind::Heap);
+fn an_ordinary_script_runs_in_4_gib_of_address_space() {
+    let out = std::process::Command::new("sh")
+        .args(["-c", "ulimit -v 4194304 && exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::nesting::one_ordinary_script"])
+        .env(CASE, "ordinary")
+        .output()
+        .unwrap();
+    let ran = String::from_utf8_lossy(&out.stdout).contains("1 passed");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && ran, "{} {err}", out.status);
 }

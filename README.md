@@ -105,6 +105,11 @@ records the built-in script as the one in force (audit event
 again, neither at a later start nor after a rollback. Send it to the admin
 API again once it is mended.
 
+Nesting in a script's text cannot end the server. The values a script makes
+still can: one nested tens of thousands deep that is kept or printed, or one
+very large allocation. Only an installation admin, or whoever writes the
+script files that the configuration names, can supply a script.
+
 ## Workspace
 
 | Crate | Role |

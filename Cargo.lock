@@ -2324,6 +2324,8 @@ dependencies = [
  "sha2",
  "starlark",
  "starlark_syntax",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

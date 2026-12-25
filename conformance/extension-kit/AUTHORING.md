@@ -183,8 +183,8 @@ Parsers return `None` rather than failing, so you choose the refusal code.
   overloaded host, or a `wall` limit too low for it
   (`[extensions.repo_types.<name>.limits.<function>]`). The tick, heap,
   result and read limits are counted, so load does not change them.
-- A script may nest at most 1000 deep; one that nests deeper is refused
-  before it is read, with the line. These count:
+- The text of a script may nest at most 1000 deep. One that nests deeper is
+  refused with the line, and cannot end the server. These count:
   - an open bracket: two, for as long as it is open. That is 500 brackets
     in each other;
   - an indented block, and each `elif` of the `if` a line is in: one;
@@ -201,6 +201,11 @@ Parsers return `None` rather than failing, so you choose the refusal code.
   dictionary instead: `x in [1, 2, …]`, `any([…])`, `"".join([…])`, a loop
   that adds up, `{…}.get(x)` for a long `elif`, or shorter expressions with
   a name each.
+- The values a script makes can still end the server process, whatever the
+  limits. Do not nest values without a bound: tens of thousands of lists,
+  tuples, structs or functions in each other overflow the stack when they
+  are kept or printed (`str`, `%r`, `fail`). Do not make one huge value
+  (`[0] * n`, `"x" * n`) from a number you did not check.
 - A script is installed by an operator, not a publisher.
 
 ## 3. Write cases

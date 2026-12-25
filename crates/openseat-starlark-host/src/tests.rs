@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::sync::Mutex;
 
 /// A host with `echo`, `fail`, `charge` and `big`.
 struct TestHost;
@@ -339,7 +340,7 @@ fn call_started_late(
         limits,
         TestHost,
         start_wait,
-        MIN_STACK..=MIN_STACK,
+        THREAD_STACK,
         before_start,
         move |state| call_on_thread(&module, "f", &[], state),
     );
@@ -398,44 +399,51 @@ fn a_runaway_that_started_late_is_still_stopped() {
     }
 }
 
+/// What is logged.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The system creates no thread (a process limit, no memory for the
 /// stack): the machine's fault, not the script's. A stack larger than any
 /// address space is refused at once and uses up nothing.
 #[test]
 fn a_thread_the_system_refuses_is_a_busy_machine_not_a_script_error() {
     let pool = Pool::new(1);
-    let out = on_thread_after(
-        &pool,
-        &limits(),
-        TestHost,
-        START_WAIT,
-        1 << 60..=1 << 60,
-        || (),
-        |_| Ok(()),
-    );
+    let log = Log::default();
+    let to = log.clone();
+    let logs = tracing_subscriber::fmt()
+        .with_writer(move || to.clone())
+        .finish();
+    let out = tracing::subscriber::with_default(logs, || {
+        on_thread_after(
+            &pool,
+            &limits(),
+            TestHost,
+            START_WAIT,
+            1 << 60,
+            || (),
+            |_| Ok(()),
+        )
+    });
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("could not start a Starlark"), "{log}");
     assert!(
         matches!(&out.result, Err(Failure::Busy(m)) if m.contains("could not start")),
         "{:?}",
         out.result.err()
     );
     assert_eq!(pool.live(), 0, "the place was not given back");
-}
-
-/// A machine that refuses the whole stack still runs the script, on what
-/// it gives.
-#[test]
-fn a_stack_the_system_refuses_is_tried_smaller() {
-    let pool = Pool::new(1);
-    let out = on_thread_after(
-        &pool,
-        &limits(),
-        TestHost,
-        START_WAIT,
-        MIN_STACK..=1 << 60,
-        || (),
-        |_| Ok(7),
-    );
-    assert!(matches!(out.result, Ok((7, _))));
 }
 
 #[test]
@@ -451,7 +459,7 @@ fn a_thread_that_never_starts_does_not_hold_its_caller_and_runs_nothing() {
         &limits(),
         TestHost,
         Duration::from_millis(50),
-        MIN_STACK..=MIN_STACK,
+        THREAD_STACK,
         move || {
             let _ = held.recv();
         },
