@@ -748,6 +748,19 @@ impl PolicySet {
     }
 
     /// `min_age` in milliseconds.
+    /// This set for a derived file (an E06 binary, OQ-21): the rules its
+    /// source answered for it are off. The source waited out `min_age` and
+    /// had the review `review.packages` asks for. Every rule about
+    /// findings stays, `other_findings` reviews included.
+    #[must_use]
+    pub fn for_derived(&self) -> PolicySet {
+        let mut set = self.clone();
+        set.values.insert("min_age".to_owned(), Value::from("0d"));
+        set.values
+            .insert("review.packages".to_owned(), Value::Array(Vec::new()));
+        set
+    }
+
     pub fn min_age_ms(&self) -> i64 {
         duration_ms(self.text("min_age")).unwrap_or(0)
     }
