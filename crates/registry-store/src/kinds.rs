@@ -130,6 +130,14 @@ pub const KINDS: &[KindSpec] = &[
         dedupe: Dedupe::Forever,
         max_attempts: 3,
     },
+    // E06 story 6.5: one, installation-wide; it re-arms itself for its next
+    // page, its result holding the scope planned and the cursor.
+    KindSpec {
+        name: kind::BUILD_SCOPE,
+        executor: Executor::Internal,
+        dedupe: Dedupe::Rearm,
+        max_attempts: 5,
+    },
 ];
 
 pub fn spec(name: &str) -> Option<&'static KindSpec> {
@@ -616,6 +624,28 @@ pub fn build_examine_job(cache_key: &str, stamp: &str) -> NewJob {
 
 /// The idempotency key of a `build.examine` job: this, then the cache key.
 pub const BUILD_EXAMINE_PREFIX: &str = "build.examine:";
+
+/// The pass that plans the published sources again once the configured
+/// builds grew (E06 story 6.5; build-job.yaml `build.scope`).
+pub fn build_scope_job() -> NewJob {
+    NewJob {
+        kind: kind::BUILD_SCOPE.to_owned(),
+        idempotency_key: BUILD_SCOPE_KEY.to_owned(),
+        priority: priority::BUILD,
+        max_attempts: spec(kind::BUILD_SCOPE).map_or(5, |s| s.max_attempts),
+        dedupe: Dedupe::Rearm,
+        capabilities_required: vec![],
+        payload: serde_json::json!({}),
+        repo_id: None,
+        subject_digest: None,
+        timeout_ms: 300_000,
+        pool: None,
+        not_before: None,
+    }
+}
+
+/// The key of the installation's one `build.scope` job.
+pub const BUILD_SCOPE_KEY: &str = "build.scope";
 
 /// A repository's binary import (E06 story 6.4) of `slot`: a UTC hour
 /// (`YYYY-MM-DDTHH`, housekeeping) or `run:<ms>` (an admin's run now).

@@ -114,6 +114,9 @@ openseat_error::codes! {
         // E06 story 6.1 (code review F69): a build job's inputs are no
         // longer published where its source is.
         BuildInputsUnpublished => "build.inputs_unpublished", None, Registry;
+        // E06 story 6.5: a queued build job's target, R minor or image left
+        // the configuration (cancelled: no key, not a failure).
+        BuildOutOfScope => "build.out_of_scope", None, Operator;
     }
 }
 
@@ -124,7 +127,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(92));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(93));
     }
 
     #[test]

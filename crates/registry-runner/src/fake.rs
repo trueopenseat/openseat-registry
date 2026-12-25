@@ -78,6 +78,11 @@ pub struct FakeEngine {
     needs: Arc<BTreeMap<String, Vec<String>>>,
     /// Packages whose build passes its limit (the run ends `timed_out`).
     timeouts: Arc<BTreeSet<String>>,
+    /// The container platform the engine says it runs (`None`: it says
+    /// none, as a runner before story 6.5).
+    platform: Option<String>,
+    /// The platform a build writes into `Built` (`None`: x86_64 Linux's).
+    built_for: Option<String>,
 }
 
 /// Something package code may leave at the binary's name in `/build/out`.
@@ -140,6 +145,25 @@ impl FakeEngine {
         let mut v = (*self.versions).clone();
         v.insert(minor.to_owned(), version.to_owned());
         self.versions = Arc::new(v);
+        self
+    }
+
+    /// The engine runs containers of `platform` (`linux/amd64`,
+    /// `linux/arm64`) and says so, and its builds are for it.
+    #[must_use]
+    pub fn on_platform(mut self, platform: &str) -> Self {
+        self.platform = Some(platform.to_owned());
+        self.built_for = platform
+            .ends_with("/arm64")
+            .then(|| "aarch64-unknown-linux-gnu".to_owned());
+        self
+    }
+
+    /// Builds write `platform` into `Built` whatever the engine says it is
+    /// (empty: a package with no compiled code).
+    #[must_use]
+    pub fn built_for(mut self, platform: &str) -> Self {
+        self.built_for = Some(platform.to_owned());
         self
     }
 
@@ -428,8 +452,9 @@ impl FakeEngine {
             return host_build(&dir, &name, &mut log);
         }
         let version = field(&desc, "Version").unwrap_or_default();
+        let platform = self.built_for.as_deref().unwrap_or("x86_64-pc-linux-gnu");
         let built = format!(
-            "{}\nBuilt: R {r_version}; x86_64-pc-linux-gnu; 2026-12-01 00:00:00 UTC; unix\n",
+            "{}\nBuilt: R {r_version}; {platform}; 2026-12-01 00:00:00 UTC; unix\n",
             desc.trim_end()
         );
         let out = dir
@@ -593,6 +618,7 @@ impl Engine for FakeEngine {
             rootless: true,
             cgroup_limits: false,
             cpu_limit: false,
+            platform: self.platform.clone(),
         })
     }
 

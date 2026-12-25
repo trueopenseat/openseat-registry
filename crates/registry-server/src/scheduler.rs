@@ -141,6 +141,19 @@ impl InternalHandler for BuildRankHandler {
     }
 }
 
+/// `build.scope` (E06 story 6.5): a page of the pass that plans the
+/// published sources again after the configured scope grew.
+struct BuildScopeHandler(registry_build::Builds<SqlStore>);
+
+impl InternalHandler for BuildScopeHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.scope_pass(job))
+    }
+}
+
 /// `build.import` (E06 story 6.4): a proxy's binary import from the
 /// enabled upstream sources, through the full gate. A run can be long: it
 /// ends when the scheduler's work here stops, and the job runs again.
@@ -416,9 +429,12 @@ where
     true
 }
 
-/// The build sweeps (story 6.3): dead builds retried, failed ones examined
-/// once (ruling F515) and the build metrics computed. A pass that outlives this process's lease retries
-/// nothing twice: each retry is conditional on the dead instance it read
+/// The build sweeps: first (story 6.5) the configured scope is applied
+/// (what left it is cancelled, and a `build.scope` pass queued when it
+/// grew), then dead builds are retried and the build metrics computed
+/// (story 6.3). The first pass runs right after this process becomes the
+/// scheduler. A pass that outlives this process's lease retries nothing
+/// twice: each retry is conditional on the dead instance it read
 /// (`retry_dead_build` matches `finished_at`; conformance
 /// `build_subjects_triage_and_retry`).
 async fn build_sweeps(state: &AppState) {
@@ -429,6 +445,7 @@ async fn build_sweeps(state: &AppState) {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
     }
+    apply_build_scope(state).await;
     retry_dead_builds(state).await;
     report_build_metrics(state).await;
     state.build_sweeps.fetch_add(1, Ordering::SeqCst);
@@ -486,12 +503,44 @@ async fn housekeeping_on_loop(
     Ok(())
 }
 
+/// E06 story 6.5 (R11): queued builds the configuration no longer wants
+/// are cancelled, and the published sources planned again when it wants
+/// more than the last pass planned for. Cancelling needs no configured
+/// target: with every one switched off, everything queued is out of scope.
+/// Public for the tests.
+pub async fn apply_build_scope(state: &AppState) {
+    let fence = registry_store::Fence {
+        lease: LEASE,
+        fencing: state.scheduler_fencing.load(Ordering::SeqCst),
+    };
+    match state.builds.enter_scope(Some(fence)).await {
+        Ok((cancelled, planning)) => {
+            for (target, cancelled) in cancelled {
+                tracing::info!(
+                    %target,
+                    cancelled,
+                    event = "build.cancelled",
+                    "queued builds of a target, R minor or image no longer configured were cancelled"
+                );
+            }
+            if planning {
+                state.jobs.notify_enqueued();
+            }
+        }
+        // Another scheduler took over: its sweep does this.
+        Err(e) if fenced(&e) => {}
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "applying the configured build scope failed")
+        }
+    }
+}
+
 /// E06 story 6.3 crit 3: builds dead for infrastructure whose backoff is
 /// over are queued again, and what they blocked is planned again. Ruling
 /// F519: failed builds not yet compared with the system requirements they
 /// would be sent now are queued to be compared, a bounded number at once.
 async fn retry_dead_builds(state: &AppState) {
-    if state.builds.config().targets.is_empty() {
+    if !state.builds.config().builds() {
         return;
     }
     match state.builds.retry_dead().await {
@@ -527,7 +576,7 @@ async fn retry_dead_builds(state: &AppState) {
 /// `registry.build.infrastructure_attempts` of each enabled target.
 async fn report_build_metrics(state: &AppState) {
     let cfg = state.builds.config();
-    if cfg.targets.is_empty() {
+    if !cfg.builds() {
         return;
     }
     let m = &state.lease.metrics;
@@ -582,7 +631,7 @@ async fn report_build_metrics(state: &AppState) {
 /// tier is on (E06 story 6.2); keyed by the UTC day, so once a day.
 async fn queue_build_ranks(state: &AppState) {
     let cfg = state.builds.config();
-    if cfg.targets.is_empty() || !cfg.policy.contains(&registry_build::Tier::Ranked) {
+    if !cfg.builds() || !cfg.policy.contains(&registry_build::Tier::Ranked) {
         return;
     }
     let repos = match state.repos.repositories_of_type(registry_build::CRAN).await {
@@ -852,6 +901,7 @@ fn start_workers(
     let build_rank: Arc<dyn InternalHandler> = Arc::new(BuildRankHandler(state.builds.clone()));
     let build_examine: Arc<dyn InternalHandler> =
         Arc::new(BuildExamineHandler(state.builds.clone()));
+    let build_scope: Arc<dyn InternalHandler> = Arc::new(BuildScopeHandler(state.builds.clone()));
     let build_import: Arc<dyn InternalHandler> =
         Arc::new(BuildImportHandler(state.builds.clone(), rx.clone()));
     let mut handles = Vec::new();
@@ -868,6 +918,7 @@ fn start_workers(
         (kind::BUILD_RANK, "build-rank", build_rank),
         (kind::BUILD_EXAMINE, "build-examine", build_examine),
         (kind::BUILD_IMPORT, "build-import", build_import),
+        (kind::BUILD_SCOPE, "build-scope", build_scope),
     ] {
         for i in 0..n.max(1) {
             let jobs = state.jobs.clone();

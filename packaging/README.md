@@ -475,7 +475,9 @@ so a reader can redo it.
 2. Provide runner capacity: rootless podman hosts running
    `openseat-registry-runner` for the target's pool (packaging/runner.toml
    .example). `[build] max_concurrent` caps the builds at once,
-   `daily_cpu_hours` the spend (unset: no budget).
+   `daily_cpu_hours` the spend of ranked builds and of the backlog a pass
+   queues ("Build targets"); hosted publications and on-demand requests are
+   built past it (unset: no budget).
 3. Wait for the day's `build.rank` (housekeeping queues it once a UTC day):
    it fetches up to `ranked_prefetch` ranked packages not yet held and
    plans each with its closure; the report's `ranked_tier` (and the
@@ -539,9 +541,12 @@ left out; `GET /api/v1/builds/failures?superseded=true` lists them.
 Builds dead for `infrastructure` are queued again after `[build]
 retry_after` (1 h), doubling per round up to `retry_max` (24 h). Rounds
 are not capped (decision F427): a build that fails for infrastructure
-every time is retried at most once a day, its cost bounded by `[build]
-daily_cpu_hours`, and each failure shows its `retries`. A build of a
-target, R minor or image no longer configured is not retried. The builds such a build blocked are
+every time is retried at most once a day, and each failure shows its
+`retries`. A retry keeps its priority: `[build] daily_cpu_hours` holds back
+the retries of ranked builds and of a pass's backlog once it is spent, never
+those of hosted or on-demand builds. A build of a
+target, R minor or image no longer configured is not retried (see "Build
+targets"). The builds such a build blocked are
 planned again until their plan has re-armed them (below).
 
 Package failures are kept: such a build is not tried again until an input
@@ -555,12 +560,16 @@ its `retries` counts the round. (Not a build whose binary was refused where
 it was published: it built.) That happens when a dependency's new version
 needs something else, after an upgrade that ships other rules, and, for
 builds failed under a release that sent the package's own requirements only,
-after the upgrade. Each failed build is compared once, by an internal job
+after the upgrade. Each failed build is compared by an internal job
 (`build.examine`) that the sweep queues, at most 100 waiting at a time
-(`build.failures_examined`); one that went dead is queued again after
-`retry_after`. Nodes of an earlier release do not take these jobs, so in a
-rolling upgrade failed builds are compared by the upgraded nodes, and the
-last ones after every node is upgraded. A build of a target or R minor not
+(`build.failures_examined`). A job that went dead, or that found nothing to
+compare (no repository wants the build now, or a dependency is yanked), is
+queued again after `retry_after`. A build that was compared is compared
+again once a day: that repairs what a node of an earlier release missed, as
+when it handled a dependency's new version after a rollback. Nodes of an
+earlier release do not take these jobs, so in a rolling upgrade failed
+builds are compared by the upgraded nodes, and the last ones after every
+node is upgraded. A build of a target or R minor not
 configured now is compared when it is configured again. A failure that stays
 keeps its triage note. Built binaries are never built again for this.
 
@@ -569,8 +578,10 @@ holds for all of them, `daily_cpu_hours` holds back the ranked ones only
 (hosted and on-demand builds go on past it and count in it).
 
 A build blocked by one that was retried or reopened is planned again until
-its plan re-arms it. One that nothing wants any more stays blocked: its
-re-plans back off from 5 minutes, doubling, and end after eight.
+its plan re-arms it. While no plan does (nothing wants the build now, or it
+cannot be planned), the re-plans back off from 5 minutes, doubling; after
+eight there is one a day. So a build that can be planned again after a long
+time is found within a day.
 
 A runner keeps one local image per list of system requirements, now also for
 the lists of whole closures, until its base image leaves the runner's
@@ -640,6 +651,144 @@ unresolved as unverified.
 The container path (`--engine podman` or `docker`) is not exercised by CI
 (the tests run `--engine host` and stub engines); run it once on a small
 sample before the reference run.
+
+## Build targets (E06 story 6.5)
+
+A target is a distribution, a release and an architecture. The registry
+knows eight: `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and `rhel-8`, each
+`-x86_64` or `-arm64`. The `rhel-*` targets are built on Rocky Linux 9 and
+8 images, and their system requirements are Rocky's. Any other name is
+`config.invalid`.
+
+**What this version builds.** The registry plans, leases, checks and serves
+all eight targets. The runner of this version installs system requirements
+with `apt-get` only and does not report its host's architecture. So an
+arm64 result, built or failed, is refused (it names no platform), and a `rhel-*` package with
+system requirements fails. Real builds have run for `ubuntu-24.04-x86_64`
+only. Leave the other entries out, or `enabled = false`,
+until your runner's release notes say it builds them.
+
+```toml
+[build]
+max_concurrent = 8
+
+[[build.targets]]
+name = "ubuntu-24.04-x86_64"
+max_concurrent = 6
+[build.targets.images]
+"4.5" = "docker.io/rstudio/r-base@sha256:<hex>"
+
+[[build.targets]]
+name = "rhel-8-arm64"
+enabled = false
+[build.targets.images]
+"4.5" = "docker.io/posit/r-base@sha256:<hex>"
+```
+
+**Images.** Pin the image of the target's own architecture, never a
+multi-arch index: one digest belongs to one target and one R minor, and a
+configuration that uses a digest twice is refused, disabled entries
+included. Do not change the digest of a target and R minor that already has
+binaries. A new digest makes new cache keys, and a binary built under one
+is not published over the file already there (until story 6.7).
+
+**Caps.** `max_concurrent` of a target limits how many of its builds are
+leased at once, under `[build] max_concurrent` of the installation. Set it
+on a target whose queue would otherwise hold every slot.
+
+**Pools.** A changed `pool` applies to builds queued from then on. Builds
+that wait already stay in the old pool; switching the target off and on
+again moves them.
+
+**Architectures.** A runner only ever leases the targets it is configured
+for, so give an arm64 host's token the arm64 pools only and configure its
+arm64 targets only. The registry does not rely on that. A result, built
+or failed, names the platform it ran on (`provenance.engine`, for example
+`podman 5.0.3, rootless, linux/arm64`), and a binary names its own. When
+either is not the target's, the result is refused (`400
+jobs.result_invalid`), nothing is recorded or published (a failure does not
+enter the negative cache), and the build is retried as an infrastructure
+failure. This version's runner, and older ones, name no platform. Their
+results are refused for `-arm64` targets and accepted for `-x86_64` ones,
+where only the binary's own platform is checked. So a build that fails on an
+arm64 host configured for an `-x86_64` target still enters the negative
+cache; a later release's runner names its platform. Emulated builds are not
+supported.
+
+A build refused this way fails with `last_error` `lease expired`, and it is
+retried for as long as the runner is misconfigured. The cause is in the
+registry's log (`build.platform_refused`, with the job and the runner) and
+in the runner's (`jobs.result_invalid`): take the target out of that
+runner's configuration.
+
+**Switching a target off.** Set `enabled = false` (or remove the entry) and
+restart. From the scheduler's first sweep:
+
+- nothing new is planned, ranked, imported or retried for it;
+- its builds that wait for a runner are cancelled: `dead`, with
+  `last_error` `build.out_of_scope`, their number logged per target
+  (`build.cancelled`). They are no failures and are not negative-cached;
+- a build already running finishes, and its binary is published;
+- every binary it has stays listed and served, and quarantines go on
+  holding them;
+- its coverage report row and its metrics are gone.
+
+The same happens to an R minor removed from a target's images, and to
+builds planned on an image digest that was replaced.
+
+A tier taken out of `[build] policy` is different: nothing more is planned
+for it, but builds it queued already stay queued. A tier added applies to
+what is asked for or ranked from then on. Hosted packages published while
+`hosted` was out of the policy are not planned when it returns; switch a
+target off and on to plan them.
+
+**Switching it on again**, or adding a target or R minor, plans the
+published packages again:
+
+- in a hosted repository, every published package;
+- in a proxy, the packages with a recorded request (on demand or ranked)
+  for that target and R minor.
+
+What is missing is built; what was built, or failed, is not built again.
+One pass is made per change, in short runs (`build.scope` under `GET
+/api/v1/jobs`), also after the upgrade to this version.
+
+A package that was yanked, or in a repository that was read-only or
+archived, is planned when it is unyanked or the repository is active again.
+Setting a repository active plans every published package of the
+installation once more.
+
+Builds queued by this pass run after new publications and on-demand
+requests and before ranked builds (priority 63). They count against
+`daily_cpu_hours` and stop when it is spent. If hosted and on-demand builds
+use the whole budget every day, or always hold every slot, the backlog does
+not move: raise the budget or the cap until it has run. It is visible as
+queued `build` jobs with priority 63. Every published version is planned,
+not only the newest. A later plan of the package (the day's ranking, a
+dependency published, the retry of a build that blocked it) can raise a
+backlog build to its tier's priority, 60 or 62; the budget does not stop it
+then.
+
+A request names one target and one R minor. So a target or R minor that is
+new to the installation has none yet, and the pass plans nothing for it in
+a proxy. The proxy's ranked packages are requested for it by the next UTC
+day's ranking, and any other package when a client first asks for its
+binary there. The same holds for packages that enter a proxy's ranking
+while the target is off.
+
+**Rolling restarts and upgrades.** A switch is complete once every node runs
+the new configuration. Until then a node with the old one may still plan for
+the target; the new scheduler cancels it. A package published on a node that
+has no target yet is still planned, by the node that schedules. Upgrade
+every node before adding a target other than `ubuntu-24.04-x86_64`: an older
+node refuses the configuration, and one that takes a runner's result does
+not check its architecture. If an older node was the scheduler after a pass
+had finished, packages published in that time have no build for the new
+target. Nor has a package that an older node unyanked, or whose repository
+an older node set active again. The same can happen to a package published
+just as a paused scheduler with the old configuration comes back. Once every
+node is upgraded and runs the new configuration, switch the
+target off, restart, and on again to plan everything once more.
 
 ## Binary import (E06 story 6.4)
 

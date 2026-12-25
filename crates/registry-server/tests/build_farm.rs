@@ -489,7 +489,8 @@ async fn crit2_builds_run_offline_unprivileged_and_only_in_the_runner() {
 async fn crit3_the_cache_key_prevents_rebuilds() {
     for b in backends() {
         let fake = registry_runner::fake::FakeEngine::new().failing(&["brokenpkg"]);
-        let (reg, _, text) = start(b, &["4.5"], None, "").await;
+        // Nothing here is about a lease running out.
+        let (reg, _, text) = start_leasing(b, &["4.5"], None, "", "15s").await;
         for r in ["one", "two", "three"] {
             hosted(&reg, r).await;
         }
@@ -1102,7 +1103,8 @@ async fn crit6_runner_leases_stay_safe() {
 #[tokio::test(flavor = "multi_thread")]
 async fn outputs_belong_to_their_job() {
     for b in backends() {
-        let (reg, _, _) = start(b, &["4.5"], None, "max_output = \"1KiB\"").await;
+        // The job is leased by hand and never renewed.
+        let (reg, _, _) = start_leasing(b, &["4.5"], None, "max_output = \"1KiB\"", "60s").await;
         hosted(&reg, "internal-r").await;
         publish(&reg, "internal-r", "acmeutils", "1.2.0", "").await;
         wait_builds(&reg, 30, |j| j.len() == 1).await;
@@ -1539,6 +1541,244 @@ async fn binaries_need_their_dependencies_published() {
             );
             assert!(binaries(&reg, "one", p).await.is_empty(), "{p}");
         }
+        reg.stop().await;
+    }
+}
+
+/// The HTTP lease client of a runner whose connection a test cuts. Every
+/// answer it passes on is the registry's own.
+struct Cut {
+    inner: registry_worker_kit::HttpLeaseClient,
+    /// Heartbeats do not reach the registry.
+    cut: std::sync::atomic::AtomicBool,
+    /// A result's answer waits until a heartbeat was refused after it.
+    late_answer: bool,
+    /// The registry's last refusal of a heartbeat: its detail.
+    refused: tokio::sync::watch::Sender<Option<Value>>,
+    results: std::sync::atomic::AtomicUsize,
+}
+
+impl Cut {
+    fn new(reg: &Reg, token: &str, late_answer: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: registry_worker_kit::HttpLeaseClient::new(&reg.base, token),
+            cut: false.into(),
+            late_answer,
+            refused: tokio::sync::watch::channel(None).0,
+            results: 0.into(),
+        })
+    }
+}
+
+type Answer<'a, T> = registry_worker_kit::BoxFuture<'a, Result<T, registry_types::Error>>;
+
+impl registry_worker_kit::LeaseClient for Cut {
+    fn lease(
+        &self,
+        req: registry_worker_kit::LeaseRequest,
+    ) -> Answer<'_, Vec<registry_worker_kit::LeasedJob>> {
+        self.inner.lease(req)
+    }
+    fn heartbeat(&self, id: &str, fencing: i64) -> Answer<'_, registry_worker_kit::Heartbeat> {
+        if self.cut.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(registry_types::Error::new(
+                    registry_types::RegistryCode::StoreUnavailable,
+                    "fixture: no connection",
+                ))
+            });
+        }
+        let beat = self.inner.heartbeat(id, fencing);
+        Box::pin(async move {
+            let r = beat.await;
+            if let Err(e) = &r {
+                self.refused.send_replace(e.detail.clone());
+            }
+            r
+        })
+    }
+    fn result(
+        &self,
+        id: &str,
+        r: registry_worker_kit::JobResult,
+    ) -> Answer<'_, registry_worker_kit::ResultStatus> {
+        self.results
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let post = self.inner.result(id, r);
+        Box::pin(async move {
+            let r = post.await;
+            if self.late_answer {
+                let mut refused = self.refused.subscribe();
+                let wait = refused.wait_for(Option::is_some);
+                let _ = tokio::time::timeout(Duration::from_secs(30), wait)
+                    .await
+                    .expect("a heartbeat was refused");
+                // The runner reads that refusal before this answer.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            r
+        })
+    }
+    fn read_blob(
+        &self,
+        url: &str,
+        limits: registry_worker_kit::BlobLimits,
+    ) -> Answer<'_, std::fs::File> {
+        self.inner.read_blob(url, limits)
+    }
+    fn announce(
+        &self,
+        name: &str,
+        version: &str,
+        epoch: &str,
+    ) -> Answer<'_, registry_worker_kit::Announced> {
+        self.inner.announce(name, version, epoch)
+    }
+    fn put_output(
+        &self,
+        id: &str,
+        fencing: i64,
+        file: std::fs::File,
+    ) -> Answer<'_, registry_worker_kit::build::Output> {
+        self.inner.put_output(id, fencing, file)
+    }
+}
+
+/// What the registry answers of a job that is over, whatever ended it.
+fn ended(cut: &Cut) -> bool {
+    cut.refused
+        .borrow()
+        .as_ref()
+        .is_some_and(|d| d["reason"] == "ended" && d["current_fencing"] == 1)
+}
+
+/// Follow-up review of story 6.5, U1: a runner cut off from the registry
+/// for longer than its lease, whose build was meanwhile cancelled (its
+/// target switched off), or cancelled and queued again. The registry then
+/// refuses its heartbeats as `ended`, under the runner's own fencing
+/// number, as it does once the runner's result is in. With no result on its
+/// way the runner stops the build and posts nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_cancelled_or_queued_again_behind_a_cut_stops() {
+    use registry_store::{BuildRepo, JobRepo, LifecycleRepo, Outbox};
+    use registry_types::{JobState, time::now_ms};
+    for b in backends() {
+        for again in [false, true] {
+            let (reg, _, _) = start(b, &["4.5"], None, "").await;
+            hosted(&reg, "internal-r").await;
+            publish(&reg, "internal-r", "acmeutils", "1.0", "").await;
+            wait_builds(&reg, 30, |j| j.len() == 1).await;
+            let token = worker_token(&reg, "runner").await;
+            let cut = Cut::new(&reg, &token, false);
+            let engine = registry_runner::fake::FakeEngine::new();
+            engine.hold();
+            let _release = ReleaseOnDrop(engine.clone());
+            let work = tempfile::tempdir().unwrap();
+            let runner = build::runner_with(
+                &reg,
+                cut.clone(),
+                Arc::new(engine.clone()),
+                &["4.5"],
+                "runner",
+                work.path(),
+            );
+            let task = tokio::spawn(async move { runner.run_once("5s").await });
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            while engine.waiting() == 0 {
+                assert!(std::time::Instant::now() < until, "never building");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // The connection goes, and the lease runs out.
+            cut.cut.store(true, std::sync::atomic::Ordering::SeqCst);
+            let jobs = wait_builds(&reg, 60, |j| {
+                j[0]["state"] == "failed" && j[0]["last_error"] == "lease expired"
+            })
+            .await;
+            let key = jobs[0]["idempotency_key"].as_str().unwrap().to_owned();
+            let state = reg.state();
+            let row = async || {
+                let j = state.store.job_by_key("build", &key).await;
+                j.unwrap().unwrap()
+            };
+            // What a sweep with the target switched off does.
+            let now = now_ms();
+            state.store.enter_build_scope(&[], None, now).await.unwrap();
+            if again {
+                // And a plan of the source once it is on again.
+                let j = row().await;
+                let mut ob = Outbox::new();
+                ob.job(registry_store::kinds::build_job(
+                    &key,
+                    j.subject_digest.unwrap(),
+                    POOL,
+                    j.capabilities_required[0].as_str(),
+                    j.payload.clone(),
+                    j.timeout_ms,
+                    60,
+                    false,
+                ));
+                state.store.write_outbox(ob, now).await.unwrap();
+                assert_eq!(row().await.state, JobState::Queued);
+            }
+            let j = row().await;
+            assert_ne!(j.last_error.as_deref(), Some("lease expired"));
+            assert_eq!(j.fencing, 1, "nobody leased it since");
+            assert_eq!(engine.waiting(), 1, "the runner still builds");
+            // Connected again.
+            cut.cut.store(false, std::sync::atomic::Ordering::SeqCst);
+            let end = tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .expect("the build was stopped")
+                .unwrap()
+                .unwrap();
+            assert_eq!(end, Some(registry_runner::JobEnd::LeaseLost));
+            assert!(
+                ended(&cut),
+                "queued again: {again}: {:?}",
+                cut.refused.borrow()
+            );
+            assert_eq!(
+                cut.results.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "nothing is posted"
+            );
+            assert_eq!(engine.waiting(), 0);
+            drop(state);
+            reg.stop().await;
+        }
+    }
+}
+
+/// Story 6.5: the registry recorded the runner's result, and a heartbeat
+/// is refused (`ended`) before the result's answer arrives: the build is
+/// posted, not a lost lease.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_refused_behind_the_result_is_no_lost_lease() {
+    for b in backends() {
+        let (reg, _, _) = start_leasing(b, &["4.5"], None, "", "6s").await;
+        hosted(&reg, "internal-r").await;
+        publish(&reg, "internal-r", "acmeutils", "1.0", "").await;
+        wait_builds(&reg, 30, |j| j.len() == 1).await;
+        let token = worker_token(&reg, "runner").await;
+        let cut = Cut::new(&reg, &token, true);
+        let work = tempfile::tempdir().unwrap();
+        let runner = build::runner_with(
+            &reg,
+            cut.clone(),
+            Arc::new(registry_runner::fake::FakeEngine::new()),
+            &["4.5"],
+            "runner",
+            work.path(),
+        );
+        let end = runner.run_once("5s").await.unwrap().unwrap();
+        assert!(ended(&cut), "{:?}", cut.refused.borrow());
+        assert_eq!(
+            end,
+            registry_runner::JobEnd::Posted(
+                registry_runner::BuildStatusOrRetry::Built,
+                registry_worker_kit::ResultStatus::Recorded
+            )
+        );
         reg.stop().await;
     }
 }

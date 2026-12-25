@@ -39,6 +39,30 @@
   The request limits are `[limits] max_audit_*`; see README.md, "Limits:
   npm audit".
 
+- **R build targets: eight names, switched by configuration.**
+  `[[build.targets]]` takes `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and
+  `rhel-8`, each for `x86_64` and `arm64`, with `enabled` and an optional
+  `max_concurrent` per target. This is the registry side only, tested
+  with a fake engine: real builds have run for `ubuntu-24.04-x86_64` alone.
+  An image digest used for two targets or R minors is now refused
+  (`config.invalid`). Queued builds whose target, R minor or image leaves
+  the configuration are cancelled instead of waiting for good. When the
+  configured targets grow, and on the first start of this version, hosted
+  packages published before are planned again once: those published before
+  builds were enabled get binaries then. In a proxy that covers only
+  packages already requested for the target and R minor; a new target's
+  ranked packages follow with the next day's ranking. The builds this
+  queues run after new publications and on-demand requests and before ranked
+  builds, count against `[build] daily_cpu_hours`, and do not move while
+  hosted and on-demand builds use the whole budget or hold every slot. An
+  unyanked package, and the packages of a repository set active again, are
+  planned too. A result, built or
+  failed, that names another architecture than its target's is refused and
+  records nothing. This version's runner does not name its platform yet: its
+  results are refused for `arm64` targets, and a failure of an `x86_64`
+  target's build on an arm64 host is still recorded. See README.md, "Build
+  targets".
+
 ### Fixed
 
 - **R packages over a system library now build.** A runner installs a
@@ -60,10 +84,10 @@
   cannot take the comparisons of this one; what they still plan the old way
   fails and is compared afterwards. So the repair ends some time after the
   last of them is gone, once the failed builds left were compared and built.
-  A comparison whose job went dead is asked for again after `retry_after`.
-  Known gap: if a target is switched off while a new version of a dependency
-  adds a requirement, the failed build may not be compared again when the
-  target is switched on, until its package is published or asked for again.
+  A comparison whose job went dead, or that found nothing to compare, is
+  asked for again after `retry_after`; every failed build is compared again
+  once a day. So what a node of the earlier release handles after a rollback
+  is repaired within a day of the next upgrade.
   Binaries already built are sound and
   are not built again; the provenance of one built before this release lists
   the package's own system requirements only, which is what was installed.
@@ -77,9 +101,10 @@
   builds it blocked (`build.blocked_by`, reason `job_ended`) are planned
   again and wait for it. A build whose infrastructure fails deterministically
   (a runner killed by the kernel on every attempt, say) is retried at most
-  once a day for good (rounds are not capped; the cost is bounded by
-  `daily_cpu_hours`): it shows as an `infrastructure` failure to triage,
-  with its `retries`.
+  once a day for good (rounds are not capped): it shows as an
+  `infrastructure` failure to triage, with its `retries`. Once
+  `daily_cpu_hours` is spent, retries of ranked builds and of a pass's
+  backlog wait; those of hosted and on-demand builds do not.
   Package failures (system requirement, compile, timeout, dependency) stay
   in the negative cache until an input changes: the source, the image, a
   `LinkingTo` package, or the list of system requirements of the package and
@@ -101,7 +126,8 @@
   `ranked`; default all three), `ranked_top` (5000), `max_concurrent` (4),
   `daily_cpu_hours` (no budget by default) and `cpus` (2, each build's
   container limit and the unit the budget counts). Past the day's budget,
-  ranked builds wait for the next UTC day; hosted and on-demand builds go on.
+  ranked builds and a pass's backlog wait for the next UTC day; hosted and
+  on-demand builds go on, retries included.
   The ranking reads the download aggregates once 30 days exist, before that
   the `[cran.proxy] top_list` file when one is configured (one name per
   line, or a cranlogs CSV `package,count`; an unreadable or empty file
