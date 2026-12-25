@@ -11,6 +11,10 @@
 #      wrote and writes what this build reads;
 #   4. the previous build restarts on the migrated schema (no
 #      store.schema_too_new) and answers again.
+#   5. (story 6.7, F539) while the previous build runs, the fleet floor does
+#      not rise past it; once it has stopped, `fleet finalize` raises it, and
+#      the previous build is refused with store.schema_too_new. Skipped when
+#      both builds are of one level.
 #
 # Usage: scripts/rolling-upgrade-check.sh [--base <git-ref>] [--head-bin <path>]
 #
@@ -43,7 +47,7 @@ while [ $# -gt 0 ]; do
         shift
         ;;
     -h | --help)
-        sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     *) die "unknown argument '$1'; see --help" ;;
@@ -184,5 +188,39 @@ wait "${pids[0]}" 2>/dev/null || true
 start old2 "$old_bin"
 expect_ready "$addr" "previous build restarted"
 
+# 5. The fleet floor.
+level_of() { # level_of <base>
+    curl -fsS "$1/api/v1/meta" | sed -n 's/.*"schema":\([0-9]*\).*/\1/p'
+}
+finalize() { # finalize <all_nodes_upgraded>; the status, with $run/finalize.json
+    curl -s -o "$run/finalize.json" -w '%{http_code}' -X POST \
+        -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+        --data "{\"all_nodes_upgraded\":$1}" "$new/api/v1/fleet/finalize"
+}
+old_level="$(level_of "$addr")"
+new_level="$(level_of "$new")"
+if [ "$old_level" = "$new_level" ]; then
+    floor_note="both builds are at level $new_level"
+else
+    # Without the operator's word an unrecorded node counts as running; a
+    # recorded one is seen to run whatever the operator says.
+    code="$(finalize false)"
+    [ "$code" = 409 ] || die "finalize beside the previous build answered $code: $(cat "$run/finalize.json")"
+    grep -q '"fleet.not_finalized"' "$run/finalize.json" || die "$(cat "$run/finalize.json")"
+    expect_ready "$addr" "previous build after a refused finalize"
+    kill "${pids[-1]}"
+    wait "${pids[-1]}" 2>/dev/null || true
+    code="$(finalize true)"
+    [ "$code" = 200 ] || die "finalize after the previous build stopped answered $code: $(cat "$run/finalize.json")"
+    config old3 >"$run/old3.toml"
+    if timeout 60 "$old_bin" serve --config "$run/old3.toml" >"$run/old3.out" 2>"$run/old3.err"; then
+        die "the previous build ran on a store finalized for level $new_level"
+    fi
+    grep -q 'store.schema_too_new' "$run/old3.err" ||
+        die "the previous build was not refused for its level: $(cat "$run/old3.err")"
+    expect_ready "$new" "this build after the finalize"
+    floor_note="finalized to level $new_level, the previous build ($old_level) is refused"
+fi
+
 applied="$(psql "$(cat "$run/db-url")" -At -c 'SELECT max(number) FROM schema_migrations')"
-echo "rolling-upgrade-check: previous build $base_sha kept working on schema $applied migrated by $head_bin"
+echo "rolling-upgrade-check: previous build $base_sha kept working on schema $applied migrated by $head_bin; $floor_note"

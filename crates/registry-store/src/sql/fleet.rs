@@ -18,8 +18,9 @@ use crate::repo::{FleetRepo, StoreError, StoreResult};
 use registry_types::{Millis, Principal};
 use sqlx::{Any, Executor, Transaction};
 
-/// Serialises raises of the floor against looks at it.
-const FLEET_LOCK: i64 = 0x6f73_7272_666c_6f6f;
+/// Serialises raises of the floor against looks at it, for this store's
+/// schema (a database may hold several installations).
+const FLEET_LOCK: i32 = 0x666c_6f6f;
 
 /// A process unseen for this long is not listed any more.
 const FORGET_MS: i64 = 7 * 86_400_000;
@@ -73,9 +74,9 @@ impl SqlStore {
     ) -> StoreResult<()> {
         if self.backend == Backend::Postgres {
             sqlx::query(if shared {
-                "SELECT pg_advisory_xact_lock_shared($1)"
+                "SELECT pg_advisory_xact_lock_shared($1, hashtext(current_schema()))"
             } else {
-                "SELECT pg_advisory_xact_lock($1)"
+                "SELECT pg_advisory_xact_lock($1, hashtext(current_schema()))"
             })
             .bind(FLEET_LOCK)
             .execute(&mut **tx)

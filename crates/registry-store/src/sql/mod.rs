@@ -391,6 +391,11 @@ impl SqlStore {
         self.backend
     }
 
+    /// This process's level: the newest migration it knows.
+    pub fn node_level(&self) -> i64 {
+        self.node.level
+    }
+
     /// The newest migration this binary knows.
     pub fn newest_migration(backend: Backend) -> i64 {
         let m = backend.migrations();

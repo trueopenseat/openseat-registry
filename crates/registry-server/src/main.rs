@@ -1,7 +1,7 @@
 //! `openseat-registry`: `serve`, `check` and the admin subcommands.
 
 use clap::{Parser, Subcommand};
-use registry_cli::{Client, Connection, OrgCommand, RepoCommand, SeedCommand};
+use registry_cli::{Client, Connection, FleetCommand, OrgCommand, RepoCommand, SeedCommand};
 use registry_server::config::{self, Config, LogFormat, Role};
 use registry_types::Error;
 use std::path::{Path, PathBuf};
@@ -57,6 +57,14 @@ enum Command {
         conn: Connection,
         #[command(subcommand)]
         cmd: RepoCommand,
+    },
+    /// The nodes of the installation and the lowest version that may open its
+    /// store (calls /api/v1).
+    Fleet {
+        #[command(flatten)]
+        conn: Connection,
+        #[command(subcommand)]
+        cmd: FleetCommand,
     },
     /// Queue fetch-and-scan of a proxy's packages from a lockfile or the
     /// upstream's top N (calls /api/v1).
@@ -368,6 +376,15 @@ fn main() -> ExitCode {
                 Err(e) => fail(&e),
             }
         }
+        Command::Fleet { conn, cmd } => {
+            match Client::connect(&conn).and_then(|client| registry_cli::run_fleet(&client, &cmd)) {
+                Ok(v) => {
+                    print(&v);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&e),
+            }
+        }
         Command::Ext { cmd } => ext(cmd),
         Command::Repo { conn, cmd } => {
             match Client::connect(&conn).and_then(|client| registry_cli::run_repo(&client, &cmd)) {
@@ -412,8 +429,10 @@ fn serve(c: Config) -> ExitCode {
             Ok(running) => {
                 println!("openseat-registry listening on http://{}", running.addr);
                 println!("bootstrap admin token: {}", running.token_file.display());
-                running.wait_for_signal().await;
-                ExitCode::SUCCESS
+                match running.wait_for_signal().await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => fail(&e),
+                }
             }
             Err(e) => fail(&e),
         }

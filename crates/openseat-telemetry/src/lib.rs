@@ -62,6 +62,12 @@ pub mod names {
     /// in use was pinned (the embedded root's pin date, or the
     /// `[attestations] trusted_root` file's modification time).
     pub const ATTESTATIONS_ROOT_AGE: &str = "registry.attestations.root_age";
+    /// E06 story 6.7 (F538): the lowest level that may have the store open.
+    pub const FLEET_FLOOR: &str = "registry.fleet.floor";
+    /// This node's level: the newest migration it knows.
+    pub const FLEET_NODE_LEVEL: &str = "registry.fleet.node_level";
+    /// Features that wait for the fleet floor to rise.
+    pub const FLEET_FEATURES_WAITING: &str = "registry.fleet.features_waiting";
     /// Code review 10.2 F295: jobs that ended dead (every attempt failed),
     /// by kind: a dead `index.render` is a package whose documents stay
     /// as they were (its `job.dead` event names the repository and the
@@ -112,6 +118,9 @@ pub mod names {
         QUARANTINE_FALSE_RATE,
         GATE_UNBACKED_DOWNLOADS,
         ATTESTATIONS_ROOT_AGE,
+        FLEET_FLOOR,
+        FLEET_NODE_LEVEL,
+        FLEET_FEATURES_WAITING,
         JOBS_DEAD,
         UPSTREAM_ATTEMPTS,
         AGGREGATE_OVERSIZE,
@@ -178,6 +187,9 @@ pub struct Metrics {
     pub scan_db_age: Gauge<f64>,
     pub scan_db_ready: Gauge<i64>,
     pub attestations_root_age: Gauge<f64>,
+    pub fleet_floor: Gauge<i64>,
+    pub fleet_node_level: Gauge<i64>,
+    pub fleet_features_waiting: Gauge<i64>,
     pub download_log_commit_duration: Histogram<f64>,
     pub download_log_batch_size: Histogram<f64>,
     pub scan_exec_duration: Histogram<f64>,
@@ -257,6 +269,18 @@ impl Metrics {
                 .with_description(
                     "1 when an adapter's data lets it lease scan jobs; 0 while empty or stale.",
                 )
+                .build(),
+            fleet_floor: meter
+                .i64_gauge(names::FLEET_FLOOR)
+                .with_description("The lowest level a node may have and open the store.")
+                .build(),
+            fleet_node_level: meter
+                .i64_gauge(names::FLEET_NODE_LEVEL)
+                .with_description("This node's level: the newest migration it knows.")
+                .build(),
+            fleet_features_waiting: meter
+                .i64_gauge(names::FLEET_FEATURES_WAITING)
+                .with_description("Features that wait for older nodes to go.")
                 .build(),
             attestations_root_age: meter
                 .f64_gauge(names::ATTESTATIONS_ROOT_AGE)
@@ -426,6 +450,15 @@ impl Metrics {
                 KeyValue::new(attr::PRIORITY_BAND, band.to_owned()),
             ],
         );
+    }
+
+    /// The fleet floor, this node's level and how many features wait (E06
+    /// story 6.7).
+    pub fn fleet(&self, floor: i64, level: i64, waiting: usize) {
+        self.fleet_floor.record(floor, &[]);
+        self.fleet_node_level.record(level, &[]);
+        self.fleet_features_waiting
+            .record(i64::try_from(waiting).unwrap_or(i64::MAX), &[]);
     }
 
     /// The Sigstore trust root's age (story 7.2, decision D5).

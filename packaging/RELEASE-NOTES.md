@@ -39,6 +39,16 @@
   The request limits are `[limits] max_audit_*`; see README.md, "Limits:
   npm audit".
 
+- **The fleet floor: some features wait until older replicas are gone.**
+  `openseat-registry fleet status` shows the replicas and what waits. SQLite
+  and stores created by this version need no step. A Postgres store created
+  by an earlier build needs one, once: stop every replica of that build (do
+  not pause it) and run `openseat-registry fleet finalize
+  --all-nodes-upgraded`. After the floor has risen the previous version no
+  longer starts on the store. A Postgres replica that cannot reach its
+  database for 30 seconds now answers `503 fleet.node_stale`. See README.md,
+  "The fleet floor".
+
 - **R build targets: eight names, switched by configuration.**
   `[[build.targets]]` takes `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and
   `rhel-8`, each for `x86_64` and `arm64`, with `enabled` and an optional

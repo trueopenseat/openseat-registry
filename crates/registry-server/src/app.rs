@@ -117,6 +117,8 @@ pub struct AppState {
     pub jobs: Jobs<SqlStore>,
     pub clock: SharedClock,
     pub instance: String,
+    /// This node and the fleet floor (E06 story 6.7).
+    pub fleet: Arc<crate::fleet::FleetGuard>,
     pub public_url: String,
     pub scheduler_active: AtomicBool,
     pub scheduler_fencing: AtomicI64,
@@ -203,11 +205,31 @@ impl Running {
         for t in self.tasks {
             let _ = t.await;
         }
+        // Serves nothing any more: the others need not wait for this node.
+        // Without it they do, for as long as an unseen node counts.
+        if let Err(e) = registry_store::FleetRepo::leave(&self.state.store).await {
+            tracing::warn!(error = %e, "this node's record stays until it is no longer counted");
+        }
         self.state.store.close().await;
     }
 
-    /// Runs until ctrl-c or SIGTERM, then shuts down.
-    pub async fn wait_for_signal(self) {
+    /// Runs until ctrl-c or SIGTERM, then shuts down. A node the fleet has
+    /// left behind (E06 story 6.7) ends by itself, with the error its start
+    /// would be refused with.
+    pub async fn wait_for_signal(self) -> Result<(), Error> {
+        let fleet = self.state.fleet.clone();
+        let ended = tokio::select! {
+            () = signalled() => Ok(()),
+            e = fleet.ended() => Err(e),
+        };
+        self.shutdown().await;
+        ended
+    }
+}
+
+/// Ctrl-c or SIGTERM.
+async fn signalled() {
+    {
         let ctrl_c = tokio::signal::ctrl_c();
         #[cfg(unix)]
         {
@@ -220,7 +242,6 @@ impl Running {
         }
         #[cfg(not(unix))]
         let _ = ctrl_c.await;
-        self.shutdown().await;
     }
 }
 
@@ -711,7 +732,22 @@ pub async fn start_with_apis(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&config.data.dir, std::fs::Permissions::from_mode(0o700));
     }
-    let store = SqlStore::open(&store_target(&config)?, clock.now()).await?;
+    let instance = instance_name(&config);
+    let roles: Vec<&str> = config.server.roles.iter().map(|r| r.as_str()).collect();
+    let opening = registry_store::Opening {
+        instance: instance.clone(),
+        roles: roles.join(","),
+        auto_finalize: config.fleet.finalize == crate::config::Finalize::Auto,
+        ..Default::default()
+    };
+    let opened = std::time::Instant::now();
+    let store = SqlStore::open_as(&store_target(&config)?, &opening, clock.now()).await?;
+    let fleet = Arc::new(crate::fleet::FleetGuard::new(
+        store.clone(),
+        clock.clone(),
+        Metrics::global(),
+        opened,
+    ));
     let blobs = match (config.blobs.backend, config.s3_options()) {
         (BlobBackend::S3, Some(o)) => BlobStore::s3(&o)?,
         _ => BlobStore::local(&config.blob_dir())?,
@@ -900,7 +936,6 @@ pub async fn start_with_apis(
         #[cfg(feature = "test-fixtures")]
         test_expired_urls: std::sync::atomic::AtomicU64::new(0),
     });
-    let instance = instance_name(&config);
     let (stop, stop_rx) = watch::channel(false);
     // The download-log writer stops after the HTTP server has drained:
     // requests still served during a graceful shutdown get their rows.
@@ -950,6 +985,7 @@ pub async fn start_with_apis(
         jobs: jobs.clone(),
         clock: clock.clone(),
         instance,
+        fleet: fleet.clone(),
         public_url,
         scheduler_active: AtomicBool::new(false),
         scheduler_fencing: AtomicI64::new(0),
@@ -995,6 +1031,8 @@ pub async fn start_with_apis(
             let _ = w.await;
         }
     }));
+
+    tasks.push(tokio::spawn(fleet.run(stop_rx.clone())));
 
     // Types the admin API loaded on another process reach this one by
     // following their events.
