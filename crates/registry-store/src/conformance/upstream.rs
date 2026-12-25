@@ -415,7 +415,7 @@ pub async fn upstream_meta_parts_and_sources<S: Store>(s: &S) {
         .upstream_files_among(r.id, &names(&["praise", "absent"]))
         .await
         .unwrap();
-    assert_eq!(some, [praise.clone()]);
+    assert_eq!(some, std::slice::from_ref(praise));
     let both = s
         .upstream_files_among(r.id, &names(&["praise", "Rcpp"]))
         .await

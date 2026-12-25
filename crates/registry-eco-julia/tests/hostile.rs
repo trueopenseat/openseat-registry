@@ -506,6 +506,18 @@ fn an_ordinary_tarball_is_within_the_bounds() {
     let mut p = Pkg::new("A", U, "0.1.0");
     p.extra = (0..10_000).map(|i| fixture::file(&path(i), "x")).collect();
     take_in(p.tarball()).unwrap();
+    // Each file with more headers than its name needs, as an archive of
+    // long paths or attributes has.
+    let mut t = Tar::new();
+    let names = format!("name = \"A\"\nuuid = \"{U}\"\nversion = \"0.1.0\"\n");
+    t.file("Project.toml", &names);
+    let record = format!("100 comment={}\n", "x".repeat(87)).repeat(7);
+    for i in 0..30_000 {
+        let bytes = record.as_bytes();
+        t.member(EntryType::XHeader, "pax", bytes.len(), bytes);
+        t.file(&format!("{i}"), "");
+    }
+    take_in(t.done()).unwrap();
     let files = BTreeMap::from([
         (
             "Registry.toml".to_owned(),
@@ -649,7 +661,7 @@ fn one_setting_raises_every_limit() {
         assert_eq!(*field(&mut four), default * 4, "{what}");
         let want = match *what {
             "every version of its packages" => 1 << 20,
-            "every version of P" => 1 << 17,
+            "every version of P" => 1 << 16,
             "the memory it takes to hold" => 1 << 19,
             _ => default,
         };

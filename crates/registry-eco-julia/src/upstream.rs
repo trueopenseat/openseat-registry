@@ -69,7 +69,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             kept: 2 << 30,
-            package: 256 << 20,
+            package: 128 << 20,
             held: 1 << 30,
             members: 500_000,
             unpacked: 128 << 20,
@@ -98,7 +98,7 @@ impl Limits {
         let more = |n: usize| n.saturating_mul(times);
         Self {
             kept,
-            package: kept / 8,
+            package: kept / 16,
             held: kept / 2,
             members: more(d.members),
             unpacked: d.unpacked.saturating_mul(times as u64),
