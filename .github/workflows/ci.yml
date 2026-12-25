@@ -364,6 +364,10 @@ jobs:
       # Pkg server, virtual registries with shadowing, dated views.
       - name: Julia proxy, virtuals and dated views (story 9.2) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test julia_proxy --locked
+      # A document rendered from older data never replaces a newer one, on
+      # one node and across two.
+      - name: Render order on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test render_order --locked
       - name: Auth reports
         if: always()
         uses: actions/upload-artifact@v4
