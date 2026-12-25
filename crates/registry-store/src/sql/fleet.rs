@@ -10,10 +10,22 @@
 //! "Seen" is told by the database's clock, one for all processes. How long a
 //! process may answer on one look is told by its own (`NODE_FRESH_MS`), well
 //! inside the time after which the others stop counting it (`NODE_LIVE_MS`).
+//!
+//! A look that cannot write is a read ([`FleetRepo::read_floor`]). It is as
+//! good when no raise can come before the process looks again. A raise needs a
+//! process of a higher level whose own records have no gap for
+//! `NODE_LIVE_MS`. So a database that takes no write from anybody raises
+//! nothing, nor for `NODE_LIVE_MS` after it takes writes again, and by then
+//! every other process has recorded itself. If the writes of this process
+//! alone fail, it sees the records of the newer one grow old enough, and
+//! says that the floor no longer holds before they are.
 
 use super::{Backend, SqlStore, get, map_error, parsed, write_outbox};
 use crate::level::FLEET;
-use crate::model::{Fleet, FleetNode, FleetWait, NODE_LIVE_MS, NewEvent, NotFinalized, Outbox};
+use crate::model::{
+    Fleet, FleetNode, FleetWait, FloorRead, NODE_GAP_MS, NODE_LIVE_MS, NODE_SAFE_MS, NewEvent,
+    NotFinalized, Outbox, node_live, node_settled,
+};
 use crate::repo::{FleetRepo, StoreError, StoreResult};
 use registry_types::{Millis, Principal};
 use sqlx::{Any, Executor, Transaction};
@@ -21,6 +33,12 @@ use sqlx::{Any, Executor, Transaction};
 /// Serialises raises of the floor against looks at it, for this store's
 /// schema (a database may hold several installations).
 const FLEET_LOCK: i32 = 0x666c_6f6f;
+
+/// What a transaction that takes the lock waits for and stands still at most.
+/// Everybody's looks wait for a raise, so it waits for nothing long: it fails
+/// and is tried again.
+const BOUNDS: &str = "SET LOCAL lock_timeout = '2s'; \
+     SET LOCAL idle_in_transaction_session_timeout = '10s'";
 
 /// A process unseen for this long is not listed any more.
 const FORGET_MS: i64 = 7 * 86_400_000;
@@ -73,6 +91,10 @@ impl SqlStore {
         shared: bool,
     ) -> StoreResult<()> {
         if self.backend == Backend::Postgres {
+            sqlx::raw_sql(BOUNDS)
+                .execute(&mut **tx)
+                .await
+                .map_err(map_error)?;
             sqlx::query(if shared {
                 "SELECT pg_advisory_xact_lock_shared($1, hashtext(current_schema()))"
             } else {
@@ -87,14 +109,26 @@ impl SqlStore {
     }
 
     pub(super) async fn beat(&self, now: Millis) -> StoreResult<i64> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_ungated().await?;
+        if self.backend == Backend::Postgres {
+            // The floor is read after the lock, also where the database's
+            // default is one snapshot per transaction.
+            sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                .execute(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        }
         self.fleet_lock(&mut tx, true).await?;
         let at = self.fleet_now(now);
         let n = &self.node;
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO nodes (id, instance, roles, level, started_at, seen_at)
-             VALUES ($1, $2, $3, $4, {at}, {at})
-             ON CONFLICT (id) DO UPDATE SET seen_at = excluded.seen_at"
+            "INSERT INTO nodes (id, instance, roles, level, started_at, seen_at, steady_since)
+             VALUES ($1, $2, $3, $4, {at}, {at}, {at})
+             ON CONFLICT (id) DO UPDATE SET
+                steady_since = CASE
+                    WHEN ABS(excluded.seen_at - nodes.seen_at) < {NODE_GAP_MS}
+                    THEN nodes.steady_since ELSE excluded.seen_at END,
+                seen_at = excluded.seen_at"
         )))
         .bind(n.id.to_string())
         .bind(n.opening.instance.clone())
@@ -124,7 +158,8 @@ impl SqlStore {
         E: Executor<'c, Database = Any>,
     {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT id, instance, roles, level, started_at, seen_at, {} AS at FROM nodes",
+            "SELECT id, instance, roles, level, started_at, seen_at, steady_since, {} AS at
+             FROM nodes",
             self.fleet_now(now)
         )))
         .fetch_all(on)
@@ -133,6 +168,8 @@ impl SqlStore {
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
             let (at, seen_at): (i64, i64) = (get(r, "at")?, get(r, "seen_at")?);
+            let steady_since = get(r, "steady_since")?;
+            let alone = self.backend == Backend::Sqlite;
             out.push(FleetNode {
                 id: parsed(r, "id")?,
                 instance: get(r, "instance")?,
@@ -140,9 +177,9 @@ impl SqlStore {
                 level: get(r, "level")?,
                 started_at: get(r, "started_at")?,
                 seen_at,
-                // A row from the future (the database's clock went back) is
-                // of a process that lives.
-                live: self.backend == Backend::Sqlite || seen_at > at - NODE_LIVE_MS,
+                steady_since,
+                live: alone || node_live(seen_at, at),
+                settled: alone || node_settled(steady_since, seen_at, at),
             });
         }
         out.sort_by(|a, b| {
@@ -193,6 +230,10 @@ impl SqlStore {
         if floor < FLEET && operator != Some(true) {
             return wait(FleetWait::Untracked, Vec::new());
         }
+        // Who lives but is not seen to: see the head of this file.
+        if !nodes.iter().any(|n| n.id == self.node.id && n.settled) {
+            return wait(FleetWait::Settling, Vec::new());
+        }
         None
     }
 
@@ -200,6 +241,9 @@ impl SqlStore {
     /// least `level`, or rises to it with that write, or the write is refused.
     /// `operator`: `fleet finalize`, and whether it vouches for the processes
     /// that are not recorded. Returns the floor.
+    ///
+    /// Everybody's looks wait from here to the commit: call it last, after
+    /// the write's own outbox.
     pub(super) async fn require_level_tx(
         &self,
         tx: &mut Transaction<'static, Any>,
@@ -215,6 +259,24 @@ impl SqlStore {
         let floor = floor_on(&mut **tx).await?;
         if floor >= level {
             return Ok(floor);
+        }
+        if self.backend == Backend::Postgres {
+            // What is written below is locked before the fleet, however long
+            // that takes: a migration may hold `events`.
+            sqlx::raw_sql("LOCK TABLE events, event_seq, schema_migrations IN ROW EXCLUSIVE MODE")
+                .execute(&mut **tx)
+                .await
+                .map_err(map_error)?;
+            let isolation: String =
+                sqlx::query_scalar("SELECT current_setting('transaction_isolation')")
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(map_error)?;
+            if isolation != "read committed" {
+                return Err(StoreError::Unavailable(format!(
+                    "the fleet floor cannot be raised at isolation level {isolation}: set default_transaction_isolation to read committed"
+                )));
+            }
         }
         self.fleet_lock(tx, false).await?;
         let floor = floor_on(&mut **tx).await?;
@@ -264,6 +326,37 @@ impl FleetRepo for SqlStore {
 
     async fn heartbeat(&self, now: Millis) -> StoreResult<i64> {
         self.beat(now).await
+    }
+
+    async fn read_floor(&self) -> StoreResult<FloorRead> {
+        if self.backend == Backend::Sqlite {
+            let floor = floor_on(&self.readers).await?;
+            return Ok(FloorRead { floor, holds: true });
+        }
+        let at = self.fleet_now(0);
+        // `risk`: when the longest run of a newer live process began. A
+        // standby shows no raise in time, and takes no part.
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT (SELECT COALESCE(MAX(min_compatible), 0) FROM schema_migrations) AS floor,
+                (SELECT MAX(seen_at) FROM nodes WHERE id = $1) AS own,
+                (SELECT MIN(steady_since) FROM nodes
+                 WHERE level > $2 AND seen_at > {at} - {NODE_LIVE_MS}) AS risk,
+                CAST(CASE WHEN pg_is_in_recovery() THEN 1 ELSE 0 END AS BIGINT) AS standby,
+                {at} AS at"
+        )))
+        .bind(self.node.id.to_string())
+        .bind(self.node.level)
+        .fetch_one(&self.readers)
+        .await
+        .map_err(map_error)?;
+        let (own, risk): (Option<i64>, Option<i64>) = (get(&r, "own")?, get(&r, "risk")?);
+        let (standby, at): (i64, i64) = (get(&r, "standby")?, get(&r, "at")?);
+        let counted = own.is_some_and(|own| own > at - NODE_SAFE_MS);
+        let nobody = risk.is_none_or(|since| since > at - NODE_SAFE_MS);
+        Ok(FloorRead {
+            floor: get(&r, "floor")?,
+            holds: counted || (standby == 0 && nobody),
+        })
     }
 
     async fn leave(&self) -> StoreResult<()> {

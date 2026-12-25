@@ -11,52 +11,26 @@
 //! A level is the number of a migration that merged with, or after, the last
 //! change of the gate the feature needs. A feature without a schema change
 //! adds a migration that does nothing. Numbers are settled at merge, so
-//! whoever renumbers a migration named here changes its constant; the test
-//! below reads the files and fails otherwise.
+//! whoever renumbers a migration named here changes its constant.
+//!
+//! A feature is listed in [`FEATURES`] by the change that brings its gate,
+//! never before: a level that stands for a gate which this build does not
+//! have would let nodes without it stay. `tests/fleet.rs` fails for a feature
+//! that names no migration of its number, or has no test there that drives
+//! its gate in this build.
 
 /// `nodes`: every process at this level records itself and stops itself. A
 /// store whose floor is at least this is *tracked*.
 pub const FLEET: i64 = 28;
-
-/// A built binary superseded by a rebuild (F536). An older process does not
-/// judge, by a new verdict or policy, the bytes that dated views still serve.
-pub const SUPERSESSION: i64 = FLEET;
 
 /// A feature that waits for the fleet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Feature {
     pub name: &'static str,
     pub level: i64,
+    /// The migration whose number the level is, without its number.
+    pub migration: &'static str,
 }
 
-/// Every gated feature, as `GET /api/v1/fleet` lists them.
-pub const FEATURES: &[Feature] = &[Feature {
-    name: "supersession",
-    level: SUPERSESSION,
-}];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Each constant is the number of the migration it means, on both
-    /// backends, and no feature is below the level that tracks the fleet.
-    #[test]
-    fn a_level_is_the_number_of_its_migration() {
-        for (level, name) in [(FLEET, "fleet_nodes"), (SUPERSESSION, "fleet_nodes")] {
-            for backend in ["sqlite", "postgres"] {
-                let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("migrations")
-                    .join(backend)
-                    .join(format!("{level:04}_{name}.sql"));
-                assert!(file.is_file(), "{} is not there", file.display());
-            }
-        }
-        for backend in [crate::Backend::Sqlite, crate::Backend::Postgres] {
-            let newest = crate::SqlStore::newest_migration(backend);
-            for f in FEATURES {
-                assert!((FLEET..=newest).contains(&f.level), "{f:?}");
-            }
-        }
-    }
-}
+/// Every gated feature of this build, as `GET /api/v1/fleet` lists them.
+pub const FEATURES: &[Feature] = &[];

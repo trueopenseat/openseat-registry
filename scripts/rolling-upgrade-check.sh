@@ -210,7 +210,12 @@ else
     expect_ready "$addr" "previous build after a refused finalize"
     kill "${pids[-1]}"
     wait "${pids[-1]}" 2>/dev/null || true
-    code="$(finalize true)"
+    # This build raises the floor once it has recorded itself for 90 seconds.
+    for _ in $(seq 1 60); do
+        code="$(finalize true)"
+        [ "$code" = 409 ] && grep -q '"settling"' "$run/finalize.json" || break
+        sleep 2
+    done
     [ "$code" = 200 ] || die "finalize after the previous build stopped answered $code: $(cat "$run/finalize.json")"
     config old3 >"$run/old3.toml"
     if timeout 60 "$old_bin" serve --config "$run/old3.toml" >"$run/old3.out" 2>"$run/old3.err"; then

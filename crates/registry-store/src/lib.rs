@@ -23,4 +23,4 @@ pub use repo::{
     RepositoryRepo, ScannerRepo, SeedRepo, SnapshotRepo, Store, StoreError, StoreMeta, StoreResult,
     TrustRepo, UpstreamRepo, VirtualRepo,
 };
-pub use sql::{Backend, SqlStore, StoreTarget};
+pub use sql::{Backend, SqlStore, StoreTarget, WriteGate};

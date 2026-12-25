@@ -20,6 +20,7 @@ use registry_types::id::{RepoId, RowId};
 /// gives way at an equal seq, as it does to that build.
 impl IndexDocRepo for SqlStore {
     async fn begin_render(&self, now: Millis) -> StoreResult<Render> {
+        self.may_write().await?;
         // `last_at` rises by at least 1 per render, so no two renders of
         // the fleet share an order; `value` stays, so `seq` has no gap
         // (AD-26: later events take a time no earlier, as from each other).
@@ -303,6 +304,7 @@ impl LeaseRepo for SqlStore {
         ttl: Millis,
         now: Millis,
     ) -> StoreResult<Option<Lease>> {
+        self.may_write().await?;
         let expires_at = now.saturating_add(ttl);
         // One statement decides (Hub `leases.rs`): it inserts a free lease,
         // renews the holder's own, takes over an expired one, and changes

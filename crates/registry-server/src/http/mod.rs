@@ -60,7 +60,7 @@ async fn fenced(
     next: axum::middleware::Next,
 ) -> Response {
     if !matches!(req.uri().path(), "/healthz" | "/readyz")
-        && let Err(e) = state.fleet.admit().await
+        && let Err(e) = state.fleet.admit().await.map_err(Error::from)
     {
         let code = HeaderValue::from_static(e.code.as_str());
         let mut resp = ApiError(e).into_response();
@@ -337,9 +337,15 @@ async fn healthz() -> &'static str {
 }
 
 async fn readyz(axum::extract::State(state): axum::extract::State<State>) -> Response {
-    let (store, blobs) = state.readiness().await;
+    // As a request is answered: a node whose last look is old looks again.
+    let looked = tokio::time::timeout(std::time::Duration::from_secs(2), state.fleet.admit());
+    let ((store, blobs), looked) = tokio::join!(state.readiness(), looked);
     let word = |ok: bool| if ok { "ok" } else { "error" };
-    let fleet = state.fleet.word();
+    let fleet = match looked {
+        Ok(Ok(())) => "ok",
+        Ok(Err(registry_store::StoreError::SchemaTooNew { .. })) => "fenced",
+        Ok(Err(_)) | Err(_) => "stale",
+    };
     let status = if store && blobs && fleet == "ok" {
         StatusCode::OK
     } else {

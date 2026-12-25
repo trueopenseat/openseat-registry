@@ -1,9 +1,10 @@
 //! E06 story 6.7 (rulings F535 to F539): the fleet floor, on SQLite and, when
 //! `REGISTRY_TEST_POSTGRES_URL` is set, on Postgres.
 
-use registry_store::level::{FLEET, SUPERSESSION};
+use registry_store::level::{FEATURES, FLEET, Feature};
 use registry_store::{
-    EventRepo, FleetRepo, FleetWait, Opening, SqlStore, StoreError, StoreMeta, StoreTarget,
+    EventRepo, FleetRepo, FleetWait, FloorRead, Opening, SqlStore, StoreError, StoreMeta,
+    StoreTarget,
 };
 use registry_types::Principal;
 use std::sync::Arc;
@@ -91,13 +92,44 @@ async fn made_before(s: &SqlStore) {
     sql(s, "UPDATE schema_migrations SET min_compatible = 1").await;
 }
 
-/// `name` was last seen `ms` ago.
+const HOUR: i64 = 3_600_000;
+
+/// `name` was last seen `ms` earlier than it was. An hour either way: the
+/// exact limits are the unit tests' of `model.rs`, which have no clock.
 async fn unseen_for(s: &SqlStore, name: &str, ms: i64) {
     sql(
         s,
         &format!("UPDATE nodes SET seen_at = seen_at - {ms} WHERE instance = '{name}'"),
     )
     .await;
+}
+
+/// `name` has recorded itself without a gap for `ms` longer than it has.
+async fn steady_for(s: &SqlStore, name: &str, ms: i64) {
+    sql(
+        s,
+        &format!("UPDATE nodes SET steady_since = steady_since - {ms} WHERE instance = '{name}'"),
+    )
+    .await;
+}
+
+/// Until a session waits for the fleet lock (`n` of them).
+async fn waiting(s: &SqlStore, n: i64) {
+    for _ in 0..600 {
+        let w: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+             AND classid = 1718382447 AND CAST(objid AS BIGINT) =
+                (CAST(hashtext(current_schema()) AS BIGINT) & 4294967295)",
+        )
+        .fetch_one(s.writer_pool())
+        .await
+        .unwrap();
+        if w >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("nobody waits for the fleet lock");
 }
 
 fn waits(e: Result<impl std::fmt::Debug, StoreError>) -> (FleetWait, Vec<String>) {
@@ -149,12 +181,12 @@ async fn sqlite_raises_at_first_use_and_says_so() {
     let db = sqlite();
     let s = open(&db, &node("only")).await;
     made_before(&s).await;
-    assert_eq!(s.level_waits(SUPERSESSION, T0).await, Ok(None));
+    assert_eq!(s.level_waits(FLEET, T0).await, Ok(None));
     assert_eq!(s.fleet().await.unwrap().floor, 1, "asking raises nothing");
-    s.require_level(SUPERSESSION, T0).await.unwrap();
-    assert_eq!(s.fleet().await.unwrap().floor, SUPERSESSION);
+    s.require_level(FLEET, T0).await.unwrap();
+    assert_eq!(s.fleet().await.unwrap().floor, FLEET);
     let seq = s.last_seq().await.unwrap();
-    s.require_level(SUPERSESSION, T0).await.unwrap();
+    s.require_level(FLEET, T0).await.unwrap();
     assert_eq!(s.last_seq().await.unwrap(), seq, "once");
     let e = s
         .events_after(0, 10, None, Some("fleet.level_raised"))
@@ -163,7 +195,7 @@ async fn sqlite_raises_at_first_use_and_says_so() {
     assert_eq!(e.len(), 1);
     assert_eq!(
         e[0].payload,
-        serde_json::json!({ "from": 1, "to": SUPERSESSION, "cause": "single_node", "instance": "only" })
+        serde_json::json!({ "from": 1, "to": FLEET, "cause": "single_node", "instance": "only" })
     );
     // Never past this process, though the store knows a later migration.
     s.record_fake_migration(NEXT, 1, T0).await.unwrap();
@@ -186,7 +218,7 @@ async fn postgres_waits_for_older_nodes() {
     old.record_fake_migration(NEXT, 1, T0).await.unwrap();
     let new = open(&db, &newer("new")).await;
     // At the level every node has, nobody is waited for.
-    new.require_level(SUPERSESSION, T0).await.unwrap();
+    new.require_level(FLEET, T0).await.unwrap();
     let e = (FleetWait::OlderNodes, vec!["old".to_owned()]);
     assert_eq!(waits(new.require_level(NEXT, T0).await), e);
     let asked = new.level_waits(NEXT, T0).await.unwrap().unwrap();
@@ -194,13 +226,27 @@ async fn postgres_waits_for_older_nodes() {
     // The application's clock has no say: the database's times all nodes.
     assert_eq!(waits(new.require_level(NEXT, T0 + 86_400_000).await), e);
 
-    unseen_for(&new, "old", 85_000).await;
-    assert_eq!(waits(new.require_level(NEXT, T0).await), e, "it may answer");
+    // Unseen: no longer waited for, but the new one has only just come, and
+    // one that lives may not have had the time to say so.
+    unseen_for(&new, "old", HOUR).await;
+    let settling = (FleetWait::Settling, vec![]);
+    assert_eq!(waits(new.require_level(NEXT, T0).await), settling);
+    let admin = Principal::bootstrap_admin();
+    let by_hand = new.finalize_fleet(NEXT, true, &admin, T0).await;
+    assert_eq!(waits(by_hand), settling, "nor does the operator know");
+    steady_for(&new, "new", HOUR).await;
     // Alive after all: it says so before it answers again.
     assert_eq!(old.heartbeat(T0).await, Ok(FLEET));
-    unseen_for(&new, "old", 85_000).await;
     assert_eq!(waits(new.require_level(NEXT, T0).await), e);
-    unseen_for(&new, "old", 6_000).await;
+    unseen_for(&new, "old", HOUR).await;
+    // A gap in its own records (no writes, a jump of the clock, a fail-over
+    // that lost rows): it begins again.
+    unseen_for(&new, "new", HOUR).await;
+    assert_eq!(waits(new.require_level(NEXT, T0).await), settling);
+    new.heartbeat(T0).await.unwrap();
+    assert_eq!(waits(new.require_level(NEXT, T0).await), settling);
+    steady_for(&new, "new", HOUR).await;
+    new.heartbeat(T0).await.unwrap();
     let seq = new.last_seq().await.unwrap();
     new.require_level(NEXT, T0).await.unwrap();
     let e = new.events_after(seq, 10, None, None).await.unwrap();
@@ -235,6 +281,7 @@ async fn postgres_counts_processes_not_names() {
     let why = waits(new.require_level(NEXT, T0).await);
     assert_eq!(why, (FleetWait::OlderNodes, vec!["same".to_owned()]));
     old.leave().await.unwrap();
+    steady_for(&new, "same", HOUR).await;
     new.require_level(NEXT, T0).await.unwrap();
     old.close().await;
     new.close().await;
@@ -250,11 +297,11 @@ async fn postgres_untracked_waits_for_the_operator() {
     made_before(&old).await;
     let new = open(&db, &newer("new")).await;
     let untracked = (FleetWait::Untracked, vec![]);
-    assert_eq!(waits(new.require_level(SUPERSESSION, T0).await), untracked);
+    assert_eq!(waits(new.require_level(FLEET, T0).await), untracked);
     let admin = Principal::bootstrap_admin();
     let seq = new.last_seq().await.unwrap();
     let go = async |to, all| new.finalize_fleet(to, all, &admin, T0).await;
-    assert_eq!(waits(go(SUPERSESSION, false).await), untracked);
+    assert_eq!(waits(go(FLEET, false).await), untracked);
     let live = (FleetWait::OlderNodes, vec!["old".to_owned()]);
     assert_eq!(waits(go(NEXT, true).await), live, "it is seen to run");
     assert_eq!(new.fleet().await.unwrap().floor, 1);
@@ -263,14 +310,16 @@ async fn postgres_untracked_waits_for_the_operator() {
         seq,
         "refused, nothing written"
     );
-    assert_eq!(go(SUPERSESSION, true).await, Ok(SUPERSESSION));
-    assert_eq!(go(SUPERSESSION, false).await, Ok(SUPERSESSION), "again");
+    steady_for(&new, "new", HOUR).await;
+    assert_eq!(go(FLEET, true).await, Ok(FLEET));
+    assert_eq!(go(FLEET, false).await, Ok(FLEET), "again");
     let e = new.events_after(seq, 10, None, None).await.unwrap();
     assert_eq!(e.len(), 1);
     assert_eq!(e[0].payload["cause"], "operator");
     assert_eq!(e[0].principal, admin);
     // Tracked from here on: no operator again.
     old.leave().await.unwrap();
+    steady_for(&new, "new", HOUR).await;
     new.require_level(NEXT, T0).await.unwrap();
     old.close().await;
     new.close().await;
@@ -286,13 +335,12 @@ async fn manual_waits_for_the_operator() {
         };
         let s = open(&db, &manual).await;
         made_before(&s).await;
-        let why = waits(s.require_level(SUPERSESSION, T0).await);
+        let why = waits(s.require_level(FLEET, T0).await);
         assert_eq!(why, (FleetWait::Manual, vec![]));
         let admin = Principal::bootstrap_admin();
-        s.finalize_fleet(SUPERSESSION, true, &admin, T0)
-            .await
-            .unwrap();
-        s.require_level(SUPERSESSION, T0).await.unwrap();
+        steady_for(&s, "m", HOUR).await;
+        s.finalize_fleet(FLEET, true, &admin, T0).await.unwrap();
+        s.require_level(FLEET, T0).await.unwrap();
         s.close().await;
     }
 }
@@ -305,9 +353,9 @@ const LOCK: &str = "(1718382447, hashtext(current_schema()))";
 /// back a raise, which then counts that node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_a_raise_and_a_look_exclude_each_other() {
-    use std::time::Duration;
     let Some(db) = postgres().await else { return };
     let new = open(&db, &newer("new")).await;
+    steady_for(&new, "new", HOUR).await;
     new.record_fake_migration(NEXT, 1, T0).await.unwrap();
     let old = open(&db, &node("old")).await;
     let begin = async |lock: &str| {
@@ -320,9 +368,9 @@ async fn postgres_a_raise_and_a_look_exclude_each_other() {
     };
 
     // A look in progress: the raise waits for it, and sees it.
-    unseen_for(&new, "old", 100_000).await;
+    unseen_for(&new, "old", HOUR).await;
     let mut look = begin("pg_advisory_xact_lock_shared").await;
-    sqlx::query("UPDATE nodes SET seen_at = seen_at + 100000 WHERE instance = 'old'")
+    sqlx::query("UPDATE nodes SET seen_at = seen_at + 3600000 WHERE instance = 'old'")
         .execute(&mut *look)
         .await
         .unwrap();
@@ -330,7 +378,7 @@ async fn postgres_a_raise_and_a_look_exclude_each_other() {
         let new = new.clone();
         async move { new.require_level(NEXT, T0).await }
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    waiting(&new, 1).await;
     assert!(!raise.is_finished());
     look.commit().await.unwrap();
     let why = waits(raise.await.unwrap());
@@ -346,7 +394,7 @@ async fn postgres_a_raise_and_a_look_exclude_each_other() {
         let target = db.target.clone();
         async move { SqlStore::open_as(&target, &node("starts"), T0).await }
     });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    waiting(&new, 2).await;
     assert!(!look.is_finished() && !start.is_finished());
     sqlx::query("UPDATE schema_migrations SET min_compatible = number WHERE number = $1")
         .bind(NEXT)
@@ -376,7 +424,8 @@ async fn postgres_a_start_never_slips_past_a_raise() {
         let new = open(&db, &newer("new")).await;
         new.record_fake_migration(NEXT, 1, T0).await.unwrap();
         let slept = open(&db, &node("slept")).await;
-        unseen_for(&new, "slept", 100_000).await;
+        unseen_for(&new, "slept", HOUR).await;
+        steady_for(&new, "new", HOUR).await;
         let start = {
             let target = db.target.clone();
             tokio::spawn(async move {
@@ -425,4 +474,393 @@ async fn postgres_a_start_never_slips_past_a_raise() {
         new.close().await;
     }
     eprintln!("raised {raised}, starts refused {refused} of 12");
+}
+
+/// Every connection of `s` can only read, as a full or read-only database
+/// leaves them.
+async fn read_only(s: &SqlStore, on: bool) {
+    let mut all = Vec::new();
+    for _ in 0..4 {
+        let mut c = s.writer_pool().acquire().await.unwrap();
+        let q = format!("SET default_transaction_read_only = {on}");
+        sqlx::query(sqlx::AssertSqlSafe(q))
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        all.push(c);
+    }
+}
+
+/// A node that cannot record itself goes by the floor it reads, while the
+/// others count it or nobody could raise the floor past it soon.
+#[tokio::test]
+async fn postgres_a_node_that_only_reads_knows_when_the_floor_holds() {
+    let Some(db) = postgres().await else { return };
+    let old = open(&db, &node("old")).await;
+    let holds = |holds| {
+        Ok(FloorRead {
+            floor: FLEET,
+            holds,
+        })
+    };
+    read_only(&old, true).await;
+    assert!(old.heartbeat(T0).await.is_err());
+    assert_eq!(old.read_floor().await, holds(true), "it is counted");
+
+    // No longer counted. It is alone: nobody raises.
+    let other = open(&db, &node("peer")).await;
+    unseen_for(&other, "old", HOUR).await;
+    steady_for(&other, "peer", HOUR).await;
+    assert_eq!(old.read_floor().await, holds(true), "nor does a peer");
+
+    // A newer one that has just come cannot raise yet; one that has been
+    // there nearly long enough could, before this one looks again.
+    other.record_fake_migration(NEXT, 1, T0).await.unwrap();
+    let new = open(&db, &newer("new")).await;
+    assert_eq!(old.read_floor().await, holds(true));
+    assert_eq!(
+        waits(new.require_level(NEXT, T0).await),
+        (FleetWait::OlderNodes, vec!["peer".to_owned()])
+    );
+    other.leave().await.unwrap();
+    assert_eq!(
+        waits(new.require_level(NEXT, T0).await),
+        (FleetWait::Settling, vec![])
+    );
+    steady_for(&new, "new", 60_000).await;
+    assert_eq!(old.read_floor().await, holds(false));
+
+    // The database takes writes from nobody: the newer one's records end,
+    // and once it is not counted either nothing can raise.
+    unseen_for(&new, "new", HOUR).await;
+    assert_eq!(old.read_floor().await, holds(true));
+    // It begins again when writes work, and by then the old one is counted.
+    new.heartbeat(T0).await.unwrap();
+    assert_eq!(old.read_floor().await, holds(true));
+    read_only(&old, false).await;
+    assert_eq!(old.heartbeat(T0).await, Ok(FLEET));
+    steady_for(&new, "new", HOUR).await;
+    assert_eq!(
+        waits(new.require_level(NEXT, T0).await),
+        (FleetWait::OlderNodes, vec!["old".to_owned()])
+    );
+
+    // Raised after all, it reads so.
+    old.leave().await.unwrap();
+    new.require_level(NEXT, T0).await.unwrap();
+    assert_eq!(old.read_floor().await.unwrap().floor, NEXT);
+    for s in [old, other, new] {
+        s.close().await;
+    }
+}
+
+/// A raise waits for `events`, which a migration or a long write may hold,
+/// before it stops the looks, not while; and for the looks not for long.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_a_raise_that_waits_stops_nobody() {
+    let Some(db) = postgres().await else { return };
+    let old = open(&db, &node("old")).await;
+    old.record_fake_migration(NEXT, 1, T0).await.unwrap();
+    let new = open(&db, &newer("new")).await;
+    steady_for(&new, "new", HOUR).await;
+    unseen_for(&new, "old", HOUR).await;
+
+    // As `CREATE INDEX` on `events` does.
+    let mut index = old.writer_pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE events IN SHARE MODE")
+        .execute(&mut *index)
+        .await
+        .unwrap();
+    let raise = tokio::spawn({
+        let new = new.clone();
+        async move { new.require_level(NEXT, T0).await }
+    });
+    let mut waits_for_events = false;
+    for _ in 0..600 {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks
+             WHERE NOT granted AND relation = CAST('events' AS regclass)",
+        )
+        .fetch_one(old.writer_pool())
+        .await
+        .unwrap();
+        waits_for_events = n > 0;
+        if waits_for_events {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(waits_for_events && !raise.is_finished());
+    assert_eq!(old.heartbeat(T0).await, Ok(FLEET), "it looks meanwhile");
+    index.commit().await.unwrap();
+    // And was counted: the raise comes after its look.
+    let why = waits(raise.await.unwrap());
+    assert_eq!(why, (FleetWait::OlderNodes, vec!["old".to_owned()]));
+
+    // A look that does not end: the raise gives up.
+    unseen_for(&new, "old", HOUR).await;
+    let mut look = old.writer_pool().begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT pg_advisory_xact_lock_shared{LOCK}"
+    )))
+    .execute(&mut *look)
+    .await
+    .unwrap();
+    let e = new.require_level(NEXT, T0).await.unwrap_err();
+    assert!(matches!(e, StoreError::Unavailable(_)), "{e:?}");
+    look.rollback().await.unwrap();
+    new.require_level(NEXT, T0).await.unwrap();
+    old.close().await;
+    new.close().await;
+}
+
+/// The SQL blocks after `<!-- recovery: name -->` in README.md.
+fn readme(name: &str) -> String {
+    let text = include_str!("../../../README.md");
+    let (_, rest) = text
+        .split_once(&format!("<!-- recovery: {name} -->\n```sql\n"))
+        .unwrap();
+    rest.split_once("\n```").unwrap().0.to_owned()
+}
+
+/// "If the floor is too high" of README.md, to the letter: the floor, and
+/// the `to` of the newest raise that the registry made.
+async fn recovery_look(db: &Db) -> (i64, Option<i64>) {
+    use sqlx::Row;
+    let mut c = by_hand(db).await;
+    let both = readme("look");
+    let mut asks = both.lines();
+    let q = asks.next().unwrap().to_owned();
+    let floor = sqlx::query(sqlx::AssertSqlSafe(q))
+        .fetch_all(&mut c)
+        .await
+        .unwrap()[0]
+        .get::<i64, _>("min_compatible");
+    let q = asks.next().unwrap().to_owned();
+    let raised = sqlx::query(sqlx::AssertSqlSafe(q))
+        .fetch_all(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(asks.next(), None);
+    let to = raised.first().map(|r| {
+        let p: serde_json::Value = serde_json::from_str(r.get("payload")).unwrap();
+        p["to"].as_i64().unwrap()
+    });
+    (floor, to)
+}
+
+/// A connection that is not a registry's, as `psql` or `sqlite3` has.
+async fn by_hand(db: &Db) -> sqlx::AnyConnection {
+    use sqlx::Connection;
+    let url = match &db.target {
+        StoreTarget::Sqlite { path, .. } => format!("sqlite://{}", path.display()),
+        StoreTarget::Postgres { url, .. } => url.clone(),
+    };
+    sqlx::AnyConnection::connect(&url).await.unwrap()
+}
+
+async fn hand(db: &Db, q: &str) -> u64 {
+    use sqlx::Connection;
+    let mut c = by_hand(db).await;
+    let n = sqlx::query(sqlx::AssertSqlSafe(q.to_owned()))
+        .execute(&mut c)
+        .await
+        .unwrap()
+        .rows_affected();
+    c.close().await.unwrap();
+    n
+}
+
+/// README.md, "If the floor is too high": a value written by hand, on a store
+/// that the registry never raised and on one that it did.
+#[tokio::test]
+async fn the_readme_takes_back_a_floor_set_by_hand() {
+    for db in both().await {
+        let s = open(&db, &node("a")).await;
+        s.record_fake_migration(NEXT, 1, T0).await.unwrap();
+        // The text sets `1` where the registry raised nothing: no migration
+        // asks for more.
+        let m = s.applied_migrations().await.unwrap();
+        assert!(
+            m.iter().all(|m| m.number == FLEET || m.min_compatible == 1),
+            "README.md, \"If the floor is too high\", must say what else to set"
+        );
+        s.close().await;
+        drop(s);
+        for (wrong, level) in [(999, FLEET), (NEXT, NEXT)] {
+            hand(
+                &db,
+                &format!(
+                    "UPDATE schema_migrations SET min_compatible = {wrong} WHERE number = {level}"
+                ),
+            )
+            .await;
+            let refused = SqlStore::open_as(&db.target, &node("a"), T0).await.err();
+            assert!(matches!(refused, Some(StoreError::SchemaTooNew { db, .. }) if db == wrong));
+            assert_eq!(recovery_look(&db).await, (wrong, None));
+            let fix = readme("set back").replace("<to>", "1");
+            // Born tracked, `FLEET`'s own row goes back too.
+            assert!(hand(&db, &fix).await >= 1);
+            let s = open(&db, &node("a")).await;
+            assert_eq!(s.fleet().await.unwrap().floor, 1);
+            s.close().await;
+        }
+
+        // Raised by the registry to `FLEET`, then by hand past it, on the
+        // very row that holds the raise.
+        let s = open(&db, &node("a")).await;
+        steady_for(&s, "a", HOUR).await;
+        let admin = Principal::bootstrap_admin();
+        s.finalize_fleet(FLEET, true, &admin, T0).await.unwrap();
+        s.close().await;
+        drop(s);
+        hand(
+            &db,
+            "UPDATE schema_migrations SET min_compatible = 999 WHERE min_compatible > 1",
+        )
+        .await;
+        assert_eq!(recovery_look(&db).await, (999, Some(FLEET)));
+        let fix = readme("set back").replace("<to>", &FLEET.to_string());
+        assert_eq!(hand(&db, &fix).await, 1);
+        let s = open(&db, &node("a")).await;
+        assert_eq!(s.fleet().await.unwrap().floor, FLEET, "not below the raise");
+        s.close().await;
+    }
+}
+
+/// README.md, "If the floor is too high": the registry raised it, and a
+/// backup from before the raise is restored. The older version runs on it.
+#[tokio::test]
+async fn the_readme_restores_a_backup_from_before_a_raise() {
+    for db in both().await {
+        let old = open(&db, &node("old")).await;
+        old.record_fake_migration(NEXT, 1, T0).await.unwrap();
+        old.close().await;
+        drop(old);
+        let backup = backup(&db).await;
+
+        let new = open(&db, &newer("new")).await;
+        unseen_for(&new, "old", HOUR).await;
+        steady_for(&new, "new", HOUR).await;
+        new.require_level(NEXT, T0).await.unwrap();
+        new.close().await;
+        drop(new);
+        assert_eq!(recovery_look(&db).await, (NEXT, Some(NEXT)), "not by hand");
+        let refused = SqlStore::open_as(&db.target, &node("old"), T0).await.err();
+        assert!(matches!(refused, Some(StoreError::SchemaTooNew { .. })));
+
+        restore(&db, &backup).await;
+        assert_eq!(recovery_look(&db).await, (FLEET, None));
+        let old = open(&db, &node("old")).await;
+        assert_eq!(old.heartbeat(T0).await, Ok(FLEET));
+        old.close().await;
+    }
+}
+
+/// The whole store, kept aside: a copy of the SQLite file, or of every table
+/// that a raise touches in Postgres (`pg_dump` is not on every machine that
+/// runs the tests).
+async fn backup(db: &Db) -> Option<std::path::PathBuf> {
+    match &db.target {
+        StoreTarget::Sqlite { path, .. } => {
+            let kept = path.with_extension("backup");
+            std::fs::copy(path, &kept).unwrap();
+            Some(kept)
+        }
+        StoreTarget::Postgres { .. } => {
+            for t in RAISED {
+                hand(db, &format!("CREATE TABLE kept_{t} AS TABLE {t}")).await;
+            }
+            None
+        }
+    }
+}
+
+const RAISED: [&str; 4] = ["schema_migrations", "nodes", "events", "event_seq"];
+
+async fn restore(db: &Db, backup: &Option<std::path::PathBuf>) {
+    match (&db.target, backup) {
+        (StoreTarget::Sqlite { path, .. }, Some(kept)) => {
+            for ext in ["db-wal", "db-shm"] {
+                let _ = std::fs::remove_file(path.with_extension(ext));
+            }
+            std::fs::copy(kept, path).unwrap();
+        }
+        _ => {
+            for t in RAISED {
+                hand(db, &format!("DELETE FROM {t}")).await;
+                hand(db, &format!("INSERT INTO {t} SELECT * FROM kept_{t}")).await;
+            }
+        }
+    }
+}
+
+/// Drives the gate of a feature in this build and panics if it does not hold.
+type Gate = fn();
+
+/// The gate of each feature of [`FEATURES`], by name. Who adds a feature adds
+/// its test here, in the change that brings the gate.
+const GATES: &[(&str, Gate)] = &[];
+
+/// What is wrong with the levels of `features`.
+fn level_faults(features: &[Feature], gates: &[(&str, Gate)]) -> Vec<String> {
+    let mut faults = Vec::new();
+    let is_file = |level: i64, migration: &str| {
+        ["sqlite", "postgres"].iter().all(|b| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("migrations/{b}/{level:04}_{migration}.sql"))
+                .is_file()
+        })
+    };
+    if !is_file(FLEET, "fleet_nodes") {
+        faults.push("FLEET is not the number of fleet_nodes".to_owned());
+    }
+    for f in features {
+        if !is_file(f.level, f.migration) {
+            faults.push(format!("{}: {} is not {}", f.name, f.level, f.migration));
+        }
+        if f.level < FLEET {
+            faults.push(format!("{}: older nodes record nothing", f.name));
+        }
+        if !gates.iter().any(|(name, _)| *name == f.name) {
+            faults.push(format!("{}: no gate in this build", f.name));
+        }
+    }
+    faults
+}
+
+/// A level stands for a gate that this build has.
+#[test]
+fn every_feature_brings_its_gate() {
+    assert_eq!(level_faults(FEATURES, GATES), Vec::<String>::new());
+    for (_, gate) in GATES {
+        gate();
+    }
+    // What the test is for: a level for a gate that is on another branch.
+    let elsewhere = Feature {
+        name: "supersession",
+        level: FLEET,
+        migration: "fleet_nodes",
+    };
+    assert_eq!(
+        level_faults(&[elsewhere], GATES),
+        ["supersession: no gate in this build"]
+    );
+    let renumbered = Feature {
+        level: FLEET + 1,
+        ..elsewhere
+    };
+    assert_eq!(
+        level_faults(&[renumbered], &[("supersession", || {})]),
+        [format!("supersession: {} is not fleet_nodes", FLEET + 1)]
+    );
+    let early = Feature {
+        level: 26,
+        migration: "binary_imports",
+        ..elsewhere
+    };
+    assert_eq!(
+        level_faults(&[early], &[("supersession", || {})]),
+        ["supersession: older nodes record nothing"]
+    );
 }

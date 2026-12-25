@@ -246,8 +246,16 @@ pub struct SqlStore {
     pub(crate) readers: AnyPool,
     /// This process as `nodes` records it.
     pub(crate) node: Arc<Node>,
+    /// Asked before every write ([`WriteGate`]).
+    gate: Arc<std::sync::OnceLock<WriteGate>>,
     _process_lock: Option<Arc<File>>,
 }
+
+/// Whether this process may write now: `Ok`, or why not. A process the fleet
+/// floor may have passed (E06 story 6.7) must not go on with a job or a
+/// sweep it began before; here every step of each passes by.
+pub type WriteGate =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = StoreResult<()>> + Send>> + Send + Sync>;
 
 /// The process that opened the store.
 pub(crate) struct Node {
@@ -360,6 +368,7 @@ impl SqlStore {
             writer,
             readers,
             node: Arc::new(node),
+            gate: Arc::default(),
             _process_lock: Some(Arc::new(process_lock)),
         })
     }
@@ -383,6 +392,7 @@ impl SqlStore {
             writer: pool.clone(),
             readers: pool,
             node: Arc::new(node),
+            gate: Arc::default(),
             _process_lock: None,
         })
     }
@@ -436,7 +446,26 @@ impl SqlStore {
         Ok(())
     }
 
+    /// Sets, once, what every clone of this store asks before it writes.
+    pub fn set_write_gate(&self, gate: WriteGate) {
+        let _ = self.gate.set(gate);
+    }
+
+    pub(crate) async fn may_write(&self) -> StoreResult<()> {
+        match self.gate.get() {
+            Some(gate) => gate().await,
+            None => Ok(()),
+        }
+    }
+
     pub(crate) async fn begin(&self) -> StoreResult<Transaction<'static, Any>> {
+        self.may_write().await?;
+        self.begin_ungated().await
+    }
+
+    /// [`Self::begin`] for what a process below the floor may still write:
+    /// its own record, and the log of the downloads it has served.
+    pub(crate) async fn begin_ungated(&self) -> StoreResult<Transaction<'static, Any>> {
         openseat_telemetry::store_transaction();
         self.writer.begin().await.map_err(map_error)
     }

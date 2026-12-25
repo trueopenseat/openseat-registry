@@ -6,6 +6,9 @@
 -- database's clock. A process adds its row once the schema is migrated and
 -- before it serves, keeps `seen_at` fresh (Postgres; a SQLite store has one
 -- process, held off by its lock file), and removes the row when it stops.
+-- `steady_since` is the start of its unbroken run of such records: only a
+-- process that has recorded itself for long enough may raise the floor, so
+-- that every other one had the time to record itself too.
 --
 -- A store created by a build that knows this migration also starts with this
 -- row's `min_compatible` at this migration's own number: no process that is
@@ -21,5 +24,6 @@ CREATE TABLE nodes (
     roles TEXT NOT NULL,
     level BIGINT NOT NULL,
     started_at BIGINT NOT NULL,
-    seen_at BIGINT NOT NULL
+    seen_at BIGINT NOT NULL,
+    steady_since BIGINT NOT NULL
 );

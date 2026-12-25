@@ -43,6 +43,9 @@ pub enum StoreError {
     SchemaTooNew { db: i64, binary: i64 },
     /// The write needs a fleet floor that cannot rise now (E06 story 6.7).
     FleetNotFinalized(NotFinalized),
+    /// This process cannot tell whether the floor was raised past it (E06
+    /// story 6.7), so it writes nothing.
+    NodeStale,
     /// The database cannot be used: unreachable, damaged or locked by
     /// another process.
     Unavailable(String),
@@ -89,7 +92,15 @@ impl fmt::Display for StoreError {
                     w.needs,
                     w.blocked_by.join(", ")
                 ),
+                FleetWait::Settling => write!(
+                    f,
+                    "this needs every node at level {}, and this node has not watched the fleet for 90 seconds without a gap: retry then",
+                    w.needs
+                ),
             },
+            StoreError::NodeStale => f.write_str(
+                "this node cannot tell whether a newer release has replaced it; retry shortly",
+            ),
             StoreError::Unavailable(why) => write!(f, "the database is unavailable: {why}"),
             StoreError::PrivateMemberInPublicVirtual { .. } => {
                 f.write_str("a public virtual repository cannot list a private member")
@@ -130,6 +141,7 @@ impl From<StoreError> for Error {
                     }),
                 )
             }
+            StoreError::NodeStale => Error::new(RegistryCode::FleetNodeStale, message),
             StoreError::Unavailable(_) => Error::new(RegistryCode::StoreUnavailable, message),
             StoreError::PrivateMemberInPublicVirtual {
                 member,
@@ -1677,6 +1689,10 @@ pub trait FleetRepo: Send + Sync {
     /// raise can overlap: a process this has not recorded is not counted on,
     /// and one it has is waited for. Returns the floor.
     fn heartbeat(&self, now: Millis) -> impl Future<Output = StoreResult<i64>> + Send;
+    /// The floor for a process that cannot record itself now: a full or
+    /// read-only database, or one that lets only this process write nothing.
+    /// Reads only.
+    fn read_floor(&self) -> impl Future<Output = StoreResult<FloorRead>> + Send;
     /// Forgets this process: it has stopped serving.
     fn leave(&self) -> impl Future<Output = StoreResult<()>> + Send;
     /// What a feature of `level` waits for; `None` when it is at or below the
@@ -1688,7 +1704,7 @@ pub trait FleetRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Option<NotFinalized>>> + Send;
     /// The floor is at least `level`, or rises to it, in a commit of its own;
     /// else [`StoreError::FleetNotFinalized`]. A write that needs the level
-    /// asks inside its own transaction.
+    /// asks inside its own transaction, as the last thing before its commit.
     fn require_level(
         &self,
         level: i64,

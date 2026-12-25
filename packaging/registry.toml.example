@@ -132,6 +132,7 @@ roles = ["serve", "scheduler"]
 # Whether a replica may itself shut older versions out of the store, at the
 # first use of a feature they would misread and once none runs ("auto"), or
 # only `openseat-registry fleet finalize` does ("manual"). The same on every
-# replica. See README.md, "The fleet floor".
+# replica. A version from before this section refuses a file that has it: take
+# it out before a rollback. See README.md, "The fleet floor".
 # [fleet]
 # finalize = "auto"

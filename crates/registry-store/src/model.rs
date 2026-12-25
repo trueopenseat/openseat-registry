@@ -1719,8 +1719,33 @@ pub struct FleetNode {
     pub level: i64,
     pub started_at: Millis,
     pub seen_at: Millis,
+    /// The start of its unbroken run of records.
+    pub steady_since: Millis,
     /// Seen within [`NODE_LIVE_MS`].
     pub live: bool,
+    /// May raise the floor past others ([`node_settled`]).
+    pub settled: bool,
+}
+
+/// Whether a process last seen at `seen_at` may still answer at `at`, both
+/// by the database's clock. A row from the future (that clock went back) is
+/// of a process that lives.
+pub const fn node_live(seen_at: Millis, at: Millis) -> bool {
+    seen_at > at.saturating_sub(NODE_LIVE_MS)
+}
+
+/// Whether a process has recorded itself without a gap for [`NODE_LIVE_MS`]
+/// up to `at`. Then the database took writes all that time, its clock made no
+/// jump, and it lost no rows: every other process that could record itself
+/// has, and a silent one is gone or knows that it is not counted.
+pub const fn node_settled(steady_since: Millis, seen_at: Millis, at: Millis) -> bool {
+    at.saturating_sub(steady_since) >= NODE_LIVE_MS && unbroken(seen_at, at)
+}
+
+/// Whether a record at `at` continues the run of the one at `seen_at`.
+pub const fn unbroken(seen_at: Millis, at: Millis) -> bool {
+    let gap = at.saturating_sub(seen_at);
+    -NODE_GAP_MS < gap && gap < NODE_GAP_MS
 }
 
 /// A process unseen for this long serves nothing any more: it stops
@@ -1729,6 +1754,24 @@ pub const NODE_LIVE_MS: i64 = 90_000;
 
 /// How long a process may answer on one look at the floor.
 pub const NODE_FRESH_MS: i64 = 30_000;
+
+/// The longest gap in an unbroken run of records.
+pub const NODE_GAP_MS: i64 = 30_000;
+
+/// What a process that can read but not record itself goes by: nothing may
+/// raise the floor for [`NODE_FRESH_MS`] and 15 seconds more, in which the
+/// requests it has let in end.
+pub const NODE_SAFE_MS: i64 = NODE_LIVE_MS - NODE_FRESH_MS - 15_000;
+
+/// The floor as a process reads it that cannot record itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloorRead {
+    pub floor: i64,
+    /// No process can raise the floor past this one within
+    /// [`NODE_FRESH_MS`]: the others still count this one, or no newer one
+    /// is near to [`node_settled`].
+    pub holds: bool,
+}
 
 /// The fleet as this process reads it now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1754,6 +1797,9 @@ pub enum FleetWait {
     Untracked,
     /// Recorded processes below the level are live.
     OlderNodes,
+    /// This process has not recorded itself for [`NODE_LIVE_MS`] without a
+    /// gap: another may live that had no time to.
+    Settling,
 }
 
 impl FleetWait {
@@ -1762,6 +1808,7 @@ impl FleetWait {
             Self::Manual => "manual",
             Self::Untracked => "untracked",
             Self::OlderNodes => "older_nodes",
+            Self::Settling => "settling",
         }
     }
 }
@@ -1774,4 +1821,30 @@ pub struct NotFinalized {
     pub why: FleetWait,
     /// The live processes below `needs`, by instance.
     pub blocked_by: Vec<String>,
+}
+
+#[cfg(test)]
+mod fleet_tests {
+    use super::*;
+
+    /// The times of the fleet floor, without a clock.
+    #[test]
+    fn who_lives_and_who_may_raise() {
+        let at = 1_000_000_000;
+        assert!(node_live(at - NODE_LIVE_MS + 1, at));
+        assert!(!node_live(at - NODE_LIVE_MS, at));
+        assert!(node_live(at + 86_400_000, at), "the clock went back");
+
+        let long = at - NODE_LIVE_MS;
+        assert!(node_settled(long, at, at));
+        assert!(!node_settled(long + 1, at, at));
+        // Its own record is old: the database took no write, lost the last
+        // ones, or its clock jumped forward.
+        assert!(node_settled(long, at - NODE_GAP_MS + 1, at));
+        assert!(!node_settled(long, at - NODE_GAP_MS, at));
+        assert!(!node_settled(long, at + NODE_GAP_MS, at), "or back");
+
+        // Nobody raises while one who read "it holds" may answer.
+        const { assert!(NODE_SAFE_MS + NODE_FRESH_MS < NODE_LIVE_MS) }
+    }
 }

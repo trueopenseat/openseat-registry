@@ -45,9 +45,10 @@
   by an earlier build needs one, once: stop every replica of that build (do
   not pause it) and run `openseat-registry fleet finalize
   --all-nodes-upgraded`. After the floor has risen the previous version no
-  longer starts on the store. A Postgres replica that cannot reach its
-  database for 30 seconds now answers `503 fleet.node_stale`. See README.md,
-  "The fleet floor".
+  longer starts on the store. A Postgres replica that cannot read its
+  database for 30 seconds now answers `503 fleet.node_stale` on every route.
+  Before a rollback, take a `[fleet]` section out of the configuration: the
+  previous version refuses it. See README.md, "The fleet floor".
 
 - **R build targets: eight names, switched by configuration.**
   `[[build.targets]]` takes `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and

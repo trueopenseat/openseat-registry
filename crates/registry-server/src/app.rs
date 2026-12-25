@@ -196,6 +196,8 @@ pub struct Running {
     pub state: Arc<AppState>,
     stop: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
+    /// The looks at the fleet floor, which end after all the rest.
+    looks: (watch::Sender<bool>, JoinHandle<()>),
 }
 
 impl Running {
@@ -205,6 +207,9 @@ impl Running {
         for t in self.tasks {
             let _ = t.await;
         }
+        // A download may take hours to end, and is served until then.
+        let _ = self.looks.0.send(true);
+        let _ = self.looks.1.await;
         // Serves nothing any more: the others need not wait for this node.
         // Without it they do, for as long as an unseen node counts.
         if let Err(e) = registry_store::FleetRepo::leave(&self.state.store).await {
@@ -742,12 +747,8 @@ pub async fn start_with_apis(
     };
     let opened = std::time::Instant::now();
     let store = SqlStore::open_as(&store_target(&config)?, &opening, clock.now()).await?;
-    let fleet = Arc::new(crate::fleet::FleetGuard::new(
-        store.clone(),
-        clock.clone(),
-        Metrics::global(),
-        opened,
-    ));
+    let fleet =
+        crate::fleet::FleetGuard::new(store.clone(), clock.clone(), Metrics::global(), opened);
     let blobs = match (config.blobs.backend, config.s3_options()) {
         (BlobBackend::S3, Some(o)) => BlobStore::s3(&o)?,
         _ => BlobStore::local(&config.blob_dir())?,
@@ -1032,7 +1033,8 @@ pub async fn start_with_apis(
         }
     }));
 
-    tasks.push(tokio::spawn(fleet.run(stop_rx.clone())));
+    let (looks_stop, looks_rx) = watch::channel(false);
+    let looks = (looks_stop, tokio::spawn(fleet.run(looks_rx)));
 
     // Types the admin API loaded on another process reach this one by
     // following their events.
@@ -1162,6 +1164,7 @@ pub async fn start_with_apis(
         state,
         stop,
         tasks,
+        looks,
     })
 }
 
