@@ -726,8 +726,8 @@ pub enum Superseding {
     /// was).
     New {
         blob: Blob,
-        artifact: Artifact,
-        decision: Decision,
+        artifact: Box<Artifact>,
+        decision: Box<Decision>,
     },
     /// A binary superseded here before comes back: its own decision, at the
     /// `revision` read, becomes current again in `state`.
@@ -758,7 +758,7 @@ pub struct SupersedeWrite {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SupersedeOutcome {
     /// The new holder of the name.
-    Superseded(Decision),
+    Superseded(Box<Decision>),
     /// The old file or the new one is no built binary (an upload, a proxied
     /// or an imported file), or they are not built from one source: INV-3
     /// keeps the name.

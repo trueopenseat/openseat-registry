@@ -751,7 +751,7 @@ impl LifecycleRepo for SqlStore {
                 if known.is_some() || decision.artifact_id != artifact.id {
                     return Err(StoreError::Conflict);
                 }
-                decision.clone()
+                decision.as_ref().clone()
             }
             Superseding::Returning { id, state, .. } => {
                 let mut d = Self::decision_in(&mut tx, *id)
@@ -867,7 +867,7 @@ impl LifecycleRepo for SqlStore {
             .await?
             .ok_or(StoreError::NotFound)?;
         tx.commit().await.map_err(map_error)?;
-        Ok(SupersedeOutcome::Superseded(out))
+        Ok(SupersedeOutcome::Superseded(Box::new(out)))
     }
 
     async fn put_blobs(&self, blobs: &[Blob]) -> StoreResult<()> {

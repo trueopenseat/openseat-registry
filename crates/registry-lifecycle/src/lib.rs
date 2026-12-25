@@ -3116,8 +3116,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                         size,
                         created_at: now,
                     },
-                    artifact,
-                    decision: new.clone(),
+                    artifact: Box::new(artifact),
+                    decision: Box::new(new.clone()),
                 };
                 (new, by, why.cause.as_str())
             }
@@ -3193,7 +3193,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         match self.store.supersede_derived(&write, ob, now).await? {
             SupersedeOutcome::Superseded(d) => {
                 self.changed(true);
-                Ok(d)
+                Ok(*d)
             }
             SupersedeOutcome::NotDerived => Err(taken()),
             SupersedeOutcome::SourceNotPublished => Err(Error::new(

@@ -73,8 +73,8 @@ fn by_new(repo: &Repository, old: &Decision, d: Digest) -> SupersedeWrite {
         old,
         Superseding::New {
             blob: w.blob,
-            artifact: w.artifact,
-            decision: w.decision,
+            artifact: Box::new(w.artifact),
+            decision: Box::new(w.decision),
         },
     )
 }
@@ -111,7 +111,7 @@ fn events(old: &Decision) -> Outbox {
 
 async fn supersede<S: Store>(s: &S, w: &SupersedeWrite, now: i64) -> Decision {
     match s.supersede_derived(w, events_of(w), now).await.unwrap() {
-        SupersedeOutcome::Superseded(d) => d,
+        SupersedeOutcome::Superseded(d) => *d,
         other => panic!("{other:?}"),
     }
 }
@@ -437,7 +437,7 @@ pub async fn a_superseded_binary_comes_back<S: Store>(s: &S) {
         artifact, decision, ..
     } = &mut twice.by
     {
-        *artifact = s.artifact(b1.artifact_id).await.unwrap().unwrap();
+        **artifact = s.artifact(b1.artifact_id).await.unwrap().unwrap();
         decision.artifact_id = artifact.id;
         decision.policy_revision = "a later one".into();
     }
