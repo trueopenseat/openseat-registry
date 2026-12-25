@@ -885,3 +885,76 @@ async fn postgres_a_raise_never_counts_from_an_old_snapshot() {
     s.require_level(NEXT, T0).await.unwrap();
     s.close().await;
 }
+
+/// A build that has a higher migration but not a lower one (merged after it)
+/// is not at the higher level once the store has the lower one: it says so at
+/// its next look, holds the floor back, and is stopped by a raise it slept
+/// through.
+#[tokio::test]
+async fn a_missing_lower_migration_lowers_the_level() {
+    for db in both().await {
+        let lacks = Opening {
+            test_lacks: Some(NEXT - 1),
+            ..newer("lacks")
+        };
+        let a = open(&db, &lacks).await;
+        a.record_fake_migration(NEXT, 1, T0).await.unwrap();
+        a.heartbeat(T0).await.unwrap();
+        assert_eq!(a.node_level(), NEXT, "nothing is missing yet");
+        a.record_fake_migration(NEXT - 1, 1, T0).await.unwrap();
+        a.heartbeat(T0).await.unwrap();
+        assert_eq!(a.node_level(), FLEET, "the one before");
+        assert_eq!(a.fleet().await.unwrap().nodes[0].level, FLEET);
+        assert_eq!(a.require_level(NEXT, T0).await, Err(StoreError::NotFound));
+        if matches!(db.target, StoreTarget::Sqlite { .. }) {
+            a.close().await;
+            continue;
+        }
+
+        let b = open(&db, &newer("has both")).await;
+        assert_eq!(b.node_level(), NEXT);
+        steady_for(&b, "has both", HOUR).await;
+        let e = (FleetWait::OlderNodes, vec!["lacks".to_owned()]);
+        assert_eq!(waits(b.require_level(NEXT - 1, T0).await), e);
+        unseen_for(&b, "lacks", HOUR).await;
+        b.require_level(NEXT - 1, T0).await.unwrap();
+        let floor = a.heartbeat(T0).await.unwrap();
+        assert!(floor > a.node_level(), "it stops");
+        let again = SqlStore::open_as(&db.target, &lacks, T0).await.err();
+        let refused = StoreError::SchemaTooNew {
+            db: NEXT - 1,
+            binary: FLEET,
+        };
+        assert_eq!(again, Some(refused));
+        a.close().await;
+        b.close().await;
+    }
+}
+
+/// What a paused process had open is not committed once it is no longer
+/// counted: Postgres has ended the session by then.
+#[tokio::test]
+async fn postgres_ends_a_transaction_that_stands_still() {
+    let Some(db) = postgres().await else { return };
+    let s = open(&db, &node("s")).await;
+    let ms: i64 = sqlx::query_scalar(
+        "SELECT CAST(setting AS BIGINT) FROM pg_settings
+         WHERE name = 'idle_in_transaction_session_timeout'",
+    )
+    .fetch_one(s.writer_pool())
+    .await
+    .unwrap();
+    assert!(0 < ms && ms < registry_store::NODE_LIVE_MS, "{ms}");
+    // And the store goes on with another connection.
+    set_all(&s, "SET idle_in_transaction_session_timeout = '100ms'").await;
+    let mut tx = s.writer_pool().begin().await.unwrap();
+    sqlx::query("UPDATE nodes SET instance = 'paused'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(tx.commit().await.is_err());
+    s.heartbeat(T0).await.unwrap();
+    assert_eq!(s.fleet().await.unwrap().nodes[0].instance, "s");
+    s.close().await;
+}

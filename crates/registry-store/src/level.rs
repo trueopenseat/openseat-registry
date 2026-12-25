@@ -1,6 +1,7 @@
 //! The levels of the fleet floor (E06 story 6.7, rulings F535 to F539).
 //!
-//! A process's level is the newest migration it knows. The floor is the
+//! A process's level is the newest migration it knows, unless the store has
+//! a lower one that it does not: then the one before that. The floor is the
 //! highest `min_compatible` of the store: a process below it refuses to start,
 //! and stops when it finds the floor raised past it. A feature whose data an
 //! older process would misread names here the lowest level that reads it
@@ -9,9 +10,12 @@
 //! or refuses.
 //!
 //! A level is the number of a migration that merged with, or after, the last
-//! change of the gate the feature needs. A feature without a schema change
-//! adds a migration that does nothing. Numbers are settled at merge, so
-//! whoever renumbers a migration named here changes its constant.
+//! change of the gate the feature needs, and that was then higher than every
+//! number on main: merged below a higher one, it would stand for builds
+//! without the gate too. `cargo xtask migrations` checks that in CI. A
+//! feature without a schema change adds a migration that does nothing.
+//! Numbers are settled at merge, so whoever renumbers a migration named here
+//! changes its constant.
 //!
 //! A feature is listed in [`FEATURES`] by the change that brings its gate,
 //! never before: a level that stands for a gate which this build does not
@@ -21,7 +25,7 @@
 
 /// `nodes`: every process at this level records itself and stops itself. A
 /// store whose floor is at least this is *tracked*.
-pub const FLEET: i64 = 28;
+pub const FLEET: i64 = 30;
 
 /// A feature that waits for the fleet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

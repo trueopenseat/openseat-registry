@@ -594,6 +594,14 @@ cache_key = "text"
 rounds = "int"
 last_at = "int"
 
+# 0027 (rulings F511 to F520): the lists a reopened build key failed with.
+[tables.build_reopens]
+cache_key = "text"
+fingerprint = "text"
+failure = "text"
+failed_at = "int"
+reopened_at = "int"
+
 # 0026 (E06 story 6.4): binary import sources and the files imported.
 [tables.import_sources]
 name = "text"
@@ -628,7 +636,7 @@ error = "text?"
 asked_md5 = "text?"
 created_at = "int"
 
-# E06 story 6.7 (migration 0028): the processes that have the store open.
+# E06 story 6.7 (migration 0030): the processes that have the store open.
 [tables.nodes]
 id = "text"
 instance = "text"

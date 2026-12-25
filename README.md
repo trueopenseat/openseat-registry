@@ -149,9 +149,12 @@ SELECT at, payload FROM events WHERE type = 'fleet.level_raised' ORDER BY seq DE
   level), or restore a backup of the database from before the raise, start the
   older version on it, and lose what was written since. Restore the database
   as a whole; nothing else has to be changed in it.
-- **The floor is higher than that, or there is no event.** Somebody wrote it
-  by hand, and the registry has written nothing that needs it. Set it back,
-  with the newest event's `to` in place of `<to>`, or `1` if there is no event:
+- **The floor is higher than that, or there is no event.** The registry has
+  written nothing that needs it. A new store starts with a floor and no event:
+  the `number` and `min_compatible` of its row are the same, and only versions
+  that cannot record themselves are refused, which it never had. Any other
+  such floor was written by hand. To set it back, put the newest event's `to`
+  in place of `<to>`, or `1` if there is no event:
 
 <!-- recovery: set back -->
 ```sql

@@ -65,8 +65,9 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
     ),
     (8, include_str!("../../migrations/sqlite/0008_trust.sql")),
     // 0009 was reserved for story 2.3, which merged after 0010 and took
-    // 0011: a database that already ran 0010 never runs an older number.
-    // 0009 stays unused.
+    // 0011; 0009 stays unused. A number is always higher than every one
+    // merged before it (`cargo xtask migrations`): a store runs a lower one
+    // too, but a build that lacks it would pass for one that has it.
     (
         10,
         include_str!("../../migrations/sqlite/0010_policies.sql"),
@@ -114,11 +115,16 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         26,
         include_str!("../../migrations/sqlite/0026_binary_imports.sql"),
     ),
-    // 0028 is the fleet floor's (story 6.7); a renumbering at merge changes
+    // 0027: failed build keys reopened (rulings F511 to F520).
+    (
+        27,
+        include_str!("../../migrations/sqlite/0027_build_reopens.sql"),
+    ),
+    // 0030 is the fleet floor's (story 6.7); a renumbering at merge changes
     // `level::FLEET` with it.
     (
-        28,
-        include_str!("../../migrations/sqlite/0028_fleet_nodes.sql"),
+        30,
+        include_str!("../../migrations/sqlite/0030_fleet_nodes.sql"),
     ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
@@ -195,16 +201,27 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
         26,
         include_str!("../../migrations/postgres/0026_binary_imports.sql"),
     ),
-    // 0028 is the fleet floor's (story 6.7); a renumbering at merge changes
+    // 0027: failed build keys reopened (rulings F511 to F520).
+    (
+        27,
+        include_str!("../../migrations/postgres/0027_build_reopens.sql"),
+    ),
+    // 0030 is the fleet floor's (story 6.7); a renumbering at merge changes
     // `level::FLEET` with it.
     (
-        28,
-        include_str!("../../migrations/postgres/0028_fleet_nodes.sql"),
+        30,
+        include_str!("../../migrations/postgres/0030_fleet_nodes.sql"),
     ),
 ];
 
 /// Serialises migrations between Postgres replicas (`pg_advisory_xact_lock`).
 const MIGRATION_LOCK: i64 = 0x6f73_7272_6d69_6772;
+
+/// Postgres ends a session whose transaction has stood still for so long
+/// (nothing here waits for anything but the database inside one). So what a
+/// paused process had open can not be committed once it is no longer counted
+/// (`NODE_LIVE_MS`) and the fleet floor may have passed it.
+const IDLE: &str = "SET idle_in_transaction_session_timeout = '30s'";
 
 /// Which database a store runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,16 +278,50 @@ pub type WriteGate =
 pub(crate) struct Node {
     pub(crate) id: RowId,
     pub(crate) opening: Opening,
-    pub(crate) level: i64,
+    /// What `level` starts from: the newest migration it knows.
+    pub(crate) newest: i64,
+    /// [`SqlStore::node_level`].
+    level: std::sync::atomic::AtomicI64,
 }
 
 impl Node {
+    pub(crate) fn level(&self) -> i64 {
+        self.level.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether this build has migration `number`.
+    fn knows(&self, backend: Backend, number: i64) -> bool {
+        if number == self.opening.test_lacks.unwrap_or(i64::MIN) {
+            return false;
+        }
+        number <= self.opening.test_level.unwrap_or(i64::MIN)
+            || backend.migrations().iter().any(|(n, _)| *n == number)
+    }
+
+    /// Takes the numbers `applied` to the store: the level ends below the
+    /// first one this build does not have. A number merged after a higher one
+    /// is applied all the same, by the builds that have it, and one that has
+    /// only the higher does not know its data. Never up again: what a store
+    /// has applied stays.
+    pub(crate) fn see(&self, backend: Backend, applied: &[i64]) -> i64 {
+        let missing = applied.iter().filter(|n| !self.knows(backend, **n)).min();
+        if let Some(missing) = missing {
+            let below = applied.iter().filter(|n| *n < missing).max();
+            let level = below.copied().unwrap_or(0).min(self.newest);
+            self.level
+                .fetch_min(level, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.level()
+    }
+
     fn new(backend: Backend, opening: &Opening) -> Self {
+        let newest = opening
+            .test_level
+            .unwrap_or_else(|| SqlStore::newest_migration(backend));
         Self {
             id: RowId::new(),
-            level: opening
-                .test_level
-                .unwrap_or_else(|| SqlStore::newest_migration(backend)),
+            newest,
+            level: newest.into(),
             opening: opening.clone(),
         }
     }
@@ -316,11 +367,11 @@ impl SqlStore {
         // holds. The floor is read again with the record, and nothing is
         // served in between.
         let floor = store.beat(now).await?;
-        if floor > store.node.level {
+        if floor > store.node_level() {
             store.close().await;
             return Err(StoreError::SchemaTooNew {
                 db: floor,
-                binary: store.node.level,
+                binary: store.node_level(),
             });
         }
         Ok(store)
@@ -350,7 +401,7 @@ impl SqlStore {
             .connect(&format!("{url}?mode=rwc"))
             .await
             .map_err(map_error)?;
-        migrate(&writer, Backend::Sqlite, node.level, now).await?;
+        migrate(&writer, Backend::Sqlite, node.newest, now).await?;
         let readers = AnyPoolOptions::new()
             .max_connections(readers.max(1))
             .after_connect(|conn, _| {
@@ -383,10 +434,16 @@ impl SqlStore {
         let pool = AnyPoolOptions::new()
             .max_connections(max.max(2))
             .acquire_timeout(Duration::from_secs(10))
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    conn.execute(IDLE).await?;
+                    Ok(())
+                })
+            })
             .connect(url)
             .await
             .map_err(|e| StoreError::Unavailable(redact_url_error(&e.to_string(), url)))?;
-        migrate(&pool, Backend::Postgres, node.level, now).await?;
+        migrate(&pool, Backend::Postgres, node.newest, now).await?;
         Ok(SqlStore {
             backend: Backend::Postgres,
             writer: pool.clone(),
@@ -401,9 +458,10 @@ impl SqlStore {
         self.backend
     }
 
-    /// This process's level: the newest migration it knows.
+    /// This process's level in this store: the newest migration it knows, or
+    /// the one before the first that the store has and it does not.
     pub fn node_level(&self) -> i64 {
-        self.node.level
+        self.node.level()
     }
 
     /// The newest migration this binary knows.

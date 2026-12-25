@@ -1,5 +1,5 @@
 -- min_compatible: 1
--- 0028_fleet_nodes (E06 story 6.7, rulings F535 to F539): the processes that
+-- 0030_fleet_nodes (E06 story 6.7, rulings F535 to F539): the processes that
 -- have this store open. One row per process start (`id`; `instance` is the
 -- configured or generated name, which two processes may share), with its level
 -- (the newest migration it knows), its roles and when it was last seen by the
@@ -22,8 +22,8 @@ CREATE TABLE nodes (
     id TEXT PRIMARY KEY NOT NULL,
     instance TEXT NOT NULL,
     roles TEXT NOT NULL,
-    level INTEGER NOT NULL,
-    started_at INTEGER NOT NULL,
-    seen_at INTEGER NOT NULL,
-    steady_since INTEGER NOT NULL
-) STRICT;
+    level BIGINT NOT NULL,
+    started_at BIGINT NOT NULL,
+    seen_at BIGINT NOT NULL,
+    steady_since BIGINT NOT NULL
+);

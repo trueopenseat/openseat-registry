@@ -341,6 +341,77 @@ fn postgres_suites_not_run(suites: &[(String, String)], workflows: &[String]) ->
         .collect()
 }
 
+/// Where each backend's migrations are.
+const MIGRATIONS: [&str; 2] = [
+    "crates/registry-store/migrations/sqlite",
+    "crates/registry-store/migrations/postgres",
+];
+
+/// Every migration that this checkout has and `base` (the branch it merges
+/// into) has not is numbered above all of `base`'s (E06 story 6.7): a node's
+/// level is a number, so one merged below another's would let a node without
+/// it pass for one that has it (`registry_store::level`).
+fn check_migrations(root: &Path, base: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    for dir in MIGRATIONS {
+        let list = std::process::Command::new("git")
+            .args(["ls-tree", "--name-only", &format!("{base}:{dir}")])
+            .current_dir(root)
+            .output();
+        let old = match list {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+            Ok(o) => {
+                problems.push(format!(
+                    "{dir} at {base}: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ));
+                continue;
+            }
+            Err(e) => {
+                problems.push(format!("git: {e}"));
+                continue;
+            }
+        };
+        let new: Result<Vec<String>, std::io::Error> =
+            std::fs::read_dir(root.join(dir)).and_then(|d| {
+                d.map(|f| Ok(f?.file_name().to_string_lossy().into_owned()))
+                    .collect()
+            });
+        match new {
+            Ok(new) => {
+                let old: Vec<String> = old.lines().map(str::to_owned).collect();
+                problems.extend(misnumbered(dir, &old, &new));
+            }
+            Err(e) => problems.push(format!("{dir}: {e}")),
+        }
+    }
+    problems
+}
+
+/// The files of `new` that `old` lacks and whose number is not above all of
+/// `old`'s, each with the number to take.
+fn misnumbered(dir: &str, old: &[String], new: &[String]) -> Vec<String> {
+    let number = |f: &str| f.split('_').next().and_then(|n| n.parse::<u32>().ok());
+    let mut problems = Vec::new();
+    let mut added: Vec<(u32, &String)> = Vec::new();
+    for f in new.iter().filter(|f| !old.contains(f)) {
+        match number(f) {
+            Some(n) => added.push((n, f)),
+            None => problems.push(format!("{dir}/{f}: its name does not begin with a number")),
+        }
+    }
+    added.sort();
+    let highest = old.iter().filter_map(|f| number(f)).max().unwrap_or(0);
+    let mut free = highest.max(added.last().map_or(0, |(n, _)| *n));
+    for (n, f) in added.iter().filter(|(n, _)| *n <= highest) {
+        free += 1;
+        problems.push(format!(
+            "{dir}/{f}: renumber to {free}. The branch it merges into has {highest} already, and {n} is not above it"
+        ));
+    }
+    problems
+}
+
 /// The text of each job of a workflow: the blocks at two spaces' indent
 /// under `jobs:`.
 fn jobs(workflow: &str) -> Vec<String> {
@@ -396,6 +467,21 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("migrations") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let problems = match args.as_slice() {
+                [flag, base] if flag == "--base" => check_migrations(&workspace_root(), base),
+                _ => vec!["usage: cargo xtask migrations --base <ref>".to_owned()],
+            };
+            if problems.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                for p in problems {
+                    eprintln!("migrations: {p}");
+                }
+                ExitCode::FAILURE
+            }
+        }
         Some("sysreqs-rules") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             let root = workspace_root();
@@ -418,7 +504,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: cargo xtask check-deps | adapter-matrix [--require-passable] | sysreqs-rules check | sysreqs-rules rebuild <checkout>"
+                "usage: cargo xtask check-deps | migrations --base <ref> | adapter-matrix [--require-passable] | sysreqs-rules check | sysreqs-rules rebuild <checkout>"
             );
             ExitCode::FAILURE
         }
@@ -827,6 +913,74 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Story 6.7: an added migration is numbered above every one of the
+    /// base, or the check names the number to take; what the base has, and a
+    /// gap, are nobody's fault.
+    #[test]
+    fn an_added_migration_has_the_highest_number() {
+        let f = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_owned()).collect() };
+        let base = f(&["0001_core.sql", "0026_imports.sql", "0028_lanes.sql"]);
+        let with = |more: &[&str]| -> Vec<String> {
+            let mut new = base.clone();
+            new.extend(f(more));
+            misnumbered("m", &base, &new)
+        };
+        assert!(with(&[]).is_empty());
+        assert!(with(&["0029_a.sql", "0031_b.sql"]).is_empty());
+        let gap = with(&["0027_a.sql"]);
+        assert_eq!(gap.len(), 1);
+        assert!(
+            gap[0].starts_with("m/0027_a.sql: renumber to 29."),
+            "{gap:?}"
+        );
+        // The same number as another's, and beside a good one of its own.
+        let two = with(&["0028_mine.sql", "0029_ours.sql"]);
+        assert_eq!(two.len(), 1, "{two:?}");
+        assert!(
+            two[0].starts_with("m/0028_mine.sql: renumber to 30."),
+            "{two:?}"
+        );
+        assert_eq!(with(&["fleet.sql"]).len(), 1);
+    }
+
+    /// The check reads both backends' directories, at the base and here.
+    #[test]
+    fn the_migrations_of_both_backends_are_compared() {
+        let dir = std::env::temp_dir().join(format!("xtask-migrations-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |i: usize, name: &str| {
+            std::fs::create_dir_all(dir.join(MIGRATIONS[i])).unwrap();
+            std::fs::write(dir.join(MIGRATIONS[i]).join(name), "").unwrap();
+        };
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(ok.status.success(), "{ok:?}");
+        };
+        (0..2).for_each(|i| write(i, "0002_x.sql"));
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        assert_eq!(check_migrations(&dir, "HEAD"), Vec::<String>::new());
+        (0..2).for_each(|i| write(i, "0001_y.sql"));
+        let faults = check_migrations(&dir, "HEAD");
+        assert_eq!(faults.len(), 2, "{faults:?}");
+        for (dir, fault) in MIGRATIONS.iter().zip(&faults) {
+            assert!(fault.starts_with(&format!("{dir}/0001_y.sql: renumber to 3.")));
+        }
+        assert_eq!(
+            check_migrations(&dir, "nowhere").len(),
+            2,
+            "no base, no pass"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Story 7.2 review F17: the Sigstore verifier's X.509 crates are
     /// pinned exactly; a caret requirement is a breach.

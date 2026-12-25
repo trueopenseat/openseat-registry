@@ -47,8 +47,34 @@
   --all-nodes-upgraded`. After the floor has risen the previous version no
   longer starts on the store. A Postgres replica that cannot read its
   database for 30 seconds now answers `503 fleet.node_stale` on every route.
+  So does one that is left on a standby server, after up to 75 seconds: a
+  fail-over must move the replicas to the new primary. A primary that is full
+  or read-only is not such a case: the replicas go on serving what they can
+  read.
   Before a rollback, take a `[fleet]` section out of the configuration: the
   previous version refuses it. See README.md, "The fleet floor".
+- **A built R binary is judged by what is known of its bytes.** It is still
+  published on its source's decision, with no scan of its own. But when the
+  installation already has a verdict on the same bytes, from another
+  repository for example, the policy of the repository it is published in
+  judges them first. A malicious or denied binary is quarantined (an
+  exemption, a clear or another policy releases it), and one that needs a
+  review, or that the policy cannot judge, waits. Before, such a binary was published and served until its digest
+  was evaluated again. The verdict of one required scanner is enough: the
+  others, which are never asked to scan a built binary, are not waited for.
+  Binaries published before the upgrade are checked by the scheduler, 200 a
+  sweep, from its start; those the policy denies are quarantined (log event
+  `decision.derived_judged`, audit event `decision.quarantined`). With one
+  sweep a minute a pass over 60,000 such binaries takes about 5 hours, and
+  they stay served until their turn. A node of the earlier release still
+  publishes without asking; the next pass, an hour after the last one ended,
+  finds what it published. While a binary is quarantined, clients of that
+  repository install the source, its build is not repeated, and the coverage
+  report counts the package as without a binary.
+- **A built binary left unpublished is taken up again.** One whose
+  publication was cut off is published by the scheduler within about 15
+  minutes. One that cannot be (its source is not published, say) is named in
+  the log at every pass, every 10 minutes (`build.binary_unpublished`).
 
 - **R build targets: eight names, switched by configuration.**
   `[[build.targets]]` takes `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and
@@ -74,6 +100,37 @@
   target's build on an arm64 host is still recorded. See README.md, "Build
   targets".
 
+### Fixed
+
+- **R packages over a system library now build.** A runner installs a
+  package's dependencies from source, but was told only the package's own
+  `SystemRequirements`. So a package failed when one of its dependencies
+  needs a system library that it does not declare itself (one that imports
+  `xml2`, say), on every target whose image lacks the library, and the
+  failure was kept as if it were the package's own. A build is now sent the
+  system requirements of the package and of everything it installs.
+  Affected builds were recorded as failed and are retried without action:
+  the scheduler has each failed build compared once with the requirements it
+  would be sent now (at most 100 a minute) and builds those whose list is
+  new, whatever their recorded class, and then the packages they blocked.
+  Each list is tried once, at the build's usual priority. Expect more builds
+  after the upgrade: they stay within `[build] max_concurrent`, but
+  `daily_cpu_hours` holds back ranked builds only. Reopened hosted and
+  on-demand builds run past it, as such builds always do, and count in it.
+  During a rolling upgrade nodes of the earlier release compare nothing and
+  cannot take the comparisons of this one; what they still plan the old way
+  fails and is compared afterwards. So the repair ends some time after the
+  last of them is gone, once the failed builds left were compared and built.
+  A comparison whose job went dead is asked for again after `retry_after`;
+  every failed build is compared again once a day, also one that could not
+  be compared before (its repository was read-only, or a dependency yanked).
+  A comparison changes no build but the ones it reopens. So what a node of the earlier release handles after a rollback
+  is repaired within a day of the next upgrade.
+  Binaries already built are sound and
+  are not built again; the provenance of one built before this release lists
+  the package's own system requirements only, which is what was installed.
+  Runners need no upgrade.
+
 ### Known limitations
 
 - **R binary builds that went dead for infrastructure are retried on a
@@ -87,7 +144,10 @@
   `daily_cpu_hours` is spent, retries of ranked builds and of a pass's
   backlog wait; those of hosted and on-demand builds do not.
   Package failures (system requirement, compile, timeout, dependency) stay
-  in the negative cache until an input changes.
+  in the negative cache until an input changes: the source, the image, a
+  `LinkingTo` package, or the list of system requirements of the package and
+  its dependencies. A dependency fixed in its code alone, with the same
+  requirements, does not retry its failed dependants.
 
 - **A rebuilt R binary does not replace a published one.** A binary's file
   name keeps its first binary (INV-3). When a `LinkingTo` dependency gets a

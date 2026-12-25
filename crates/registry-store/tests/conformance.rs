@@ -72,7 +72,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     assert_eq!(
         applied.iter().map(|m| m.number).collect::<Vec<_>>(),
         [
-            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 28, 99
+            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 27, 30, 99
         ],
         "an additive newer migration is compatible"
     );
@@ -83,7 +83,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 28
+            binary: 30
         })
     );
 }
@@ -107,7 +107,7 @@ async fn postgres_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 28
+            binary: 30
         })
     );
 }

@@ -107,6 +107,19 @@ impl InternalHandler for BuildPlanHandler {
     }
 }
 
+/// `build.examine` (ruling F519): one failed build compared with the system
+/// requirements it would be sent now.
+struct BuildExamineHandler(registry_build::Builds<SqlStore>);
+
+impl InternalHandler for BuildExamineHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.examine(job))
+    }
+}
+
 /// `build.demand` (E06 story 6.2): an on-demand build request.
 struct BuildDemandHandler(registry_build::Builds<SqlStore>);
 
@@ -1005,6 +1018,8 @@ impl Lane {
                 pass.held(state).await?;
                 release_due_holds(state).await;
                 pass.held(state).await?;
+                judge_derived(state).await;
+                pass.held(state).await?;
                 expire_exemptions(state).await;
                 pass.held(state).await?;
                 rearm_rescan_runs(state).await;
@@ -1146,6 +1161,7 @@ async fn build_sweeps(state: &AppState) {
     }
     apply_build_scope(state).await;
     retry_dead_builds(state).await;
+    resume_staged_binaries(state).await;
     report_build_metrics(state).await;
     state.build_sweeps.fetch_add(1, Ordering::SeqCst);
 }
@@ -1229,7 +1245,9 @@ pub async fn apply_build_scope(state: &AppState) {
 }
 
 /// E06 story 6.3 crit 3: builds dead for infrastructure whose backoff is
-/// over are queued again, and what they blocked is planned again.
+/// over are queued again, and what they blocked is planned again. Ruling
+/// F519: failed builds not yet compared with the system requirements they
+/// would be sent now are queued to be compared, a bounded number at once.
 async fn retry_dead_builds(state: &AppState) {
     if !state.builds.config().builds() {
         return;
@@ -1238,8 +1256,10 @@ async fn retry_dead_builds(state: &AppState) {
         Ok((n, ob)) => {
             // The re-plans of what a retried build blocked: one lost here
             // is planned again by the next sweep (story 6.3 review).
+            // So are the comparisons of failed builds (ruling F519), asked
+            // for again until one was made.
             let replans = ob.jobs.len();
-            if replans > 0
+            if (replans > 0 || !ob.builds.is_empty())
                 && let Err(e) =
                     registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now())
                         .await
@@ -1463,6 +1483,87 @@ async fn release_due_holds(state: &AppState) {
     }
 }
 
+/// How long after a full pass [`judge_derived`] starts the next one.
+pub const JUDGE_DERIVED_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Evaluates the binaries published before their known verdicts were judged,
+/// a page a sweep, from this scheduler's start until all were looked at.
+/// Then once an hour again: a node of an earlier release may publish more
+/// until the last one is upgraded.
+async fn judge_derived(state: &AppState) {
+    let now = state.clock.now();
+    let (after, not_before) = *state
+        .judged_derived
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if now < not_before {
+        return;
+    }
+    match state.lifecycle().judge_derived(after, 200).await {
+        Ok((n, next)) => {
+            let every = i64::try_from(JUDGE_DERIVED_EVERY.as_millis()).unwrap_or(i64::MAX);
+            let rest = if next.is_none() {
+                now.saturating_add(every)
+            } else {
+                now
+            };
+            *state
+                .judged_derived
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = (next, rest);
+            if n > 0 {
+                tracing::warn!(
+                    quarantined = n,
+                    event = "decision.derived_judged",
+                    "published binaries whose known verdicts the policy denies were quarantined"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "judging published binaries by their known verdicts failed")
+        }
+    }
+}
+
+/// How long after a full pass [`resume_staged_binaries`] starts the next.
+pub const RESUME_STAGED_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// Publishes the built binaries a cut-off publication left `staged`, a page
+/// a sweep; what cannot be published is logged at every pass.
+async fn resume_staged_binaries(state: &AppState) {
+    let now = state.clock.now();
+    let (after, not_before) = *state
+        .staged_binaries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if now < not_before {
+        return;
+    }
+    match state.builds.resume_staged(after, 100).await {
+        Ok((n, next)) => {
+            let every = i64::try_from(RESUME_STAGED_EVERY.as_millis()).unwrap_or(i64::MAX);
+            let rest = if next.is_none() {
+                now.saturating_add(every)
+            } else {
+                now
+            };
+            *state
+                .staged_binaries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = (next, rest);
+            if n > 0 {
+                tracing::info!(
+                    resumed = n,
+                    "built binaries left staged were taken up again"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "taking up staged binaries failed");
+        }
+    }
+}
+
 /// Ends the exemptions whose expiry passed even when their timer job went
 /// dead or fired early (AD-67).
 async fn expire_exemptions(state: &AppState) {
@@ -1563,6 +1664,40 @@ async fn evict_view_cache(state: &AppState, idle: Duration) {
     }
 }
 
+/// Test fixture: a `build.examine` worker that is not there while the node
+/// plays the previous release, which has none: what is queued stays so.
+#[cfg(feature = "test-fixtures")]
+async fn examine_unless_old(
+    jobs: registry_jobs::Jobs<SqlStore>,
+    holder: String,
+    handler: Arc<dyn InternalHandler>,
+    rx: watch::Receiver<bool>,
+    builds: registry_build::Builds<SqlStore>,
+) {
+    let stopping = || *rx.borrow() || rx.has_changed().is_err();
+    let pause = Duration::from_millis(50);
+    while !stopping() {
+        if builds.own_requirements_only() {
+            tokio::time::sleep(pause).await;
+            continue;
+        }
+        let (stop, stopped) = watch::channel(false);
+        let run =
+            jobs.run_internal_up_to(kind::BUILD_EXAMINE, &holder, handler.clone(), stopped, None);
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                () = &mut run => break,
+                () = tokio::time::sleep(pause) => {
+                    if stopping() || builds.own_requirements_only() {
+                        let _ = stop.send(true);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Starts the internal workers. Each waits for its own predecessor in
 /// `leaving` (the workers of an earlier term, in the same order), which may
 /// still be ending a job: there are never more than `n` of a kind at work,
@@ -1583,6 +1718,8 @@ fn start_workers(
     let build_plan: Arc<dyn InternalHandler> = Arc::new(BuildPlanHandler(state.builds.clone()));
     let build_demand: Arc<dyn InternalHandler> = Arc::new(BuildDemandHandler(state.builds.clone()));
     let build_rank: Arc<dyn InternalHandler> = Arc::new(BuildRankHandler(state.builds.clone()));
+    let build_examine: Arc<dyn InternalHandler> =
+        Arc::new(BuildExamineHandler(state.builds.clone()));
     let build_scope: Arc<dyn InternalHandler> = Arc::new(BuildScopeHandler(state.builds.clone()));
     let build_import: Arc<dyn InternalHandler> =
         Arc::new(BuildImportHandler(state.builds.clone(), rx.clone()));
@@ -1599,6 +1736,7 @@ fn start_workers(
         (kind::BUILD_PLAN, "build-plan", build_plan),
         (kind::BUILD_DEMAND, "build-demand", build_demand),
         (kind::BUILD_RANK, "build-rank", build_rank),
+        (kind::BUILD_EXAMINE, "build-examine", build_examine),
         (kind::BUILD_IMPORT, "build-import", build_import),
         (kind::BUILD_SCOPE, "build-scope", build_scope),
     ] {
@@ -1614,9 +1752,15 @@ fn start_workers(
             let up_to = (k == kind::PROXY_FETCH && n >= 2 && i == 0)
                 .then_some(registry_types::event::priority::PRESCAN - 1);
             let predecessor = leaving.next();
+            #[cfg(feature = "test-fixtures")]
+            let builds = state.builds.clone();
             handles.push(tokio::spawn(async move {
                 if let Some(p) = predecessor {
                     let _ = p.await;
+                }
+                #[cfg(feature = "test-fixtures")]
+                if k == kind::BUILD_EXAMINE {
+                    return examine_unless_old(jobs, holder, handler, rx, builds).await;
                 }
                 jobs.run_internal_up_to(k, &holder, handler, rx, up_to)
                     .await;

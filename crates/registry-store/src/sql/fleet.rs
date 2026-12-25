@@ -56,6 +56,17 @@ where
     Ok(floor.unwrap_or(0))
 }
 
+/// The numbers of the migrations that the store has.
+async fn applied_on<'c, E>(on: E) -> StoreResult<Vec<i64>>
+where
+    E: Executor<'c, Database = Any>,
+{
+    sqlx::query_scalar("SELECT number FROM schema_migrations")
+        .fetch_all(on)
+        .await
+        .map_err(map_error)
+}
+
 /// Raises the floor to `level`, the number of an applied migration.
 pub(super) async fn set_floor(tx: &mut Transaction<'static, Any>, level: i64) -> StoreResult<()> {
     let n = sqlx::query(
@@ -121,10 +132,12 @@ impl SqlStore {
         self.fleet_lock(&mut tx, true).await?;
         let at = self.fleet_now(now);
         let n = &self.node;
+        let level = n.see(self.backend, &applied_on(&mut *tx).await?);
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO nodes (id, instance, roles, level, started_at, seen_at, steady_since)
              VALUES ($1, $2, $3, $4, {at}, {at}, {at})
              ON CONFLICT (id) DO UPDATE SET
+                level = excluded.level,
                 steady_since = CASE
                     WHEN ABS(excluded.seen_at - nodes.seen_at) < {NODE_GAP_MS}
                     THEN nodes.steady_since ELSE excluded.seen_at END,
@@ -133,7 +146,7 @@ impl SqlStore {
         .bind(n.id.to_string())
         .bind(n.opening.instance.clone())
         .bind(n.opening.roles.clone())
-        .bind(n.level)
+        .bind(level)
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;
@@ -252,7 +265,7 @@ impl SqlStore {
         now: Millis,
     ) -> StoreResult<i64> {
         // Never past this process, nor to a number the store does not have.
-        if level > self.node.level {
+        if level > self.node_level() {
             return Err(StoreError::NotFound);
         }
         // Risen already: no lock (it never goes down).
@@ -318,7 +331,7 @@ impl FleetRepo for SqlStore {
         Ok(Fleet {
             floor,
             id: self.node.id,
-            level: self.node.level,
+            level: self.node_level(),
             tracked: floor >= FLEET,
             nodes: self.nodes_on(&self.readers, 0).await?,
         })
@@ -333,6 +346,8 @@ impl FleetRepo for SqlStore {
             let floor = floor_on(&self.readers).await?;
             return Ok(FloorRead { floor, holds: true });
         }
+        self.node
+            .see(self.backend, &applied_on(&self.readers).await?);
         let at = self.fleet_now(0);
         // `risk`: when the longest run of a newer live process began. A
         // standby shows no raise in time, and takes no part.
@@ -345,7 +360,7 @@ impl FleetRepo for SqlStore {
                 {at} AS at"
         )))
         .bind(self.node.id.to_string())
-        .bind(self.node.level)
+        .bind(self.node_level())
         .fetch_one(&self.readers)
         .await
         .map_err(map_error)?;

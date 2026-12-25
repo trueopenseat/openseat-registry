@@ -39,7 +39,6 @@ pub struct FleetGuard {
     store: SqlStore,
     clock: SharedClock,
     metrics: Metrics,
-    level: i64,
     last: Mutex<Look>,
     /// One look at a time, however many requests wait for it.
     looking: tokio::sync::Mutex<()>,
@@ -63,7 +62,6 @@ impl FleetGuard {
     ) -> Arc<Self> {
         let wall = clock.now();
         let guard = Arc::new(Self {
-            level: store.node_level(),
             store,
             clock,
             metrics,
@@ -84,6 +82,10 @@ impl FleetGuard {
             })
         }));
         guard
+    }
+
+    fn level(&self) -> i64 {
+        self.store.node_level()
     }
 
     /// A SQLite store has one process, proved by its lock file: nobody else
@@ -112,18 +114,18 @@ impl FleetGuard {
             Ok(floor) => floor,
             Err(why) => {
                 let read = within(READ, self.store.read_floor()).await?;
-                if read.floor <= self.level && !read.holds {
+                if read.floor <= self.level() && !read.holds {
                     return Err(why);
                 }
                 tracing::warn!(error = %why, event = "fleet.unrecorded", "this node cannot record itself in the database; it reads the fleet floor and goes on while no newer release can raise it");
                 read.floor
             }
         };
-        if floor > self.level {
+        if floor > self.level() {
             if self.fenced.send_replace(Some(floor)).is_none() {
                 tracing::error!(
                     floor,
-                    level = self.level,
+                    level = self.level(),
                     event = "fleet.fenced",
                     "a newer release has raised the fleet floor past this node: it stops"
                 );
@@ -173,7 +175,7 @@ impl FleetGuard {
     fn too_old(&self, floor: i64) -> StoreError {
         StoreError::SchemaTooNew {
             db: floor,
-            binary: self.level,
+            binary: self.level(),
         }
     }
 

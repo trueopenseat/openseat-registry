@@ -308,6 +308,26 @@ pub trait LifecycleRepo: Send + Sync {
         now: Millis,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<Digest>>> + Send;
+    /// The digests after `after`, in order, of the published or yanked
+    /// derived files that have a completed verdict and were published with
+    /// none taken into account (`published_required` names no adapter), or a
+    /// malicious one of an adapter it does not name: a binary published
+    /// before its known verdicts were judged, or whose later one an earlier
+    /// release recorded.
+    fn unjudged_derived(
+        &self,
+        after: Option<Digest>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Digest>>> + Send;
+    /// The derived files (current decision and digest) still `staged` and
+    /// last written before `before`, by id, after `after`: a publication
+    /// that was cut off, or whose verdicts kept changing.
+    fn staged_derived(
+        &self,
+        before: Millis,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<(Decision, Digest)>>> + Send;
     /// Current decisions in `state` in every repository, ordered by id,
     /// ids after `after` (the review queue, AD-66).
     fn decisions_in_state(
@@ -556,6 +576,16 @@ pub trait BuildRepo: Send + Sync {
         failure: &Value,
         now: Millis,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// The system requirement lists `cache_key` failed with before it was
+    /// reopened ([`crate::BuildWrite::Reopen`]), oldest first.
+    fn build_reopens(
+        &self,
+        cache_key: &str,
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildReopen>>> + Send;
+    /// The last `build.examine` job of each failed key that had one.
+    fn build_examinations(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildExamination>>> + Send;
     /// The built key whose binary is `digest`, if any.
     fn build_by_binary(
         &self,
