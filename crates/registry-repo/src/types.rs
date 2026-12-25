@@ -143,11 +143,18 @@ pub type UpstreamIndex = BTreeMap<String, Vec<UpstreamEntry>>;
 /// versions) makes the entries when the package's turn comes.
 pub trait IndexPackage: Send + Sync + std::fmt::Debug {
     fn entries(&self) -> Vec<UpstreamEntry>;
+    /// About what they take, in bytes: a sync has the entries of several
+    /// packages at once, and makes the groups by this.
+    fn weight(&self) -> u64;
 }
 
 impl IndexPackage for Vec<UpstreamEntry> {
     fn entries(&self) -> Vec<UpstreamEntry> {
         self.clone()
+    }
+
+    fn weight(&self) -> u64 {
+        self.len() as u64 * 2048
     }
 }
 

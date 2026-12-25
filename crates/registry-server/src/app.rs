@@ -127,6 +127,14 @@ pub struct AppState {
     /// process has finished, off the scheduler loop (story 6.3 review
     /// F426).
     pub build_sweeps: AtomicU64,
+    /// The same for `resume_staged_binaries`.
+    pub staged_binaries: std::sync::Mutex<(
+        Option<registry_types::id::DecisionId>,
+        registry_types::Millis,
+    )>,
+    /// Where the scheduler's next page of `judge_derived` starts, and not
+    /// before when.
+    pub judged_derived: std::sync::Mutex<(Option<registry_types::Digest>, registry_types::Millis)>,
     /// Test fixture: each build sweep pass waits this long first (a slow
     /// sweep at the reference scale).
     #[cfg(feature = "test-fixtures")]
@@ -817,6 +825,10 @@ pub async fn start_with_apis(
         public_url.clone(),
     )
     .with_max_package_doc(config.limits.max_package_doc.0)
+    .with_store_connections(match config.store.backend {
+        StoreBackend::Sqlite => config.store.sqlite_readers,
+        StoreBackend::Postgres => config.store.max_connections,
+    })
     .with_proxy(
         ProxyConfig {
             max_held: usize::try_from(config.first_fetch.max_held).unwrap_or(usize::MAX),
@@ -959,6 +971,8 @@ pub async fn start_with_apis(
         scheduler_fencing: AtomicI64::new(0),
         scheduler_ticks: AtomicU64::new(0),
         build_sweeps: AtomicU64::new(0),
+        judged_derived: std::sync::Mutex::default(),
+        staged_binaries: std::sync::Mutex::default(),
         #[cfg(feature = "test-fixtures")]
         test_build_sweep_delay_ms: AtomicU64::new(0),
         #[cfg(feature = "test-fixtures")]

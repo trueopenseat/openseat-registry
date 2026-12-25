@@ -8,6 +8,7 @@
 //! requests are capped per replica. Bytes are never served before
 //! `published`, except where the repository declared `serve_then_scan`.
 
+use crate::index_turn::MAX_TURN;
 use crate::settings::RepoSettings;
 use crate::types::{IndexPackage, RepoType, UpstreamCodec, UpstreamEntry};
 use crate::upstream::{file_url_allowed, resolve, same_origin, unreachable};
@@ -99,12 +100,43 @@ impl Default for ProxyConfig {
     }
 }
 
+/// An index sync writes the packages it finds new in transactions of about
+/// this many files and at most this many packages (E09 story 3). Every
+/// other write of the registry waits while one runs, so a large index is
+/// many of them; a package is in one, however many files it has.
+const NEW_FILES: usize = 1_000;
+const NEW_PACKAGES: usize = 500;
+
 /// The shortest gap between two upstream reads of one package caused by
 /// requests for files it does not list (found upstream or not).
 const MIN_REFRESH_GAP: Duration = Duration::from_secs(2);
 
-/// How long a `proxy.sync` whose turn it is not waits in the queue.
-const SYNC_AGAIN: Duration = Duration::from_secs(10);
+/// An index sync reads what is known, and makes what the index lists, for
+/// this many packages at once, or as many as take about this many bytes
+/// together; a larger package is alone. (The packages are as many as one
+/// transaction writes.)
+const GROUP_PACKAGES: usize = NEW_PACKAGES;
+const GROUP_WEIGHT: u64 = 32 << 20;
+
+/// The packages of `weights` in groups, in name order.
+fn groups(weights: &std::collections::BTreeMap<String, u64>) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut held = 0u64;
+    for (name, weight) in weights {
+        let full = held.saturating_add(*weight) > GROUP_WEIGHT;
+        match out.last_mut() {
+            Some(group) if !full && group.len() < GROUP_PACKAGES => {
+                group.push(name.clone());
+                held += weight;
+            }
+            _ => {
+                out.push(vec![name.clone()]);
+                held = *weight;
+            }
+        }
+    }
+    out
+}
 
 /// What an index lists of one package, from each document that lists it,
 /// their URLs resolved against it: a filename once, the first document's.
@@ -665,33 +697,23 @@ impl<S: Store + Send + Sync> Repos<S> {
                 files.push(observed(&url, e));
             }
         }
-        if !index_urls.is_empty() {
-            // What the sync recorded, read after the listings so a sync
-            // that ran meanwhile is kept; a listing the upstream lost (a
-            // 404 or an error page) takes nothing away.
-            for f in self.store.upstream_files(repo.id, package).await? {
-                if !files
-                    .iter()
-                    .any(|o| o.version == f.version && o.filename == f.filename)
-                {
-                    files.push(ObservedFile {
-                        url: f.url,
-                        version: f.version,
-                        filename: f.filename,
-                        upstream_sha256: f.upstream_sha256,
-                        meta: f.meta,
-                        announced: f.announced,
-                    });
-                }
-            }
-        }
         let mut ob = Outbox::new();
         ob.job(registry_store::kinds::render_job(repo.id, Some(package)));
         ob.job(registry_store::kinds::render_job(repo.id, None));
-        let found = !files.is_empty();
-        self.store
-            .observe_upstream(repo.id, package, &files, ob, self.clock.now())
-            .await?;
+        let now = self.clock.now();
+        let found = if index_urls.is_empty() {
+            self.store
+                .observe_upstream(repo.id, package, &files, ob, now)
+                .await?;
+            !files.is_empty()
+        } else {
+            // What the sync recorded stays, a sync's that runs right now
+            // too; a listing the upstream lost (a 404 or an error page)
+            // takes nothing away.
+            self.store
+                .observe_upstream_added(repo.id, package, &files, ob, now)
+                .await?
+        };
         (self.notify_jobs)();
         Ok(found)
     }
@@ -799,6 +821,88 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// that would keep a worker busy with waiting), it ends with
     /// `proxy.first_fetch_pending`.
     async fn sync_index_rendered(&self, repo: &Repository, wait: bool) -> Result<(bool, bool)> {
+        if self.synced(repo).await? {
+            return self.sync_index_as(repo, false, wait).await;
+        }
+        // The first sync is one for every node (E09 story 3): another waits
+        // for it, and finds it done or takes it up where it was left.
+        let turn = crate::turn::Turn::take(
+            &self.store,
+            &self.clock,
+            format!("proxy.first_sync:{}", repo.id),
+        )
+        .await?;
+        let done = match self.synced(repo).await {
+            Ok(false) => self.sync_index_as(repo, true, wait).await,
+            Ok(true) => Ok((true, true)),
+            Err(e) => Err(e),
+        };
+        turn.end().await;
+        done
+    }
+
+    /// Whether a sync of the proxy's index ever ended.
+    pub(crate) async fn synced(&self, repo: &Repository) -> Result<bool> {
+        let at = self.store.upstream_checked_at(repo.id, SYNC_KEY).await?;
+        Ok(at.is_some())
+    }
+
+    /// The packages of a proxy whose observation a first sync cannot leave
+    /// to the root's render, which renders those that never were: one with
+    /// documents, of an upstream it had before, or with an open file (its
+    /// render can be running now, on what was known before). `None`: every
+    /// package, as an import of the repository follows its packages'
+    /// render jobs.
+    async fn rendered_before(
+        &self,
+        repo: &Repository,
+        t: &dyn crate::types::RepoType,
+    ) -> Result<Option<std::collections::BTreeSet<String>>> {
+        let any = self.store.snapshot_import_at(repo.id, "9999-12-31").await?;
+        if any.is_some() {
+            return Ok(None);
+        }
+        let mut names = self.stored_packages(repo, t).await?;
+        names.extend(self.open_names(repo).await?);
+        Ok(Some(names))
+    }
+
+    /// The renders a virtual over the proxy needs after its first sync: of
+    /// each of `listed` that another member has too, since which member's
+    /// files it shows may have changed, and of its root, which renders the
+    /// packages the virtual did not have.
+    async fn virtual_renders(
+        &self,
+        repo: &Repository,
+        listed: &std::collections::BTreeSet<String>,
+        ob: &mut Outbox,
+    ) -> Result<()> {
+        for v in self.store.virtuals_with_member(repo.id).await? {
+            let Some(over) = self.store.repository(v).await? else {
+                continue;
+            };
+            let mut shared = std::collections::BTreeSet::new();
+            for m in self.members(&over).await? {
+                if m.repo.id != repo.id {
+                    let theirs = self.package_names(&m.repo).await?;
+                    shared.extend(theirs.into_iter().filter(|n| listed.contains(n)));
+                }
+            }
+            for name in shared {
+                ob.job(registry_store::kinds::render_job(v, Some(&name)));
+            }
+            ob.job(registry_store::kinds::render_job(v, None));
+        }
+        Ok(())
+    }
+
+    /// The sync itself; `first`: none has ended yet.
+    async fn sync_index_as(
+        &self,
+        repo: &Repository,
+        first: bool,
+        wait: bool,
+    ) -> Result<(bool, bool)> {
         let mut phases = crate::phases::Phases::begin("sync", repo.id, &self.blobs);
         let s = self.settings(repo)?;
         let t = self.repo_type(repo)?;
@@ -819,6 +923,8 @@ impl<S: Store + Send + Sync> Repos<S> {
         // does not have adds nothing, unless it has none of them.
         let alone = codec.one_index_at_a_time();
         if alone && !wait && self.index_turns.anothers(repo.id) {
+            // Its place among those who wait.
+            let _ = self.index_turns.try_take(repo.id, MAX_TURN);
             return Err(pending(false, None));
         }
         // Declared before the index, so it is given up after it.
@@ -887,11 +993,10 @@ impl<S: Store + Send + Sync> Repos<S> {
             for (url, body) in docs {
                 found = true;
                 if alone && turn.is_none() {
-                    let max = crate::index_turn::MAX_TURN;
                     turn = if wait {
-                        self.index_turns.take(repo.id, max).await
+                        Some(self.index_turns.take(repo.id, MAX_TURN).await)
                     } else {
-                        self.index_turns.try_take(repo.id, max)
+                        self.index_turns.try_take(repo.id, MAX_TURN)
                     };
                     if turn.is_none() {
                         return Err(pending(false, None));
@@ -978,27 +1083,24 @@ impl<S: Store + Send + Sync> Repos<S> {
             prerelease: f.announced.prerelease,
             facts_extra: f.announced.facts_extra,
         };
-        // The packages the index lists, and those known: what is known of
-        // one is read when its turn comes, never all of it at once.
-        let mut names: std::collections::BTreeSet<String> = index.keys().cloned().collect();
-        let mut after: Option<String> = None;
-        loop {
-            let page = self
-                .store
-                .upstream_packages(repo.id, after.as_deref(), 1_000)
-                .await?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            after = Some(last.clone());
-            names.extend(page);
+        // The packages the index lists and those known, with about what
+        // the entries of both take. The known ones are read a group at a
+        // time, never all at once.
+        let mut weights: std::collections::BTreeMap<String, u64> = index
+            .iter()
+            .map(|(name, from)| (name.clone(), from.iter().map(|(_, p)| p.weight()).sum()))
+            .collect();
+        for (name, stored) in self.store.upstream_weights(repo.id).await? {
+            *weights.entry(name).or_default() += stored;
         }
         phases.end("load_known", &self.blobs);
-        let first = self
-            .store
-            .upstream_checked_at(repo.id, SYNC_KEY)
-            .await?
-            .is_none();
+        // A first sync queues no render job for a package: it renders its
+        // root, and that renders every package that never was, once.
+        let queue_for = if first {
+            self.rendered_before(repo, t.as_ref()).await?
+        } else {
+            None
+        };
         if first {
             // The sync record first, without counting the sync as done: the
             // root's render reads the identity it keeps. Before any package:
@@ -1015,61 +1117,117 @@ impl<S: Store + Send + Sync> Repos<S> {
                 )
                 .await?;
         }
-        let mut changed = false;
-        let known = |name: &str| {
-            let name = name.to_owned();
-            async move {
-                let files = self.store.upstream_files(repo.id, &name).await?;
-                Ok::<Vec<UpstreamEntry>, Error>(files.into_iter().map(entry).collect())
-            }
+        let sort_key = |e: &UpstreamEntry| (e.version.clone(), e.filename.clone());
+        // What the package's files are to be, given the ones `known`.
+        let merge = |name: &str, known: Vec<UpstreamEntry>| {
+            let current = listed_files(index.get(name).map_or(&[], Vec::as_slice));
+            let (kept, known): (Vec<UpstreamEntry>, Vec<UpstreamEntry>) =
+                known.into_iter().partition(|e| {
+                    missing.iter().any(|dir| {
+                        e.url
+                            .strip_prefix(dir)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                    })
+                });
+            let mut after = codec.sync_merge(base, name, current, known);
+            after.extend(kept);
+            after.sort_by_key(sort_key);
+            after.dedup_by_key(|e| sort_key(e));
+            after
         };
-        for name in names {
-            if t.normalise_name(&name).ok().as_deref() != Some(name.as_str()) {
-                continue;
+        let files = |after: Vec<UpstreamEntry>| -> Vec<ObservedFile> {
+            after.into_iter().map(|e| observed(&urls[0], e)).collect()
+        };
+        let render = |name: &str| registry_store::kinds::render_job(repo.id, Some(name));
+        let mut changed = false;
+        // The packages without an observation, written a batch at a time
+        // (E09 story 3).
+        let mut new: Vec<registry_store::NewUpstream> = Vec::new();
+        let (mut new_files, mut new_weight) = (0, 0);
+        // The packages with one, written one by one.
+        let mut again: Vec<String> = Vec::new();
+        let mut groups = groups(&weights).into_iter().peekable();
+        while let Some(group) = groups.next() {
+            // What is known of the group's packages, read at once.
+            let mut known: std::collections::BTreeMap<String, Vec<UpstreamEntry>> =
+                Default::default();
+            for f in self.store.upstream_files_among(repo.id, &group).await? {
+                known.entry(f.package.clone()).or_default().push(entry(f));
             }
-            // Files named by their name alone (story 9.2: a Julia artifact)
-            // are no index's: a sync leaves them as they are.
-            if codec.synthesize(base, &name).is_some() {
-                continue;
+            let mut names = group.into_iter().peekable();
+            while let Some(name) = names.next() {
+                let last = names.peek().is_none() && groups.peek().is_none();
+                // Files named by their name alone (story 9.2: a Julia artifact)
+                // are no index's: a sync leaves them as they are.
+                if t.normalise_name(&name).ok().as_deref() == Some(name.as_str())
+                    && codec.synthesize(base, &name).is_none()
+                {
+                    let mut was = known.remove(&name).unwrap_or_default();
+                    let after = merge(&name, was.clone());
+                    was.sort_by_key(sort_key);
+                    if after != was {
+                        changed = true;
+                        if was.is_empty() {
+                            new_files += after.len();
+                            new_weight += weights.get(&name).copied().unwrap_or_default();
+                            let queued = queue_for.as_ref().is_none_or(|n| n.contains(&name));
+                            new.push(registry_store::NewUpstream {
+                                files: files(after),
+                                jobs: queued.then(|| render(&name)).into_iter().collect(),
+                                package: name,
+                            });
+                        } else {
+                            again.push(name);
+                        }
+                    }
+                }
+                if last
+                    || new_files >= NEW_FILES
+                    || new.len() >= NEW_PACKAGES
+                    || new_weight >= GROUP_WEIGHT
+                {
+                    (new_files, new_weight) = (0, 0);
+                    let there = self
+                        .store
+                        .observe_new_upstream(repo.id, &std::mem::take(&mut new), self.clock.now())
+                        .await?;
+                    // Observed since the snapshot: by another replica's sync
+                    // of the same index, which has it rendered, or by a refresh
+                    // of the package, whose files are merged with.
+                    again.extend(there.into_iter().filter_map(|(name, now)| {
+                        let mut now: Vec<UpstreamEntry> = now.into_iter().map(entry).collect();
+                        now.sort_by_key(sort_key);
+                        (merge(&name, now.clone()) != now).then_some(name)
+                    }));
+                }
+                for name in std::mem::take(&mut again) {
+                    // Merged again with the package's rows as they are now: a
+                    // per-package refresh since the snapshot keeps what it
+                    // added.
+                    let now: Vec<UpstreamEntry> = self
+                        .store
+                        .upstream_files(repo.id, &name)
+                        .await?
+                        .into_iter()
+                        .map(entry)
+                        .collect();
+                    let mut ob = Outbox::new();
+                    ob.job(render(&name));
+                    self.store
+                        .observe_upstream_listed(
+                            repo.id,
+                            &name,
+                            &files(merge(&name, now)),
+                            ob,
+                            self.clock.now(),
+                        )
+                        .await?;
+                }
             }
-            let current = listed_files(index.get(&name).map_or(&[], Vec::as_slice));
-            let before = known(&name).await?;
-            let key = |e: &UpstreamEntry| (e.version.clone(), e.filename.clone());
-            let merge = |current: Vec<UpstreamEntry>, known: Vec<UpstreamEntry>| {
-                let (kept, known): (Vec<UpstreamEntry>, Vec<UpstreamEntry>) =
-                    known.into_iter().partition(|e| {
-                        missing.iter().any(|dir| {
-                            e.url
-                                .strip_prefix(dir)
-                                .is_some_and(|rest| rest.starts_with('/'))
-                        })
-                    });
-                let mut after = codec.sync_merge(base, &name, current, known);
-                after.extend(kept);
-                after.sort_by_key(key);
-                after.dedup_by_key(|e| key(e));
-                after
-            };
-            let mut was = before.clone();
-            was.sort_by_key(key);
-            if merge(current.clone(), before) == was {
-                continue;
-            }
-            changed = true;
-            // Merged again with the package's rows as they are now: a
-            // per-package refresh since the snapshot keeps what it added.
-            drop(was);
-            let after = merge(current, known(&name).await?);
-            let files: Vec<ObservedFile> =
-                after.into_iter().map(|e| observed(&urls[0], e)).collect();
-            let mut ob = Outbox::new();
-            ob.job(registry_store::kinds::render_job(repo.id, Some(&name)));
-            self.store
-                .observe_upstream_listed(repo.id, &name, &files, ob, self.clock.now())
-                .await?;
         }
+        // Not read again: its memory is the root render's to use.
+        let listed: std::collections::BTreeSet<String> = index.into_keys().collect();
         // Another sync may hold an index now.
-        drop(index);
         drop(turn);
         phases.end("observe", &self.blobs);
         // The first sync renders the root before it counts as done (story
@@ -1087,9 +1245,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             self.render_docs_in(repo, None, &mut phases).await?;
             // What the root's render job would do after it: the virtuals
             // over this proxy follow its root.
-            for v in self.store.virtuals_with_member(repo.id).await? {
-                ob.job(registry_store::kinds::render_job(v, None));
-            }
+            self.virtual_renders(repo, &listed, &mut ob).await?;
         } else {
             ob.job(registry_store::kinds::render_job(repo.id, None));
         }
@@ -1139,6 +1295,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             // `sync_index_rendered`); this worker does not.
             let alone = codec(&self.repo_type(&repo)?)?.one_index_at_a_time();
             if alone && self.index_turns.anothers(repo.id) {
+                let _ = self.index_turns.try_take(repo.id, MAX_TURN);
                 return Ok(self.sync_later(&repo));
             }
             let read = self.sync_shared(&repo);
@@ -1170,18 +1327,18 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// when it is taken.
     #[doc(hidden)]
     pub fn hold_index_turn(&self, repo: RepoId) -> Option<Box<dyn std::any::Any + Send>> {
-        let turn = self
-            .index_turns
-            .try_take(repo, crate::index_turn::MAX_TURN)?;
+        let turn = self.index_turns.try_take(repo, MAX_TURN)?;
         Some(Box::new(turn))
     }
 
-    /// The same job again in a while: another index is in memory now, and
-    /// a worker that waited for it would keep every other sync waiting,
-    /// other types' too.
+    /// The same job again in ten seconds: another index is in memory now,
+    /// and a worker that waited for it would keep every other sync waiting,
+    /// other types' too. The job is done and queued anew, so its attempts
+    /// start again: having waited is no failure. It keeps its place among
+    /// those who wait ([`crate::index_turn`]).
     fn sync_later(&self, repo: &Repository) -> Outbox {
         let mut job = registry_store::kinds::proxy_sync_job(repo.id);
-        job.not_before = Some(self.clock.now() + ms(SYNC_AGAIN));
+        job.not_before = Some(self.clock.now() + ms(crate::index_turn::ASK_AGAIN));
         let mut ob = Outbox::new();
         ob.job(job);
         ob
@@ -1308,6 +1465,20 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             Ok(changed)
         })
+    }
+
+    /// A root render of `repo`, shared with every other request of this
+    /// process that waits for one now, until `deadline`: then
+    /// `proxy.first_fetch_pending`, and the render goes on.
+    pub(crate) async fn render_root_by(&self, repo: &Repository, deadline: Instant) -> Result<()> {
+        let (this, r) = (self.clone(), repo.clone());
+        let render = self.shared(repo, SYNC_KEY, async move {
+            this.render_docs(&r, None).await.map(|()| true)
+        });
+        match Self::await_refresh(render, Some(deadline)).await {
+            Some(done) => done.map(drop),
+            None => Err(pending(false, None)),
+        }
     }
 
     /// The package's metadata read, shared with every other request of
@@ -2696,5 +2867,24 @@ mod top_list_tests {
             None,
             "unreadable: downloads rank"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_group_is_bounded_by_packages_and_by_weight() {
+        let of = |weights: &[u64]| -> Vec<usize> {
+            let named = weights.iter().enumerate();
+            let named = named.map(|(i, w)| (format!("p{i:05}"), *w)).collect();
+            groups(&named).iter().map(Vec::len).collect()
+        };
+        assert_eq!(of(&[]), Vec::<usize>::new());
+        assert_eq!(of(&[1; 1_201]), [500, 500, 201]);
+        let half = GROUP_WEIGHT / 2;
+        assert_eq!(of(&[half, half, 1, 10 * GROUP_WEIGHT, 1, 1]), [2, 1, 1, 2]);
+        assert_eq!(of(&[u64::MAX, u64::MAX]), [1, 1]);
     }
 }

@@ -219,6 +219,31 @@ decoded (about 2.4 times `limits.max_upload`), so it takes one of the
 upload does; over the limit the client is told to retry (`503
 request.busy`, `Retry-After`).
 
+## Packages left out of an index
+
+A package whose index entry cannot be made (its repository type fails on
+its upstream data) is left out of its repository's index until a render of
+it succeeds; clients see the index without it and no error. For the
+repository's admins, `GET /api/v1/orgs/{org}/repos/{repo}` then carries
+`not_rendered`: the `count` and, for each of the first 1,000, `package`,
+`error` and `since`. The gauge
+`registry.index.packages_not_rendered{repo_type}` holds the number over all
+repositories of a type, taken by the scheduler's housekeeping, and is 0
+when none is left out: alert on anything above. Each package's render job
+retries it, and one that gives up is a dead `index.render` job.
+
+## Virtual repositories and a member's first sync
+
+Once a proxy member's first sync has ended, the index of a virtual
+repository over it is served only with that member. Until the virtual's
+index has been rendered again, a read waits for the longest
+`first_fetch.hold` of its members and is then answered `503
+proxy.first_fetch_pending`. If that render always fails, reads of the
+virtual's index keep failing with its error, where an earlier release
+served the index from before, without the member. The error is on the
+virtual's `index.render` job; taking the member out of the virtual lifts
+it.
+
 ## Limits: npm audit
 
 `npm audit` sends one bulk advisory request per project. `[limits]

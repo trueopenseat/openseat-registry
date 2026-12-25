@@ -15,6 +15,7 @@ pub mod jobs;
 pub mod signin_logs;
 pub mod trust;
 pub mod upstream;
+pub mod upstream_bulk;
 pub mod views;
 
 use crate::model::*;
@@ -62,6 +63,7 @@ where
     trust::announcements_runs_and_exemptions(&open().await).await;
     trust::announced_runs_keep_their_history(&open().await).await;
     trust::attestations_and_sboms_are_keyed_by_file(&open().await).await;
+    trust::a_write_holds_only_while_it_is_judged_the_same(&open().await).await;
     identity::users_bindings_and_tokens(&open().await).await;
     identity::leases_filter_by_pool(&open().await).await;
     identity::expired_tokens_are_swept_by_kind(&open().await).await;
@@ -76,6 +78,12 @@ where
     upstream::seeds(&open().await).await;
     upstream::upstream_meta_parts_and_sources(&open().await).await;
     upstream::imports_and_binary_demand(&open().await).await;
+    upstream_bulk::an_added_observation_removes_nothing(&open().await).await;
+    upstream_bulk::bulk_observations_equal_single_ones(&open().await).await;
+    upstream_bulk::bulk_observations_leave_known_packages_alone(&open().await).await;
+    upstream_bulk::bulk_observations_queue_jobs_as_any_change(&open().await).await;
+    upstream_bulk::concurrent_bulk_observations_write_each_package_once(&open().await).await;
+    upstream_bulk::an_observed_file_is_found_by_its_url(&open().await).await;
     views::virtual_members(&open().await).await;
     views::a_public_virtual_lists_no_private_member(&open().await).await;
     views::virtual_config_history(&open().await).await;

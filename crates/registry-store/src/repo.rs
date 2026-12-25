@@ -266,6 +266,26 @@ pub trait LifecycleRepo: Send + Sync {
         now: Millis,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<Digest>>> + Send;
+    /// The digests after `after`, in order, of the published or yanked
+    /// derived files that have a completed verdict and were published with
+    /// none taken into account (`published_required` names no adapter), or a
+    /// malicious one of an adapter it does not name: a binary published
+    /// before its known verdicts were judged, or whose later one an earlier
+    /// release recorded.
+    fn unjudged_derived(
+        &self,
+        after: Option<Digest>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<Digest>>> + Send;
+    /// The derived files (current decision and digest) still `staged` and
+    /// last written before `before`, by id, after `after`: a publication
+    /// that was cut off, or whose verdicts kept changing.
+    fn staged_derived(
+        &self,
+        before: Millis,
+        after: Option<DecisionId>,
+        limit: i64,
+    ) -> impl Future<Output = StoreResult<Vec<(Decision, Digest)>>> + Send;
     /// Current decisions in `state` in every repository, ordered by id,
     /// ids after `after` (the review queue, AD-66).
     fn decisions_in_state(
@@ -443,6 +463,41 @@ pub trait UpstreamRepo: Send + Sync {
         outbox: Outbox,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// As [`Self::observe_upstream`], but `files` are not all the package
+    /// has: the files known besides them stay as they are, whoever wrote
+    /// them and when (E09 story 3: an index sync may be writing the package
+    /// at the same time). Whether any file is known then.
+    fn observe_upstream_added(
+        &self,
+        repo: RepoId,
+        package: &str,
+        files: &[ObservedFile],
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// As [`Self::observe_upstream_listed`] for each of `packages`, in one
+    /// transaction and a few statements however many they are (E09 story
+    /// 3). Only for packages the repository has observed no file of: one
+    /// that has some by now (another replica's sync, a refresh of the
+    /// package) is left as it is, its jobs not queued, and is returned with
+    /// the files it has, for its caller to merge with. A package is written
+    /// whole, its jobs with it, or not at all.
+    ///
+    /// The transaction keeps every other writer waiting: the caller gives
+    /// a part of a large index at a time.
+    fn observe_new_upstream(
+        &self,
+        repo: RepoId,
+        packages: &[NewUpstream],
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<(String, Vec<UpstreamFile>)>>> + Send;
+    /// The one observed file of the repository at the upstream URL `url`;
+    /// `None` when no file or more than one is there (E09 story 3).
+    fn upstream_file_by_url(
+        &self,
+        repo: RepoId,
+        url: &str,
+    ) -> impl Future<Output = StoreResult<Option<UpstreamFile>>> + Send;
     fn upstream_file(
         &self,
         repo: RepoId,
@@ -478,6 +533,19 @@ pub trait UpstreamRepo: Send + Sync {
         &self,
         repo: RepoId,
     ) -> impl Future<Output = StoreResult<Vec<UpstreamFile>>> + Send;
+    /// The observed files of `packages`, by package, version and filename
+    /// (an index sync reads what it knows a group of packages at a time).
+    fn upstream_files_among(
+        &self,
+        repo: RepoId,
+        packages: &[String],
+    ) -> impl Future<Output = StoreResult<Vec<UpstreamFile>>> + Send;
+    /// Every package with an observed file, by name, and about how many
+    /// bytes its files take: a sync makes its groups by it.
+    fn upstream_weights(
+        &self,
+        repo: RepoId,
+    ) -> impl Future<Output = StoreResult<Vec<(String, u64)>>> + Send;
     /// Packages with at least one observed file, by name, names after
     /// `after`.
     fn upstream_packages(
@@ -922,6 +990,12 @@ pub trait IndexDocRepo: Send + Sync {
         doc: &IndexDoc,
         blob: &Blob,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// As [`Self::put_index_doc`] for each of `docs`, in one transaction: a
+    /// reader never finds some of them without the others.
+    fn put_index_docs(
+        &self,
+        docs: &[(IndexDoc, Blob)],
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Removes the doc, unless it is of a render that began later than
     /// `render` (a newer render wins over an older delete).
     fn delete_index_doc(
@@ -952,6 +1026,13 @@ pub trait IndexDocRepo: Send + Sync {
         &self,
         repo: RepoId,
         package: &str,
+    ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
+    /// The doc under `doc_key` and `variant` of each repository that has
+    /// one: two reads a repository, whatever its other docs.
+    fn index_doc_everywhere(
+        &self,
+        doc_key: &str,
+        variant: &str,
     ) -> impl Future<Output = StoreResult<Vec<IndexDoc>>> + Send;
     /// Every doc of one variant (story 9.1: a package's alias docs,
     /// `alias:<package>`), by key.

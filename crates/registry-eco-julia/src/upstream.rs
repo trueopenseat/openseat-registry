@@ -344,11 +344,13 @@ struct Package {
     registry: Value,
     versions: Vec<Version>,
     files: [Vec<Ranged>; 4],
+    /// What the entries of its versions come to.
+    size: usize,
 }
 
 impl Package {
     /// Counts what [`IndexPackage::entries`] would make, without making it.
-    fn count(&self, budget: &mut Budget) -> Result<(), TypeError> {
+    fn count(&mut self, budget: &mut Budget) -> Result<(), TypeError> {
         let text = |v: &Version| VERSION_SIZE + 4 * v.version.len() + self.name.len();
         let mut most: usize = self.versions.iter().map(text).sum();
         for file in &self.files {
@@ -374,11 +376,16 @@ impl Package {
             }
             most = most.saturating_add(all);
         }
+        self.size = most;
         budget.keep(&self.name, most)
     }
 }
 
 impl IndexPackage for Package {
+    fn weight(&self) -> u64 {
+        self.size as u64
+    }
+
     /// Per version, every entry of every range holding it, as Pkg reads
     /// the files (a later range's entry replaces an earlier one).
     fn entries(&self) -> Vec<UpstreamEntry> {
@@ -611,12 +618,13 @@ pub fn parse_registry_pinned(
                 *of = ranges(&path, text, &mut budget)?;
             }
         }
-        let package = Package {
+        let mut package = Package {
             uuid,
             name: pname.to_owned(),
             registry: id.clone(),
             versions: listed,
             files: of_versions,
+            size: 0,
         };
         package.count(&mut budget)?;
         out.insert(pname.to_owned(), Box::new(package));

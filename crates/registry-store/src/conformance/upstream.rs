@@ -408,6 +408,29 @@ pub async fn upstream_meta_parts_and_sources<S: Store>(s: &S) {
     assert_eq!(praise.meta, meta, "meta round-trips");
     let rcpp = all.iter().find(|f| f.package == "Rcpp").unwrap();
     assert_eq!(rcpp.meta, serde_json::Value::Null, "no meta reads as null");
+    // An index sync reads what is known a group of packages at a time, and
+    // makes the groups by what they weigh.
+    let names = |n: &[&str]| -> Vec<String> { n.iter().map(|n| (*n).to_owned()).collect() };
+    let some = s
+        .upstream_files_among(r.id, &names(&["praise", "absent"]))
+        .await
+        .unwrap();
+    assert_eq!(some, [praise.clone()]);
+    let both = s
+        .upstream_files_among(r.id, &names(&["praise", "Rcpp"]))
+        .await
+        .unwrap();
+    assert_eq!(both.len(), 2);
+    let mut weights = s.upstream_weights(r.id).await.unwrap();
+    weights.sort();
+    let text = meta.to_string().len() as u64;
+    assert_eq!(
+        weights,
+        [
+            ("Rcpp".to_owned(), 1024),
+            ("praise".to_owned(), 1024 + text)
+        ]
+    );
 
     let doc = |key: &str, variant: &str, d: Digest| IndexDoc {
         id: RowId::new(),
@@ -472,6 +495,24 @@ pub async fn upstream_meta_parts_and_sources<S: Store>(s: &S) {
         ],
         "one package's parts only"
     );
+    let theirs = repo(&o, "another");
+    s.insert_repository(&theirs, Outbox::new(), T0)
+        .await
+        .unwrap();
+    let mut d = doc("package/u/t1", "@alias:praise", digest(46));
+    d.repo_id = theirs.id;
+    s.put_index_doc(&d, &blob(digest(46))).await.unwrap();
+    let mut everywhere: Vec<_> = s
+        .index_doc_everywhere("package/u/t1", "@alias:praise")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.repo_id)
+        .collect();
+    everywhere.sort();
+    let mut both = vec![r.id, theirs.id];
+    both.sort();
+    assert_eq!(everywhere, both, "each repository's");
     let aliases: Vec<String> = s
         .index_docs_of_variant(r.id, "@alias:praise")
         .await

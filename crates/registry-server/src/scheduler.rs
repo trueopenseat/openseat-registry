@@ -948,7 +948,7 @@ enum Lane {
     /// Queue depths, and the view cache.
     Upkeep,
     /// Dead scans, due holds, exemptions, rescan runs, the false-quarantine
-    /// rate.
+    /// rate, the packages left out of their indexes.
     Decisions,
     /// Proxy syncs, build rankings and binary imports due.
     Queues,
@@ -1005,11 +1005,14 @@ impl Lane {
                 pass.held(state).await?;
                 release_due_holds(state).await;
                 pass.held(state).await?;
+                judge_derived(state).await;
+                pass.held(state).await?;
                 expire_exemptions(state).await;
                 pass.held(state).await?;
                 rearm_rescan_runs(state).await;
                 pass.goes_on()?;
                 report_false_quarantine_rate(state).await;
+                report_not_rendered(state).await;
             }
             Lane::Queues => {
                 pass.held(state).await?;
@@ -1146,6 +1149,7 @@ async fn build_sweeps(state: &AppState) {
     }
     apply_build_scope(state).await;
     retry_dead_builds(state).await;
+    resume_staged_binaries(state).await;
     report_build_metrics(state).await;
     state.build_sweeps.fetch_add(1, Ordering::SeqCst);
 }
@@ -1463,6 +1467,87 @@ async fn release_due_holds(state: &AppState) {
     }
 }
 
+/// How long after a full pass [`judge_derived`] starts the next one.
+pub const JUDGE_DERIVED_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Evaluates the binaries published before their known verdicts were judged,
+/// a page a sweep, from this scheduler's start until all were looked at.
+/// Then once an hour again: a node of an earlier release may publish more
+/// until the last one is upgraded.
+async fn judge_derived(state: &AppState) {
+    let now = state.clock.now();
+    let (after, not_before) = *state
+        .judged_derived
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if now < not_before {
+        return;
+    }
+    match state.lifecycle().judge_derived(after, 200).await {
+        Ok((n, next)) => {
+            let every = i64::try_from(JUDGE_DERIVED_EVERY.as_millis()).unwrap_or(i64::MAX);
+            let rest = if next.is_none() {
+                now.saturating_add(every)
+            } else {
+                now
+            };
+            *state
+                .judged_derived
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = (next, rest);
+            if n > 0 {
+                tracing::warn!(
+                    quarantined = n,
+                    event = "decision.derived_judged",
+                    "published binaries whose known verdicts the policy denies were quarantined"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "judging published binaries by their known verdicts failed")
+        }
+    }
+}
+
+/// How long after a full pass [`resume_staged_binaries`] starts the next.
+pub const RESUME_STAGED_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// Publishes the built binaries a cut-off publication left `staged`, a page
+/// a sweep; what cannot be published is logged at every pass.
+async fn resume_staged_binaries(state: &AppState) {
+    let now = state.clock.now();
+    let (after, not_before) = *state
+        .staged_binaries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if now < not_before {
+        return;
+    }
+    match state.builds.resume_staged(after, 100).await {
+        Ok((n, next)) => {
+            let every = i64::try_from(RESUME_STAGED_EVERY.as_millis()).unwrap_or(i64::MAX);
+            let rest = if next.is_none() {
+                now.saturating_add(every)
+            } else {
+                now
+            };
+            *state
+                .staged_binaries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = (next, rest);
+            if n > 0 {
+                tracing::info!(
+                    resumed = n,
+                    "built binaries left staged were taken up again"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "taking up staged binaries failed");
+        }
+    }
+}
+
 /// Ends the exemptions whose expiry passed even when their timer job went
 /// dead or fired early (AD-67).
 async fn expire_exemptions(state: &AppState) {
@@ -1477,6 +1562,21 @@ async fn expire_exemptions(state: &AppState) {
 async fn rearm_rescan_runs(state: &AppState) {
     if let Err(e) = state.lifecycle().rearm_rescan_runs().await {
         tracing::warn!(error = %e, "the rescan run sweep failed");
+    }
+}
+
+/// `registry.index.packages_not_rendered{repo_type}` of every type (E09
+/// story 3): 0 again once all render.
+async fn report_not_rendered(state: &AppState) {
+    match state.repos.not_rendered_by_type().await {
+        Ok(counts) => {
+            for (t, n) in counts {
+                state.lease.metrics.packages_not_rendered(&t, n);
+            }
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "counting the packages that do not render failed");
+        }
     }
 }
 

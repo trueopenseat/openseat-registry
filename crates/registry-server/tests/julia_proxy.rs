@@ -891,9 +891,13 @@ async fn review_a_registry_parses_off_the_async_runtime() {
             last = now;
         }
     });
+    // However long the sync takes: past the hold the read is answered `503`
+    // and asked again. The parse is in it, and what stands still is timed.
+    let read = get_settled(&reg, "/default/general-proxy/registries").await;
+    assert_eq!(read.status, StatusCode::OK);
     let regs = julia::registries_at(&reg, "/default/general-proxy", &reg.token)
         .await
-        .expect("served after the first sync");
+        .expect("synced");
     done.store(true, std::sync::atomic::Ordering::SeqCst);
     ticker.await.unwrap();
     assert!(regs[0].lists("Example", "1.0.0"));

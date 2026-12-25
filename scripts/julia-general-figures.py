@@ -162,6 +162,10 @@ def main():
 
     forms, values, spaced, ranged = Counter(), Counter(), 0, 0
     lengths, arrays, value_count = [], 0, 0
+    # Pairs of consecutive base versions that say the same in all files.
+    steps = [
+        all(said[n] == said[n + 1] for said in p["said"]) for p in ps for n in range(len(p["bases"]) - 1)
+    ]
     per = [[] for _ in FILES]
     meta = []
     for p in ps:
@@ -221,6 +225,7 @@ def main():
                 "registry_files": files,
                 "bytes": dict(sorted(bytes_of.items())),
                 "range_keys": dict(forms.most_common()),
+                "unchanged_steps_per_mille": round(1000 * sum(steps) / len(steps)),
                 "entry_bytes_per_version": summary(meta),
                 "files": {
                     f: {

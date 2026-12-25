@@ -39,6 +39,49 @@
   The request limits are `[limits] max_audit_*`; see README.md, "Limits:
   npm audit".
 
+- **The upgrade adds an index on `upstream_files`, and writes can wait
+  while it is built.** It holds one entry per file a proxy has observed
+  upstream. On Postgres, writes to that table wait until the migration has
+  committed. If a replica of the previous build records an observation
+  meanwhile, it waits holding a lock that every write with an audit event
+  needs, so those writes wait too, on every replica. Reads go on. As a
+  guide: the build took 3.7 s for 1 million rows (600 MB) on one
+  development machine with Postgres 16; it depends on the disk and on how
+  many rows there are. On SQLite the registry starts once it is built.
+  With a large installation on Postgres, build it before the upgrade, while
+  the previous build runs; the migration then finds it and builds nothing:
+
+  ```sql
+  CREATE INDEX CONCURRENTLY upstream_files_by_url
+      ON upstream_files (repo_id, substr(url, 1, 512));
+  ```
+
+  Check that it is valid before you upgrade: `\d upstream_files` must not
+  mark it `INVALID`. If it does, drop it and build it again. Otherwise
+  upgrade at a quiet time.
+- **A built R binary is judged by what is known of its bytes.** It is still
+  published on its source's decision, with no scan of its own. But when the
+  installation already has a verdict on the same bytes, from another
+  repository for example, the policy of the repository it is published in
+  judges them first. A malicious or denied binary is quarantined (an
+  exemption, a clear or another policy releases it), and one that needs a
+  review, or that the policy cannot judge, waits. Before, such a binary was published and served until its digest
+  was evaluated again. The verdict of one required scanner is enough: the
+  others, which are never asked to scan a built binary, are not waited for.
+  Binaries published before the upgrade are checked by the scheduler, 200 a
+  sweep, from its start; those the policy denies are quarantined (log event
+  `decision.derived_judged`, audit event `decision.quarantined`). With one
+  sweep a minute a pass over 60,000 such binaries takes about 5 hours, and
+  they stay served until their turn. A node of the earlier release still
+  publishes without asking; the next pass, an hour after the last one ended,
+  finds what it published. While a binary is quarantined, clients of that
+  repository install the source, its build is not repeated, and the coverage
+  report counts the package as without a binary.
+- **A built binary left unpublished is taken up again.** One whose
+  publication was cut off is published by the scheduler within about 15
+  minutes. One that cannot be (its source is not published, say) is named in
+  the log at every pass, every 10 minutes (`build.binary_unpublished`).
+
 - **R build targets: eight names, switched by configuration.**
   `[[build.targets]]` takes `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and
   `rhel-8`, each for `x86_64` and `arm64`, with `enabled` and an optional
