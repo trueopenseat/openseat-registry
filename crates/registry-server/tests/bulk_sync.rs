@@ -301,7 +301,8 @@ async fn a_sync_cut_off_between_its_transactions_is_finished_by_the_next() {
 }
 
 /// Packages of many versions fill a transaction by their files: here two
-/// of 600, before the third package's.
+/// of 600, before the third package's. Cut off there, the sync has left its
+/// record, written before any package (F576), and does not count as done.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transaction_is_bounded_by_files_too() {
     let _turn = turn().await;
@@ -337,9 +338,15 @@ async fn a_transaction_is_bounded_by_files_too() {
             .collect();
         assert_eq!(
             there,
-            [("Aa".to_owned(), 600), ("Bb".to_owned(), 600)],
+            [
+                (String::new(), 1),
+                ("Aa".to_owned(), 600),
+                ("Bb".to_owned(), 600)
+            ],
             "{b:?}"
         );
+        let store = reg.state().store.clone();
+        assert_eq!(store.upstream_checked_at(repo.id, "").await.unwrap(), None);
         reg.stop().await;
         up.stop();
     }
