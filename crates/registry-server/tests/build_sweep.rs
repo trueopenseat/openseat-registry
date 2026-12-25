@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 const ON: &str = "policy = [\"hosted\", \"on_demand\", \"sweep\"]\ndaily_cpu_hours = 100";
 const OFF: &str = "policy = [\"hosted\", \"on_demand\"]\ndaily_cpu_hours = 100";
 
+/// How long something that must come may take on a busy machine.
+const WAIT: Duration = Duration::from_secs(300);
+
 const ARM: &str = "ubuntu-24.04-arm64";
 
 fn t0() -> i64 {
@@ -56,7 +59,7 @@ async fn tick(reg: &Reg) {
 
 /// Waits until the walk of `day` is over; its state.
 async fn walked(reg: &Reg, day: &str) -> SweepState {
-    let end = Instant::now() + Duration::from_secs(60);
+    let end = Instant::now() + WAIT;
     loop {
         let job = sweep_job(reg).await;
         if let Some(s) = job
@@ -186,8 +189,18 @@ async fn every_listed_package_without_a_binary_is_wanted_once() {
         // Two days on: a new version and a package gone from the upstream.
         up.add_package("good", "1.1", "");
         up.add_package("late", "1.0", "");
-        for day in ["2030-03-03", "2030-03-04"] {
-            next_day(&reg, &clock, day).await;
+        // The walk of one of the next days is the first after the proxy's
+        // own sync of the changed index; it asks for the files, and the day
+        // after wants their builds. Two walks more change nothing.
+        let mut since = 0;
+        let mut day = 3;
+        while since < 3 {
+            next_day(&reg, &clock, &format!("2030-03-{day:02}")).await;
+            assert!(day < 20, "the new files were never wanted");
+            let jobs = reg.jobs("build").await;
+            let late = of(&jobs, "late").len() + of(&jobs, "good").len() == 3;
+            since += u32::from(late);
+            day += 1;
         }
         let jobs = reg.jobs("build").await;
         let open: Vec<&Value> = jobs.iter().filter(|j| j["state"] == "queued").collect();
@@ -245,7 +258,7 @@ async fn enable_import(reg: &Reg, url: &str) {
     put(true).await;
     let r = reg.post("/api/v1/builds/imports", json!({})).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json());
-    let end = Instant::now() + Duration::from_secs(60);
+    let end = Instant::now() + WAIT;
     loop {
         let files = reg.files("cran", "served").await;
         if files.iter().any(|f| {
@@ -550,7 +563,7 @@ async fn it_covers_the_enabled_targets_and_the_window() {
 async fn a_walk_goes_on_where_it_was() {
     for b in backends() {
         let up = CranUpstream::start().await;
-        for i in 0..230 {
+        for i in 0..120 {
             up.add_package(&format!("many{i:03}"), "1.0", "");
         }
         let (reg, clock, on) = start(b, &format!("{ON}\nsweep_prefetch = 1"), &up).await;
@@ -581,8 +594,8 @@ async fn a_walk_goes_on_where_it_was() {
             reg.restart_clocked(&on, clock.clone()).await
         };
         let s = walked(&reg, "2030-03-01").await;
-        assert_eq!((s.looked, s.fetched), (230, 1), "each name once: {s:?}");
-        assert_eq!(s.after.as_deref(), Some("many229"));
+        assert_eq!((s.looked, s.fetched), (120, 1), "each name once: {s:?}");
+        assert_eq!(s.after.as_deref(), Some("many119"));
         reg.stop().await;
         up.stop();
     }

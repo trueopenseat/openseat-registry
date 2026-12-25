@@ -329,6 +329,13 @@ pub async fn days_close_once_and_exactly<S: Store>(s: &S) {
         .unwrap();
     assert_eq!(closed.last_seq, before);
     assert_eq!((closed.closed_at, closed.fencing), (now, lease.fencing));
+    // The renders of its views are queued with it, once.
+    let renders = || async {
+        let jobs = s.list_jobs(None, Some("index.render"), None, 10).await;
+        let jobs = jobs.unwrap().into_iter();
+        jobs.map(|j| j.idempotency_key).collect::<Vec<_>>()
+    };
+    assert_eq!(renders().await, [format!("render:@{day}")]);
     let ev = s.events_after(0, 100, None, None).await.unwrap();
     let last = ev.last().unwrap();
     assert_eq!(last.event_type, "snapshot.closed");
@@ -343,6 +350,7 @@ pub async fn days_close_once_and_exactly<S: Store>(s: &S) {
             .unwrap(),
         None
     );
+    assert_eq!(renders().await.len(), 1);
     assert_eq!(s.last_seq().await.unwrap(), seq, "no second event");
     assert_eq!(s.snapshot_day(&day).await.unwrap(), Some(closed.clone()));
     assert_eq!(s.last_snapshot_day().await.unwrap(), Some(closed.clone()));
