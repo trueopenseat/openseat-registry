@@ -105,6 +105,17 @@ pub struct Runner {
     info: EngineInfo,
     worker: String,
     limits: Limits,
+    /// The jobs whose result is on its way to the registry now.
+    posting: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+/// A job in [`Runner::posting`], until dropped.
+struct Posting<'a>(&'a Runner, String);
+
+impl Drop for Posting<'_> {
+    fn drop(&mut self) {
+        self.0.posting_now().remove(&self.1);
+    }
 }
 
 /// Why the registry refused a heartbeat, from its 409's detail (E06 story
@@ -130,8 +141,8 @@ impl Refusal {
         }
     }
 
-    /// Whether `job` ended under its own lease (the registry's `ended`,
-    /// with the fencing number `job` was leased with).
+    /// Whether the registry says that `job` is over (`ended`), and no
+    /// other lease was given since.
     fn ended(&self, job: &LeasedJob) -> bool {
         self.reason == "ended" && self.current_fencing == job.fencing.to_string()
     }
@@ -339,7 +350,12 @@ impl Runner {
             info,
             worker,
             limits,
+            posting: Default::default(),
         })
+    }
+
+    fn posting_now(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.posting.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn engine_info(&self) -> &EngineInfo {
@@ -527,13 +543,16 @@ impl Runner {
                                 break Err(Left::CalledOff);
                             }
                         }
-                        // The registry recorded this job's result and its
-                        // answer is still on the way: a heartbeat sent
-                        // meanwhile finds the job over. Only a result under
-                        // this lease ends a job without the lease running
-                        // out, so the post says how it ended; leaving now
-                        // would report a recorded build as a lost lease.
-                        Err(e) if Refusal::of(&e).ended(&job) => {
+                        // This job's result is being posted: the registry may
+                        // have recorded it, its answer still on the way, and
+                        // a heartbeat then finds the job over. The answer
+                        // says how it ended; leaving now would report a
+                        // recorded build as a lost lease. With no result on
+                        // its way `ended` is a lost lease like any other: the
+                        // registry says so too, under this number, of a job
+                        // whose lease ran out and that was then cancelled or
+                        // queued again.
+                        Err(e) if Refusal::of(&e).ended(&job) && self.posting_now().contains(&job.id) => {
                             tracing::debug!(job = %job.id, rtt_ms = rtt, event = "runner.heartbeat_after_result", "the job ended; its result's answer is awaited");
                         }
                         Err(e) if e.code == RegistryCode::JobsLeaseLost || e.code == RegistryCode::JobsNotFound => {
@@ -816,6 +835,8 @@ impl Runner {
     }
 
     async fn post(&self, job: &LeasedJob, body: JobResult, what: BuildStatusOrRetry) -> JobEnd {
+        self.posting_now().insert(job.id.clone());
+        let _posting = Posting(self, job.id.clone());
         let older = without_rule(&body);
         let end = |r: Result<ResultStatus, Error>, what| match r {
             Ok(s) => JobEnd::Posted(what, s),
