@@ -751,6 +751,63 @@ just as a paused scheduler with the old configuration comes back. Once every
 node is upgraded and runs the new configuration, switch the
 target off, restart, and on again to plan everything once more.
 
+### Bioconductor releases
+
+A package published in a Bioconductor release repository (repository type
+`bioconductor`) gets binaries on each enabled target, listed in that
+repository only, when its dependencies are in that repository.
+
+- **Which packages.** The software tree (`bioc`) only. The packages of the
+  other trees (`data/annotation`, `data/experiment`, `workflows`, `books`)
+  are installed from source where a build needs them and get no binary.
+- **Which dependencies.** Every dependency, and theirs, other than R's base
+  and recommended packages must be published in the same release repository,
+  in any tree. A package that needs one from CRAN is not built, and nothing
+  shows it as failed: publish the dependency there, and the package is
+  planned again. Most software packages of a real release depend on CRAN
+  packages. Story 6.6 lifts this limit.
+- **Which R.** The release's own R minor (the repository's `r_minor`
+  parameter), not the three minors CRAN packages get. A target without an
+  image for that minor builds nothing for the release.
+- **Hosted repositories** are built at the hosted tier. **Proxies** are built
+  on demand: each software package the proxy publishes counts as a request
+  for each target, while `on_demand` is in `[build] policy`. A proxy makes at
+  most 10,000 such requests a UTC day; packages past that are planned after
+  midnight. Like every on-demand build, they do not stop at
+  `daily_cpu_hours`; only `max_concurrent` holds them back. Switch
+  Bioconductor off if you proxy a release and do not want that.
+- **Where they are.** Under
+  `/<org>/<repo>/packages/<release>/bioc/bin/linux/<target>/<r-minor>/src/contrib/`,
+  as `PACKAGES`, `PACKAGES.gz` and the files; in virtual repositories and
+  dated views too. BiocManager and the repository's usual address keep
+  serving sources. To install binaries, name the directory above
+  `src/contrib` as one more entry of R's `repos`. Nothing chooses a
+  binary by the client's user agent.
+- **No sharing.** Each release, and CRAN, builds its own binary, even when
+  two repositories hold the same source file: the dependencies differ. Two
+  repositories of the same release share a build when both hold the package
+  and every dependency it was built with.
+- **No uploads.** An uploaded binary is refused (`cran.binary_as_source`),
+  and binary import does not read Bioconductor.
+
+`[build] bioconductor = false` switches these builds off and leaves CRAN's
+alone. Waiting builds are cancelled, a running one finishes and is
+published, and every binary stays listed and served, as for a target.
+Switching it on again plans every published package again. The coverage
+report never counts these binaries; its failure counts include their
+failures while they are switched on.
+
+It is on by default. On the first start of this version, an installation with
+a build target plans the packages its Bioconductor repositories already
+hold, in the backlog (priority 63).
+
+Upgrade every node, and leave no older one running, before relying on these
+builds. An older node does not know them: it cancels the ones whose results
+or inputs it is asked for, and it could publish a release's binary into a
+`cran` repository that holds the same source file and dependencies. Set
+`bioconductor = false` on the upgraded nodes until the last one is done, then
+switch it on.
+
 ## Binary import (E06 story 6.4)
 
 Binaries can come from upstream sources as well as from the runners: other

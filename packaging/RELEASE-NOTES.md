@@ -63,6 +63,20 @@
   target's build on an arm64 host is still recorded. See README.md, "Build
   targets".
 
+- **Binaries for Bioconductor release repositories.** A package published in
+  a Bioconductor release repository gets binaries on each enabled target,
+  listed in that repository only, when its dependencies are in that
+  repository. They are built for the release's one R minor. The limit: only
+  the software tree is built, and a package builds only when every package
+  it depends on, directly or not, is published in its own release
+  repository. One that needs a CRAN package is not built. Story 6.6 lifts
+  this limit. On by default where a build target is enabled, for packages
+  published before as well; `[build] bioconductor = false` switches it off.
+  In a proxy, each software package it publishes counts as an on-demand
+  request, at most 10,000 a day, and `daily_cpu_hours` does not hold those
+  back. Switch it on only once every node runs this version. See README.md,
+  "Bioconductor releases".
+
 ### Known limitations
 
 - **R binary builds that went dead for infrastructure are retried on a

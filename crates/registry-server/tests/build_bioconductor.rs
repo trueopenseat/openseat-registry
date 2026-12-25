@@ -27,7 +27,9 @@ use registry_runner::config::RunnerConfig;
 use registry_runner::fake::FakeEngine;
 use registry_store::{JobRepo, LifecycleRepo};
 use registry_types::event::priority;
-use registry_worker_kit::HttpLeaseClient;
+use registry_worker_kit::{
+    HttpLeaseClient, JobOutcome, JobResult, LeaseClient, LeaseRequest, LeasedJob,
+};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -77,6 +79,75 @@ async fn runner(reg: &Reg, fake: &FakeEngine) -> (Runner, tempfile::TempDir) {
     )
     .expect("a runner");
     (r, work)
+}
+
+/// Leases one build of `target` as a hand-written runner, and renews it.
+async fn lease(reg: &Reg, token: &str, target: &str) -> LeasedJob {
+    let digest = image(target, "4.5").rsplit_once('@').unwrap().1.to_owned();
+    let job = HttpLeaseClient::new(&reg.base, token)
+        .lease(LeaseRequest {
+            kinds: vec!["build".into()],
+            capabilities: vec![registry_worker_kit::build::capability(
+                target, "4.5", &digest,
+            )],
+            max: 1,
+            wait: "5s".into(),
+            worker: "by-hand".into(),
+        })
+        .await
+        .unwrap()
+        .pop()
+        .expect("a build to lease");
+    renew(reg, token, &job);
+    job
+}
+
+/// Renews the lease of `job` until it is refused.
+fn renew(reg: &Reg, token: &str, job: &LeasedJob) {
+    let client = HttpLeaseClient::new(&reg.base, token);
+    let (id, fencing) = (job.id, job.fencing);
+    tokio::spawn(async move {
+        while client.heartbeat(&id, fencing).await.is_ok() {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    });
+}
+
+/// The `built` result of `job`.
+async fn built(reg: &Reg, token: &str, job: &LeasedJob) -> JobResult {
+    let p = &job.payload;
+    let binary = binary_package("running", "1.0", "4.5.1");
+    let mut out = Vec::new();
+    for bytes in [b"a log".to_vec(), binary] {
+        let r = reqwest::Client::new()
+            .put(format!(
+                "{}/api/v1/jobs/{}/outputs?fencing={}",
+                reg.base, job.id, job.fencing
+            ))
+            .bearer_auth(token)
+            .body(bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+        out.push(r.json::<Value>().await.unwrap());
+    }
+    JobResult {
+        fencing: job.fencing,
+        idempotency_key: job.idempotency_key.clone(),
+        outcome: JobOutcome::Done,
+        result: Some(json!({
+            "cache_key": job.idempotency_key, "status": "built", "log": out[0], "binary": out[1],
+            "provenance": {
+                "cache_key": job.idempotency_key, "target": p["target"], "r_minor": p["r_minor"],
+                "image": p["image"], "image_digest": p["image_digest"], "r_version": "4.5.1",
+                "source_digest": p["source"]["digest"], "deps": [], "linking_to": p["linking_to"],
+                "sysreqs": p["sysreqs"], "log": out[0], "runner": "by-hand",
+                "engine": "podman 5.0.3, rootless, linux/amd64",
+            },
+        })),
+        error: None,
+    }
 }
 
 /// Runs `n` builds.
@@ -182,7 +253,7 @@ fn keyed<'a>(jobs: &'a [Value], package: &str, end: &str) -> Vec<&'a Value> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_releases_binaries_are_its_own() {
     for b in backends() {
-        let (reg, _, _) = sched::start_config(b, &targets(""), None).await;
+        let (reg, clock, _) = sched::start_config(b, &targets(""), None).await;
         hosted(&reg, "bioc-old", "3.21", "4.5").await;
         hosted(&reg, "bioc-new", "3.22", "4.5").await;
         sched::hosted(&reg, "internal-r").await;
@@ -250,6 +321,16 @@ async fn a_releases_binaries_are_its_own() {
         ] {
             let r = reg.get(&format!("{dir}/appBio_1.0.tar.gz")).await;
             assert_eq!(r.status, StatusCode::NOT_FOUND, "{dir}");
+        }
+
+        // The day's dated view keeps what was listed, also through a virtual.
+        let day = registry_types::time::utc_date(registry_types::time::Clock::now(&*clock));
+        clock.set(registry_types::time::parse_utc_date(&day).unwrap() + 25 * 3_600_000);
+        reg.wait_closed(&day).await;
+        for repo in ["bioc-new", "bioc-all"] {
+            let dir = bin(&format!("{repo}@{day}"), "3.22", NOBLE);
+            listed(&reg, &dir, "appBio", "1.0").await;
+            assert!(has(&reg, &dir, "appBio").await, "{repo}");
         }
 
         // A dependency held in one release holds that release's binary.
@@ -482,14 +563,22 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
         let failed = |row: &Value| row["failures"]["failed"].as_u64().unwrap();
         assert_eq!((failed(&before), failed(&after)), (0, 1));
 
+        // A runner has one build of `running` when it is switched off.
+        soft(&reg, "bioc", "3.22", "running", "1.0", "").await;
+        wait_builds(&reg, 60, |j| j.len() == 10).await;
+        let by_hand = build::worker_token(&reg, "by-hand").await;
+        let running = lease(&reg, &by_hand, NOBLE).await;
+        assert_eq!(running.payload["source"]["package"], "running");
         soft(&reg, "bioc", "3.22", "waiting", "1.0", "").await;
         sched::publish(&reg, "internal-r", "waits", "1.0", "").await;
-        wait_builds(&reg, 60, |j| j.len() == 12).await;
+        wait_builds(&reg, 60, |j| j.len() == 14).await;
         quiet(&reg).await;
 
         let reg = reg.restart(&text_off).await;
+        renew(&reg, &by_hand, &running);
         let jobs = wait_builds(&reg, 60, |j| {
-            of(j, "waiting").iter().all(|j| j["state"] == "dead")
+            let dead = |p: &str| of(j, p).iter().filter(|j| j["state"] == "dead").count();
+            (dead("waiting"), dead("running")) == (2, 1)
         })
         .await;
         for j in of(&jobs, "waiting") {
@@ -497,6 +586,13 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
             assert!(e.starts_with("build.out_of_scope"), "{j}");
         }
         assert!(of(&jobs, "waits").iter().all(|j| j["state"] == "queued"));
+        // It finishes, and is published.
+        let result = built(&reg, &by_hand, &running).await;
+        HttpLeaseClient::new(&reg.base, &by_hand)
+            .result(&running.id, result)
+            .await
+            .unwrap();
+        listed(&reg, &bin("bioc", "3.22", NOBLE), "running", "1.0").await;
         let plans = reg.jobs("build.plan").await.len();
         soft(&reg, "bioc", "3.22", "later", "1.0", "").await;
         soft(&reg, "frozen", "3.21", "frozenBio", "1.0", "").await;

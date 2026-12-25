@@ -138,11 +138,14 @@ impl Home {
         }
     }
 
-    /// Whether the binary of `cache_key` may be published here.
+    /// Whether the binary of `cache_key` may be published here: of a
+    /// release its own builds only, for the R minor it names.
     pub fn takes(&self, cache_key: &str) -> bool {
         match (self, release_of(cache_key)) {
             (Home::Cran, None) => true,
-            (Home::Release { release, .. }, Some(r)) => r == key_part(release),
+            (Home::Release { release, r_minor }, Some(r)) => {
+                r == key_part(release) && cache_key.split(':').nth(2) == Some(&key_part(r_minor))
+            }
             _ => false,
         }
     }
@@ -265,6 +268,11 @@ mod tests {
             assert_eq!(got, takers, "{key}");
         }
         assert!(!release("3.2").takes(&kb), "not a prefix");
+        let other = Home::Release {
+            release: "3.22".into(),
+            r_minor: "4.4".into(),
+        };
+        assert!(!other.takes(&kb), "another R minor");
         assert_eq!(Family::of_key(&base), Family::Cran);
         assert_eq!(Family::of_key(&kb), Family::Bioconductor);
     }
