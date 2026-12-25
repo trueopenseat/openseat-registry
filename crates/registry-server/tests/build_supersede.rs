@@ -185,13 +185,14 @@ fn unswept(reg: &Reg) {
 /// The previous build's `record_verdict` of `osv`: the row, and no decision.
 async fn unnoticed(reg: &Reg, bytes: &[u8], word: &str, findings: Value) {
     static AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+    let at = AT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let v = registry_store::Verdict {
         id: registry_types::id::VerdictId::new(),
-        created_at: AT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        created_at: at,
         digest: digest(bytes),
         adapter: "osv".into(),
         adapter_version: "old node".into(),
-        db_epoch: "x".into(),
+        db_epoch: format!("x{at:06}"),
         status: "completed".into(),
         verdict: word.into(),
         job_id: None,
