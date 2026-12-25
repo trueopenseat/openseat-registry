@@ -62,7 +62,21 @@ pub async fn rebuilt(
     let body = registry_blob::bytes_stream(bytes::Bytes::from(bytes.clone()));
     let blob = reg.state().repos.put_output(body, 1 << 24).await.unwrap();
     let mut db = super::writable_db(reg).await;
-    let key = format!("build:{package}:{r_version}");
+    // A rebuild of the key a build made here, as the planner names one: its
+    // own plans then leave the binary where the test puts it.
+    let made: Option<String> = sqlx::query_scalar(
+        "SELECT cache_key FROM build_keys WHERE source_digest = $1 AND package = $2
+            AND image_digest <> 'sha256:bb' ORDER BY cache_key LIMIT 1",
+    )
+    .bind(source.to_string())
+    .bind(package.to_owned())
+    .fetch_optional(&mut db)
+    .await
+    .unwrap();
+    let key = made.map_or_else(
+        || format!("build:{package}:{r_version}"),
+        |k| format!("{k}:r{}", &super::sha256_hex(r_version.as_bytes())[..32]),
+    );
     let size = i64::try_from(bytes.len()).unwrap();
     sqlx::query(
         "INSERT INTO build_keys (cache_key, source_digest, package, version, target, r_minor,

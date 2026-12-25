@@ -1240,7 +1240,7 @@ async fn the_planner_rebuilds_behind_no_import() {
         up.add_package("appr", "1.0", "Imports: appd\n");
         let src = ImportUpstream::start().await;
         let imported = src.add_binary(&r_universe_dir("4.5"), "appr", "1.0", "4.5.1");
-        let (reg, _clock, text) = sched::start_text(b, &["4.5"], POLICY, "", None).await;
+        let (reg, clock, text) = sched::start_text(b, &["4.5"], POLICY, "", None).await;
         sched::proxy(&reg, "cran", &up.url).await;
         fetch_sources(&reg, "cran", &["appd".into(), "appr".into()]).await;
         reg.get_with(&ppm_path("cran", "appr", "1.0"), &[("user-agent", R45)])
@@ -1286,11 +1286,11 @@ async fn the_planner_rebuilds_behind_no_import() {
             image("4.5"),
             &format!("registry.invalid/fake-r@sha256:{:064}", 99),
         );
-        let reg = reg.restart(&again).await;
+        let reg = reg.restart_clocked(&again, clock.clone()).await;
         sched::wait_builds(&reg, 60, |j| sched::of(j, "appd").len() == 2).await;
         sched::quiet(&reg).await;
         assert_eq!(builds(&reg).await, 1, "{b:?}: the import serves");
-        let reg = reg.restart(&text).await;
+        let reg = reg.restart_clocked(&text, clock.clone()).await;
         sched::quiet(&reg).await;
 
         // Not serving, for its source is quarantined: nothing is planned.
@@ -1299,6 +1299,8 @@ async fn the_planner_rebuilds_behind_no_import() {
         let appd = appd.unwrap()["id"].as_str().unwrap().to_owned();
         moved(&reg, &source, "quarantine", "quarantined").await;
         up.add_package("appd", "1.1", "");
+        // The proxy asks its upstream again.
+        clock.set(registry_types::time::Clock::now(&*clock) + 3_600_000);
         reg.wait_text(&ppm_path("cran", "appd", "1.1"), |_| true)
             .await;
         moved(&reg, &appd, "quarantine", "quarantined").await;

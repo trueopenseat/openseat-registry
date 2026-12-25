@@ -350,12 +350,21 @@ async fn a_dated_view_gates_the_old_bytes_by_their_own_hold() {
         moved(&reg, &depa, "clear", "published").await;
         serves(&reg, &day1, &first).await;
         serves(&reg, &live, &second).await;
-        moved(&reg, &depb, "quarantine", "quarantined").await;
+        // Nobody plans meanwhile: the planner would bring the old one back,
+        // which nothing holds now.
+        sched::stand_down(&reg).await;
+        let r = reg.transition(&depb, "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
         held_for(&reg, &live, None, dep_b).await;
         serves(&reg, &day1, &first).await;
         serves(&reg, &through1, &first).await;
         assert!(previous_build_serves(&reg, old.id).await);
-        moved(&reg, &depb, "clear", "published").await;
+        let r = reg.transition(&depb, "clear").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        sched::resume(&reg).await;
+        sched::quiet(&reg).await;
+        reg.settle().await;
+        serves(&reg, &live, &second).await;
         // Both follow their source.
         moved(&reg, &source, "quarantine", "quarantined").await;
         for path in [&live, &day1] {

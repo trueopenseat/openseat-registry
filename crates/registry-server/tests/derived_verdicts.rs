@@ -25,7 +25,7 @@ use registry_lifecycle::{Lifecycle, NewArtifact, NewVerdict, ScannerReg, Source,
 use registry_runner::fake::FakeEngine;
 use registry_store::{Decision, LifecycleRepo, OrgRepo, Outbox, RepositoryRepo, SqlStore};
 use registry_types::time::{Clock, OffsetClock};
-use registry_types::{DecisionState, Digest, Millis, Principal, Transition};
+use registry_types::{DecisionState, Digest, Principal, Transition};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
