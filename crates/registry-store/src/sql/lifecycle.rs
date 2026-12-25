@@ -415,6 +415,26 @@ async fn insert_decision(
     Ok(())
 }
 
+/// The current decision for a file: the claim holder (at most one,
+/// `decisions_file_claim`), else the latest rejected one. A part for each,
+/// served by its own index: asked in one, both backends read every current
+/// decision of the repository, on each file a build plan looks up (story
+/// 6.5). One statement still, as a decision may move from one to the other.
+pub(crate) fn current_file_sql() -> String {
+    let of = "SELECT * FROM decisions
+         WHERE repo_id = $1 AND package = $2 AND version = $3 AND filename = $4
+           AND current = 1";
+    format!(
+        "SELECT {DECISION_COLS} FROM (
+            SELECT * FROM ({of} AND state <> 'rejected') AS claimed
+            UNION ALL
+            SELECT * FROM ({of} AND state = 'rejected'
+                ORDER BY updated_at DESC, id DESC LIMIT 1) AS refused) AS found
+         ORDER BY CASE WHEN state = 'rejected' THEN 1 ELSE 0 END
+         LIMIT 1"
+    )
+}
+
 impl LifecycleRepo for SqlStore {
     async fn stage(
         &self,
@@ -1248,22 +1268,14 @@ impl LifecycleRepo for SqlStore {
         version: &str,
         filename: &str,
     ) -> StoreResult<Option<Decision>> {
-        // The claim holder first (at most one, `decisions_file_claim`),
-        // then the latest rejected one.
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {DECISION_COLS} FROM decisions
-             WHERE repo_id = $1 AND package = $2 AND version = $3 AND filename = $4
-               AND current = 1
-             ORDER BY CASE WHEN state = 'rejected' THEN 1 ELSE 0 END, updated_at DESC, id DESC
-             LIMIT 1"
-        )))
-        .bind(repo.to_string())
-        .bind(package.to_owned())
-        .bind(version.to_owned())
-        .bind(filename.to_owned())
-        .fetch_optional(&self.readers)
-        .await
-        .map_err(map_error)?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(current_file_sql()))
+            .bind(repo.to_string())
+            .bind(package.to_owned())
+            .bind(version.to_owned())
+            .bind(filename.to_owned())
+            .fetch_optional(&self.readers)
+            .await
+            .map_err(map_error)?;
         row.as_ref().map(decision_from).transpose()
     }
 
