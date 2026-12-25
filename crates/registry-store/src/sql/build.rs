@@ -2220,8 +2220,9 @@ impl BuildRepo for SqlStore {
         // repository, published or yanked, with its place in its key and,
         // for a derived one, the state of its source's current decision.
         // Three statements whatever the number of binaries (follow-up
-        // review R6): the dependency holds and the imports' sources are
-        // each read as one set.
+        // review R6), the first for this target's alone: the dependency
+        // holds and the imports' sources are each read as one set.
+        let prefix = format!("{target}/");
         let rows = sqlx::query(
             "SELECT d.id AS decision_id, d.repo_id AS repo_id, d.package AS package,
                 d.version AS version, d.filename AS filename, d.state AS state,
@@ -2237,10 +2238,12 @@ impl BuildRepo for SqlStore {
              JOIN organisations o ON o.id = r.org_id
              JOIN membership m ON m.decision_id = d.id AND m.removed_seq IS NULL
              WHERE d.current = 1 AND d.state IN ('published', 'yanked') AND r.state = 'active'
+                AND substr(d.filename, 1, length($1)) = $1
                 AND (d.derived_from_decision_id IS NOT NULL
                     OR d.filename LIKE '%/imported/%')
              ORDER BY d.package, d.version, d.filename, o.name, r.name",
         )
+        .bind(prefix.clone())
         .fetch_all(&self.readers)
         .await
         .map_err(map_error)?;
@@ -2260,7 +2263,6 @@ impl BuildRepo for SqlStore {
         .into_iter()
         .collect();
         let imports = self.import_states(None).await?;
-        let prefix = format!("{target}/");
         // Ruling F451: per repository and key (package, version, R minor),
         // the member that became one first is the key's only binary. It
         // counts only while it is published and the gate serves it (its

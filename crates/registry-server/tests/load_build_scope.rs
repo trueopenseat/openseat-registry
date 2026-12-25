@@ -70,10 +70,12 @@ const BUILD_SWEEPS_MS: f64 = 60_000.0;
 /// Over this a pass for one repository alone is built (F481); no gate.
 const FULL_PASS_MS: f64 = 3_600_000.0;
 
-/// One handled internal job: its handler and commit times in ms, and how
-/// many jobs it asked for.
-type Run = (f64, f64, u64);
+/// One handled internal job: its handler and commit times in ms, how many
+/// jobs it asked for, and the second it ended in since [`SINCE`].
+type Run = (f64, f64, u64, u64);
+/// Since they were last taken, and since when.
 static HANDLED: Mutex<Vec<(String, Run)>> = Mutex::new(Vec::new());
+static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// With `REGISTRY_LOAD_STATEMENTS` set, what each statement cost since it was
 /// last told: runs and seconds, by its beginning. For looking into a figure;
@@ -163,10 +165,9 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Timings {
         if s.handled {
             #[allow(clippy::cast_precision_loss)]
             let ms = |us: u64| us as f64 / 1_000.0;
-            HANDLED
-                .lock()
-                .unwrap()
-                .push((s.kind, (ms(s.handle), ms(s.commit), s.enqueued)));
+            let at = SINCE.lock().unwrap().map_or(0, |t| t.elapsed().as_secs());
+            let run = (ms(s.handle), ms(s.commit), s.enqueued, at);
+            HANDLED.lock().unwrap().push((s.kind, run));
         }
     }
 }
@@ -181,7 +182,13 @@ fn collect_timings() {
         let all = tracing_subscriber::registry().with(wanted).with(Timings);
         tracing::subscriber::set_global_default(all).unwrap();
     });
+    begin();
+}
+
+/// Forgets what was handled so far.
+fn begin() {
     HANDLED.lock().unwrap().clear();
+    *SINCE.lock().unwrap() = Some(Instant::now());
 }
 
 /// The runs of `kind` handled so far.
@@ -193,7 +200,7 @@ fn seen(kind: &str) -> Vec<Run> {
 /// The runs of `kind` handled since the last call.
 fn taken(kind: &str) -> Vec<Run> {
     let out = seen(kind);
-    HANDLED.lock().unwrap().clear();
+    begin();
     out
 }
 
@@ -526,7 +533,8 @@ fn stats(v: &[f64]) -> Value {
     json!({ "count": v.len(), "p50_ms": quantile(v, 0.5), "p95_ms": quantile(v, 0.95), "max_ms": max(v.iter().copied()) })
 }
 
-/// The times of runs, and the five longest commits with what each asked for.
+/// The times of runs, and the five longest commits with what each asked for
+/// and when it ended.
 fn runs(v: &[Run]) -> Value {
     let of = |f: fn(&Run) -> f64| stats(&v.iter().map(f).collect::<Vec<f64>>());
     let mut longest = v.to_vec();
@@ -534,7 +542,7 @@ fn runs(v: &[Run]) -> Value {
     let longest: Vec<Value> = longest
         .iter()
         .take(5)
-        .map(|r| json!({ "commit_ms": r.1, "jobs": r.2 }))
+        .map(|r| json!({ "commit_ms": r.1, "jobs": r.2, "at_s": r.3 }))
         .collect();
     json!({
         "run": of(|r| r.0 + r.1), "handler": of(|r| r.0), "commit": of(|r| r.1),
@@ -725,6 +733,7 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
             .await,
     );
     let pass = Instant::now();
+    taken("");
     // A publication that needs many packages, none of them planned yet: its
     // own plan asks for all of their builds in one commit.
     let wide: Vec<String> = (0..shape.packages.min(WIDE)).map(name).collect();
@@ -821,7 +830,7 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
         "took_ms": took, "builds": planned, "runs": runs(&pass_runs),
         "over_an_hour": took > FULL_PASS_MS,
     });
-    if let Some((handler, commit, jobs)) = plans.pop() {
+    if let Some((handler, commit, jobs, _)) = plans.pop() {
         report["publication"]["of_a_wide_closure"] =
             json!({ "handler_ms": handler, "commit_ms": commit, "jobs": jobs });
     }
@@ -918,6 +927,8 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
     });
     save(&report);
     let state = reg.state();
+    let profiled = std::env::var_os("REGISTRY_LOAD_STATEMENTS").is_some();
+    statements();
     let t = Instant::now();
     registry_server::scheduler::apply_build_scope(&state).await;
     let scope_ms = ms(t.elapsed());
@@ -927,6 +938,9 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
     let t = Instant::now();
     let metrics = state.builds.metrics().await.unwrap();
     let metrics_ms = ms(t.elapsed());
+    if profiled {
+        println!("build sweeps:\n{}", statements());
+    }
     assert_eq!(retried, 0, "none is due");
     assert_eq!(metrics.len(), shape.targets);
     reg.stop().await;
