@@ -720,7 +720,13 @@ from them. The host must reach the Rocky and EPEL mirrors. When a package's
 requirements exist but do not install together (EPEL and Rocky can be out of
 step after a minor release), the build is retried as an infrastructure
 failure whose message ends with what `dnf` said; it does not pause the
-runner, as an unreachable mirror does. The installed
+runner, as an unreachable mirror does.
+
+Podman gives the host's proxy settings (`https_proxy` and the like) to the
+package manager's container, which needs them. They are blanked in the layer
+it leaves and never reach a build, which has no network; what the package
+manager prints goes to the registry only after user names, passwords and
+tokens are removed (`***`). The installed
 versions are recorded with each binary (`provenance.sysreqs`, from `rpm
 -qa`); the layer is recorded, not pinned, on every target.
 

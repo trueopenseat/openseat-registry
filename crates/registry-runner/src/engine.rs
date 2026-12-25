@@ -222,7 +222,7 @@ pub trait Engine: Send + Sync {
     /// its output passes `spec.limits.log`, or once `cancel` turns true.
     fn run(&self, spec: &RunSpec, cancel: &AtomicBool) -> Result<RunOutcome, String>;
     /// Commits a stopped container `name` (run with `keep`) as `image`,
-    /// with `labels`.
+    /// with `labels`, and without the proxy settings it ran with.
     fn commit(&self, name: &str, image: &str, labels: &[(&str, &str)]) -> Result<(), String>;
     /// The ID (`sha256:<hex>`) of a local image, if it exists.
     fn image_id(&self, image: &str) -> Result<Option<String>, String>;
@@ -256,6 +256,23 @@ pub trait Engine: Send + Sync {
         false
     }
 }
+
+/// The variables that name a proxy, its credentials included. Podman gives
+/// every container the host's own unless told not to, `podman commit`
+/// writes a container's environment into the image, and an operator may
+/// set them for all containers (`containers.conf`).
+pub const PROXY_VARIABLES: &[&str] = &[
+    "http_proxy",
+    "https_proxy",
+    "ftp_proxy",
+    "all_proxy",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "FTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+];
 
 /// Which CLI a [`CliEngine`] drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,6 +344,13 @@ impl CliEngine {
         a.push("--pull=never".into());
         if !spec.network {
             a.push("--network=none".into());
+            // What has no network needs no proxy, and never sees its
+            // credentials: not the host's, not `containers.conf`'s, not the
+            // image's.
+            if self.cli == Cli::Podman {
+                a.push("--http-proxy=false".into());
+                a.extend(PROXY_VARIABLES.iter().map(|v| format!("--unsetenv={v}")));
+            }
         }
         if spec.locked_down {
             a.push("--read-only".into());
@@ -528,6 +552,10 @@ impl Engine for CliEngine {
         c.arg("commit");
         for (k, v) in labels {
             c.args(["--change", &format!("LABEL {k}={v}")]);
+        }
+        // A commit can only blank a variable, not drop it.
+        for v in PROXY_VARIABLES {
+            c.args(["--change", &format!("ENV {v}=")]);
         }
         c.args([name, image]);
         output(c).map(|_| ())
@@ -791,6 +819,39 @@ mod tests {
         assert!(!a.iter().any(|x| x.starts_with("--network")), "{a:?}");
         assert!(!a.contains(&"--rm".to_owned()));
         assert!(!a.contains(&"--read-only".to_owned()));
+    }
+
+    /// Follow-up F5: only the package manager's container gets the host's
+    /// proxy settings, and what is committed of it has none.
+    #[test]
+    fn proxy_settings_reach_neither_the_build_nor_the_layer() {
+        let proxies = |a: &[String]| {
+            a.iter()
+                .filter(|x| x.starts_with("--http-proxy") || x.starts_with("--unsetenv"))
+                .count()
+        };
+        let a = CliEngine::podman("podman").run_args(&spec());
+        assert!(a.contains(&"--http-proxy=false".to_owned()), "{a:?}");
+        for v in ["https_proxy", "HTTPS_PROXY", "ftp_proxy", "all_proxy"] {
+            assert!(a.contains(&format!("--unsetenv={v}")), "{v}: {a:?}");
+        }
+        let mut s = spec();
+        s.network = true;
+        assert_eq!(proxies(&CliEngine::podman("podman").run_args(&s)), 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let asked = dir.path().join("asked");
+        let e = fake_cli(
+            dir.path(),
+            &format!("exit 9\nelse\necho \"$*\" > '{}'", asked.display()),
+        );
+        e.commit("c", "i", &[("l", "v")]).unwrap();
+        let asked = std::fs::read_to_string(asked).unwrap();
+        assert!(asked.starts_with("commit --change LABEL l=v "), "{asked}");
+        assert!(asked.ends_with(" c i\n"), "{asked}");
+        for v in PROXY_VARIABLES {
+            assert!(asked.contains(&format!(" --change ENV {v}= ")), "{asked}");
+        }
     }
 
     #[test]

@@ -66,7 +66,8 @@ fn compiled(name: &str, extra: &str, makevars: &str, headers: &str, body: &str) 
         (
             format!("{name}/R/answer.R"),
             "answer <- function() .Call(answer_)\ncaf\u{e9} <- nchar(\"caf\u{e9}\")\n\
-             .onLoad <- function(lib, pkg) stopifnot(nchar(answer()) > 0, caf\u{e9} == 4L)\n"
+             .onLoad <- function(lib, pkg) stopifnot(nchar(answer()) > 0, caf\u{e9} == 4L, \
+             !any(nzchar(Sys.getenv(c(\"ftp_proxy\", \"https_proxy\", \"HTTPS_PROXY\")))))\n"
                 .into(),
         ),
         (format!("{name}/src/code.cpp"), code),
@@ -193,6 +194,36 @@ fn release_of(target: &str) -> (&'static str, &'static str) {
         "rhel-8" => ("rocky-release", "8."),
         t => panic!("{t}"),
     }
+}
+
+/// The system-requirements layers hold nothing of the host's proxy
+/// settings (follow-up F5): the engine was started with a password in one
+/// that nothing uses (`ftp_proxy`), which podman gave the package manager's
+/// container. The build's own environment is checked by [`compiled`].
+fn layers_hold_no_proxy_password(program: &str) {
+    const PASSWORD: &str = "canary-secret";
+    let set = std::env::var("ftp_proxy").is_ok_and(|v| v.contains(PASSWORD));
+    let required = std::env::var("REGISTRY_TEST_REQUIRE_PODMAN").as_deref() == Ok("1");
+    assert!(
+        set || !required,
+        "REGISTRY_TEST_REQUIRE_PODMAN=1 needs ftp_proxy=http://u:{PASSWORD}@proxy.invalid"
+    );
+    let ask = |args: &[&str]| {
+        let o = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let layers = ask(&["images", "--quiet", registry_runner::SYSREQS_REPO]);
+    let layers: Vec<&str> = layers.lines().collect();
+    assert!(!layers.is_empty());
+    for l in &layers {
+        let said = ask(&["image", "inspect", l]);
+        assert!(!said.contains(PASSWORD), "{l}: {said}");
+    }
+    eprintln!("matrix: {} layers hold no proxy password", layers.len());
 }
 
 /// The ELF machine of `cpp.so` in a binary of `cpp`.
@@ -370,6 +401,9 @@ async fn the_closure_builds_on(platform: &str, built_for: &str, machine: u16) {
             } else {
                 eprintln!("matrix: {t}: planned and listed only, by the fake engine");
             }
+        }
+        if let Some(program) = engine.program() {
+            layers_hold_no_proxy_password(program);
         }
         eprintln!("matrix: {builds} builds in {:?}", started.elapsed());
         let _ = stop.send(true);

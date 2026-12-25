@@ -621,6 +621,8 @@ jobs:
     env:
       REGISTRY_TEST_CONTAINER_ENGINE: podman
       REGISTRY_TEST_REQUIRE_PODMAN: "1"
+      # Used by nothing: the test looks for this password in the layers.
+      ftp_proxy: http://u:canary-secret@proxy.invalid
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain (rust-toolchain.toml)
@@ -671,6 +673,8 @@ jobs:
     env:
       REGISTRY_TEST_CONTAINER_ENGINE: podman
       REGISTRY_TEST_REQUIRE_PODMAN: "1"
+      # Used by nothing: the test looks for this password in the layers.
+      ftp_proxy: http://u:canary-secret@proxy.invalid
     steps:
       - uses: actions/checkout@v4
       - name: Native arm64
