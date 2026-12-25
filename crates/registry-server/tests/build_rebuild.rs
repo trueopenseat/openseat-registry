@@ -493,10 +493,27 @@ async fn a_hold_cleared_in_time_changes_nothing() {
     }
 }
 
+/// The demands recorded for a binary that is held.
+async fn held_demands(reg: &Reg) -> Vec<Value> {
+    let mut events = reg.events(0).await;
+    events.retain(|e| e["type"] == "binary.requested" && e["payload"]["held_by"].is_string());
+    events
+}
+
+async fn refused_for_a_dependency(reg: &Reg, path: &str) {
+    let r = ua_get(reg, path).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+    assert_eq!(r.header("x-openseat-error"), Some("artifact.quarantined"));
+    assert_eq!(r.header("x-package-type"), None);
+    // It learns no more than before.
+    let body = r.json();
+    assert!(body["detail"].is_null(), "{body}");
+}
+
 /// Ruling F785: what one quarantine holds is built inside the budget. A
-/// client that asks for the package raises its rebuild past it, and neither a
-/// further quarantine nor a plan run twice lowers it again. A hosted package
-/// is raised by its next ordinary plan.
+/// client that asks for a held binary raises its rebuild past it, as does the
+/// next ordinary plan, and neither a further quarantine nor a plan run twice
+/// lowers it again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quarantine_spends_no_more_than_the_budget() {
     for b in backends() {
@@ -546,11 +563,20 @@ async fn a_quarantine_spends_no_more_than_the_budget() {
             assert!(!seen.contains(&p.to_owned()), "{b:?}: {seen:?}");
         }
 
-        // Asked for.
-        ua_get(&reg, &ppm).await;
+        // Asked for, though its source was served the same day already: the
+        // answer is the same, and it is wanted once.
+        for _ in 0..3 {
+            refused_for_a_dependency(&reg, &ppm).await;
+        }
         wait_builds(&reg, 30, |j| band(j, "appr") == priority::BUILD_ON_DEMAND).await;
+        refused_for_a_dependency(&reg, &ppm).await;
+        quiet(&reg).await;
+        assert_eq!(held_demands(&reg).await.len(), 1, "{b:?}");
+        // An ordinary plan wants the other in its tier's band.
         planned_again(&reg, &hosted).await;
-        assert_eq!(band(&reg.jobs("build").await, "happ"), priority::BUILD);
+        let jobs = reg.jobs("build").await;
+        assert_eq!(band(&jobs, "appr"), priority::BUILD_ON_DEMAND, "{b:?}");
+        assert_eq!(band(&jobs, "happ"), priority::BUILD, "{b:?}");
         let st = reg.state();
         for (repo, d) in [("prox", dep), ("cran", hdep)] {
             let repo = common::supersede::repository(&reg, repo).await;
@@ -571,6 +597,108 @@ async fn a_quarantine_spends_no_more_than_the_budget() {
         drop(st);
         reg.stop().await;
         up.stop();
+    }
+}
+
+/// A refused download is demand for another build only where one would end the
+/// refusal: not for a binary or a source quarantined itself, not where the
+/// repository or the target gets no builds or the on-demand tier is off, not
+/// for a `HEAD`. Through a virtual it is its member's.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_hold_for_a_dependency_is_demand() {
+    for b in backends() {
+        let (mut reg, clock, text) = sched::start_text(b, &["4.5"], POLICY, "", None).await;
+        sched::hosted(&reg, "cran").await;
+        let r = reg
+            .post(
+                "/api/v1/orgs/default/repos",
+                json!({ "name": "all", "kind": "virtual", "repo_type": "cran",
+                        "visibility": "public", "config": { "members": ["cran"] } }),
+            )
+            .await;
+        assert!(r.status.is_success(), "{}", r.json());
+        let dep = publish(&reg, "cran", "depq", "1.0", "").await;
+        let source = publish(&reg, "cran", "appr", "1.0", "Imports: depq\n").await;
+        quiet(&reg).await;
+        build_on(&reg, image("4.5"), "4.5.1").await;
+        let binary = holder(&reg, "cran", "appr", &file("appr")).await.id;
+        let binary = binary.to_string();
+        // Known clean, so that it can be cleared.
+        word(&reg, &body(&reg, &live("appr")).await, "clean", json!([])).await;
+        moved(&reg, &dep, "quarantine", "quarantined").await;
+        let ppm = ppm_path("cran", "appr", "1.0");
+        let asked = async |reg: &Reg, why: &str| {
+            assert_eq!(ua_get(reg, &ppm).await.status, StatusCode::FORBIDDEN);
+            // Recorded in the background.
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert!(held_demands(reg).await.is_empty(), "{b:?}: {why}");
+        };
+
+        for (id, why) in [(&source, "its source"), (&binary, "the binary itself")] {
+            moved(&reg, id, "quarantine", "quarantined").await;
+            asked(&reg, why).await;
+            moved(&reg, id, "clear", "published").await;
+        }
+        sql(&reg, "UPDATE repositories SET state = 'read_only'").await;
+        asked(&reg, "a read-only repository").await;
+        sql(&reg, "UPDATE repositories SET state = 'active'").await;
+        let head = reg.http.head(format!("{}{ppm}", reg.base));
+        let head = reg.send(head.header("user-agent", sched::R45)).await;
+        assert_eq!(head.status, StatusCode::FORBIDDEN);
+        assert!(held_demands(&reg).await.is_empty(), "{b:?}: HEAD");
+        let name = format!("name = \"{TARGET}\"");
+        for (from, to, why) in [
+            (POLICY, r#"policy = ["hosted"]"#.to_owned(), "no such tier"),
+            (
+                &name,
+                format!("{name}\nenabled = false"),
+                "the target is off",
+            ),
+        ] {
+            let other = text.replace(from, &to);
+            assert_ne!(other, text);
+            reg = reg.restart_clocked(&other, clock.clone()).await;
+            asked(&reg, why).await;
+        }
+        let reg = reg.restart_clocked(&text, clock.clone()).await;
+        for path in [&ppm_path("all", "appr", "1.0"), &ppm, &ppm] {
+            refused_for_a_dependency(&reg, path).await;
+            let until = Instant::now() + Duration::from_secs(30);
+            while held_demands(&reg).await.is_empty() {
+                assert!(Instant::now() < until, "{b:?}: never recorded");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        quiet(&reg).await;
+        let e = held_demands(&reg).await;
+        assert_eq!(e.len(), 1, "{e:#?}");
+        let repo = common::supersede::repository(&reg, "cran").await;
+        assert_eq!(e[0]["repo_id"], repo.id.to_string());
+        assert_eq!(e[0]["payload"]["requested_repo"], "all");
+
+        // Found malicious: a build would not end it.
+        let bytes = holder(&reg, "cran", "appr", &file("appr")).await;
+        let bytes = digest_of(&reg, &bytes).await;
+        let mal = json!([{ "id": "MAL-1", "kind": "malware", "severity": "critical" }]);
+        let v = registry_lifecycle::NewVerdict {
+            digest: bytes,
+            adapter: "osv".into(),
+            adapter_version: "test".into(),
+            db_epoch: "later".into(),
+            status: "completed".into(),
+            verdict: "malicious".into(),
+            envelope: json!({ "findings": mal }),
+        };
+        reg.state()
+            .lifecycle()
+            .record_verdict(None, v)
+            .await
+            .unwrap();
+        clock.set(clock.now() + 2 * sched::DAY_MS);
+        assert_eq!(ua_get(&reg, &ppm).await.status, StatusCode::FORBIDDEN);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(held_demands(&reg).await.len(), 1, "{b:?}: malicious");
+        reg.stop().await;
     }
 }
 

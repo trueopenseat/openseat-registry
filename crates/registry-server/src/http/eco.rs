@@ -926,6 +926,12 @@ async fn choice_download(
             // upstream outage, a proxy hold): the source is still served.
             // A refusal (4xx: a quarantine) is final.
             Err(e) if status_of(&e).is_server_error() => {}
+            // Story 6.7: also where another build of the binary would end
+            // it, which is demand for that build.
+            Err(e) if held_by_dependency(&e) && !head && *view == View::Live => {
+                held_demand(state, r, m, p.filename, p.demand);
+                return Err(e);
+            }
             Err(e) => return Err(e),
         }
     }
@@ -977,6 +983,65 @@ async fn choice_download(
         }
     }
     Ok(resp)
+}
+
+/// Whether a refused download is a binary held for a quarantined dependency
+/// it was built with, not for its own bytes or its source.
+fn held_by_dependency(e: &Error) -> bool {
+    e.code == RegistryCode::ArtifactQuarantined
+        && e.detail
+            .as_ref()
+            .is_some_and(|d| d["reason"] == "dependency_quarantined")
+}
+
+/// Records the demand for another build of a held binary, as a fallback to
+/// the source records it for a missing one: once a day per key, in the
+/// background, within the same bounds. The key names the dependency, so a
+/// demand from before the hold is not taken for this one. Nothing where the
+/// on-demand tier builds nothing for the repository.
+fn held_demand(
+    state: &State,
+    r: &Repository,
+    m: &Matched,
+    filename: String,
+    mut demand: std::collections::BTreeMap<String, String>,
+) {
+    if demand.is_empty() {
+        return;
+    }
+    let Ok(permit) = DEMAND_PERMITS.try_acquire() else {
+        tracing::debug!(repo = %r.id, "binary demand not recorded: too many writes in flight");
+        return;
+    };
+    let (state, asked) = (state.clone(), r.clone());
+    let (package, version) = (m.param("package").to_owned(), m.param("version").to_owned());
+    tokio::spawn(async move {
+        let recorded = async {
+            let repos = &state.repos;
+            let held = repos
+                .held_by_dependency(&asked, &package, &version, &filename)
+                .await?;
+            let Some((repo, by)) = held else {
+                return Ok::<_, Error>(());
+            };
+            let cfg = state.builds.config();
+            if registry_build::demand_job_for(cfg, &repo, &package, &version, &demand, "").is_none()
+            {
+                return Ok(());
+            }
+            demand.insert("held_by".to_owned(), by.to_string());
+            let requested = (repo.id != asked.id && asked.visibility == Visibility::Public)
+                .then_some(asked.name.as_str());
+            repos
+                .record_binary_demand(&repo, &package, &version, &filename, &demand, requested)
+                .await?;
+            Ok(())
+        };
+        if let Err(e) = recorded.await {
+            tracing::warn!(repo = %asked.id, package, error = %e, "recording binary demand failed");
+        }
+        drop(permit);
+    });
 }
 
 fn choice_headers(resp: &mut Response, headers: &[(String, String)]) {

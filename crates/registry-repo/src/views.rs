@@ -42,7 +42,7 @@ use registry_store::{
     Blob, NewJob, Outbox, Repository, SnapshotDay, SnapshotImport, Store, StoreError, ViewDoc,
 };
 use registry_types::id::RowId;
-use registry_types::{Digest, Error, RegistryCode, RepoKind, Result};
+use registry_types::{DecisionState, Digest, Error, RegistryCode, RepoKind, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -969,6 +969,60 @@ impl<S: Store + Send + Sync> Repos<S> {
                 Err(no_file())
             }
         }
+    }
+
+    /// The repository (`repo`, or the member of a virtual that holds the
+    /// package) whose built binary `filename` a quarantined dependency
+    /// holds now, and that dependency: the one reason why a binary is
+    /// refused that another build of the same source ends (E06 story 6.7).
+    /// `None`: it is served, or refused for itself or its source.
+    pub async fn held_by_dependency(
+        &self,
+        repo: &Repository,
+        package: &str,
+        version: &str,
+        filename: &str,
+    ) -> Result<Option<(Repository, Digest)>> {
+        let package = self
+            .repo_type(repo)?
+            .normalise_name(package)
+            .map_err(|_| no_file())?;
+        let mut owner = Some(repo.clone());
+        if repo.kind == RepoKind::Virtual {
+            owner = None;
+            for m in self.members(repo).await? {
+                if self
+                    .live_holds(&m, &package, Upstream::Recorded, &mut false)
+                    .await?
+                {
+                    owner = Some(m.repo);
+                    break;
+                }
+            }
+        }
+        let Some(owner) = owner else {
+            return Ok(None);
+        };
+        let served =
+            |s: DecisionState| matches!(s, DecisionState::Published | DecisionState::Yanked);
+        let Some(d) = self
+            .store
+            .current_decision_for_file(owner.id, &package, version, filename)
+            .await?
+            .filter(|d| served(d.state))
+        else {
+            return Ok(None);
+        };
+        if !self
+            .store
+            .derived_source_state(d.id)
+            .await?
+            .is_some_and(served)
+        {
+            return Ok(None);
+        }
+        let by = self.store.derived_dependency_quarantined(d.id).await?;
+        Ok(by.map(|by| (owner, by)))
     }
 
     /// A sidecar of a file (`<file><suffix>`, PEP 658 `.metadata`): the

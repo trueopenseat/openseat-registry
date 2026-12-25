@@ -183,8 +183,7 @@
   A view dated before keeps the old one. Uploaded, proxied and imported files
   never change under their name. A rebuild of a binary that is served runs
   after every other build and inside `build.daily_cpu_hours`; one that a
-  quarantine starts runs in the backlog's band, inside it too, until a client
-  asks for the package. Until the rebuild is there, or where no other version
+  quarantine starts runs in the backlog's band, inside it too. Until the rebuild is there, or where no other version
   of the quarantined dependency exists, the held binary is refused (`403
   artifact.quarantined`), in the repository of the quarantine only. A rebuild that the policy
   refuses replaces nothing and is reported by one `binary.supersede_refused`
