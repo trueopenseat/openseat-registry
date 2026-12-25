@@ -25,6 +25,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The commit and what it merges into (its first parent).
+          fetch-depth: 2
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - name: Format
@@ -35,6 +38,11 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Dependency rule
         run: cargo xtask check-deps
+      # Story 6.7: a node's level is its migrations' highest number. The
+      # first parent is the branch a pull request merges into as it was when
+      # this ran, and main before the merge on main itself.
+      - name: Migration numbers only grow
+        run: cargo xtask migrations --base HEAD^1
       # Story 5.3 review F44: the vendored r-hub rules' commands (run as
       # root by clients) match their committed list and digest.
       - name: Vendored sysreqs rules
@@ -312,14 +320,23 @@ jobs:
         run: cargo test -p registry-server --features test-fixtures --test build_import --test import_queries --locked
       # Story 6.5 crit 1 and 4, control plane (E06 R10, R11): the eight
       # targets with the fake engine, results of another architecture, a
-      # target switched off and on, the per-target cap.
+      # target switched off and on, the per-target cap; and the real matrix's
+      # closure with the fake engine (its real builds: matrix-x86_64 and
+      # matrix-arm64).
       - name: R build matrix control plane (story 6.5) on Postgres ${{ matrix.postgres }}
-        run: cargo test -p registry-server --features test-fixtures --test build_matrix --locked
+        run: cargo test -p registry-server --features test-fixtures --test build_matrix --test build_matrix_podman --locked
       # Story 6.7 (E06 R2, R3; owner decision F244): a rebuild takes a built
       # binary's file name over; dated views, holds, yanks, verdicts and a
       # feed entry on the bytes it replaced.
       - name: R rebuilds supersede binaries (story 6.7) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test build_supersede --locked
+      # Story 6.7 (rulings F535-F539): the fleet floor: node records, raises
+      # against starts and looks (advisory locks: Postgres only), and a node
+      # that stops itself.
+      - name: Fleet floor (story 6.7) on Postgres ${{ matrix.postgres }}
+        run: |
+          cargo test -p registry-store --test fleet --locked
+          cargo test -p registry-server --features test-fixtures --test fleet --locked
       # Story 7.1 crit 1-6 (E07 R1-R5): the pypi type's Simple API, legacy
       # upload, proxy hold, virtuals and dated views, proxy timings.
       - name: PyPI repositories (story 7.1) on Postgres ${{ matrix.postgres }}
@@ -619,6 +636,145 @@ jobs:
       - name: Coverage report tooling
         timeout-minutes: 30
         run: cargo test -p registry-server --features test-fixtures --locked --test build_coverage -- --nocapture
+
+  # Story 6.5 crit 1 (E06 R10): a fixture closure of ten packages, five of
+  # them compiled and three needing system libraries, built from source on
+  # each x86_64 target with openseat-registry-runner in rootless podman,
+  # from images pinned by the digest of their own architecture, and listed
+  # at each canonical path. On SQLite: the fake-engine tests cover both
+  # backends. This is a fixture closure on hosted runners, not a
+  # reference build.
+  matrix-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      REGISTRY_TEST_CONTAINER_ENGINE: podman
+      REGISTRY_TEST_REQUIRE_PODMAN: "1"
+      # Used by nothing: the test looks for this password in the layers.
+      ftp_proxy: http://u:canary-secret@proxy.invalid
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: x86_64, not root, podman rootless
+        run: |
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" -ne 0
+          podman version
+          test "$(podman info --format '{{.Host.Security.Rootless}} {{.Host.Arch}}')" = "true amd64"
+      # The images the test pins (tests/common/build.rs matrix_image; a test
+      # holds the two lists equal), pulled once by digest, with retries.
+      - name: R images
+        run: |
+          for ref in \
+            docker.io/rstudio/r-base@sha256:74c91c8f736b02afbb7ed19a7fbd330d0efa75680ae84ecbb6388d09583e65ae \
+            docker.io/posit/r-base@sha256:7f5aeccf0aa9318416200cc66c0fb77f90e0a83b8c8f7a22c8aa8e09f0d7a9cc \
+            docker.io/posit/r-base@sha256:a9dc88962c5247d5e21309620dd6e747d427ceadcf799b1e24df67f09db024f8 \
+            docker.io/posit/r-base@sha256:b9698591cfaa2c4fee8117847b1c313a0984761f60f1a0681540105bc1051fcd
+          do
+            pulled=0
+            for wait in 0 30 60; do
+              sleep "$wait"
+              if podman pull --quiet "$ref"; then pulled=1; break; fi
+            done
+            if [ "$pulled" -ne 1 ]; then
+              echo "Docker Hub pull failed: infrastructure, not this change" >&2
+              exit 1
+            fi
+          done
+          df -h /
+      - name: The fixture closure on the x86_64 targets
+        timeout-minutes: 50
+        run: |
+          set -o pipefail
+          cargo test -p registry-server --features test-fixtures --locked --test build_matrix_podman -- --exact --nocapture crit1_the_closure_builds_on_the_x86_64_targets 2>&1 | tee "$RUNNER_TEMP/matrix.log"
+          grep -q '^test result: ok\. 1 passed;' "$RUNNER_TEMP/matrix.log" || { echo "not exactly one test passed" >&2; exit 1; }
+
+  # The same closure on the four arm64 targets, on a native arm64 host:
+  # nothing here registers qemu or passes --platform, and the runner
+  # refuses to start for a target of another architecture. It says nothing
+  # about an operator's own arm64 hosts (story 6.5, hitl). The runner's
+  # arm64 release archive is built and run here, and release.yml takes it
+  # from this job: no arm64 binary is released that has not run natively.
+  matrix-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      REGISTRY_TEST_CONTAINER_ENGINE: podman
+      REGISTRY_TEST_REQUIRE_PODMAN: "1"
+      # Used by nothing: the test looks for this password in the layers.
+      ftp_proxy: http://u:canary-secret@proxy.invalid
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native arm64
+        run: test "$(uname -m)" = aarch64
+      - name: Toolchain (rust-toolchain.toml) and the static target
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-unknown-linux-musl
+      # Ubuntu 24.04's podman, as the image of runner-podman has it.
+      - name: Tools, not root, podman rootless on arm64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools file
+          command -v podman >/dev/null || sudo apt-get install -y podman uidmap
+          test "$(id -u)" -ne 0
+          podman version
+          test "$(podman info --format '{{.Host.Security.Rootless}} {{.Host.Arch}}')" = "true arm64"
+      # The images the test pins (tests/common/build.rs matrix_image; a test
+      # holds the two lists equal), pulled once by digest, with retries.
+      - name: R images
+        run: |
+          for ref in \
+            docker.io/posit/r-base@sha256:69e623bddb1bf2f372aeb4a276359d5fe1b9d90d15f47101ae2cd96104c2f4ac \
+            docker.io/posit/r-base@sha256:c2076e79fafdacd6acd1b33888efe43186053355f016df04d5a99ad99bb51b61 \
+            docker.io/posit/r-base@sha256:4e619416fdb0d0ac1e1ef0ea5129b8db7f5d87feff7c934e6a4aa14ebefe97e4 \
+            docker.io/posit/r-base@sha256:07c1354818d614bf68c7303875a0363c5bff9dc3783f4591b90ee1e770167531
+          do
+            pulled=0
+            for wait in 0 30 60; do
+              sleep "$wait"
+              if podman pull --quiet "$ref"; then pulled=1; break; fi
+            done
+            if [ "$pulled" -ne 1 ]; then
+              echo "Docker Hub pull failed: infrastructure, not this change" >&2
+              exit 1
+            fi
+          done
+          df -h /
+      - name: The fixture closure on the arm64 targets
+        timeout-minutes: 50
+        run: |
+          set -o pipefail
+          cargo test -p registry-server --features test-fixtures --locked --test build_matrix_podman -- --exact --nocapture crit1_the_closure_builds_on_the_arm64_targets 2>&1 | tee "$RUNNER_TEMP/matrix.log"
+          grep -q '^test result: ok\. 1 passed;' "$RUNNER_TEMP/matrix.log" || { echo "not exactly one test passed" >&2; exit 1; }
+      # `check` reads the engine and the configuration: it starts for an
+      # arm64 target here and refuses an x86_64 one.
+      - name: The arm64 runner archive runs here
+        run: |
+          set -o pipefail
+          scripts/build-runner-archive.sh --out "$RUNNER_TEMP/runner-dist"
+          tar -xzf "$RUNNER_TEMP"/runner-dist/openseat-registry-runner-*-aarch64-unknown-linux-musl.tar.gz -C "$RUNNER_TEMP"
+          bin="$(ls -d "$RUNNER_TEMP"/openseat-registry-runner-*/)openseat-registry-runner"
+          file -b "$bin"
+          "$bin" --version
+          config() { # config <target>: the image is only named, not pulled
+            printf 'registry = "http://127.0.0.1:1"\nwork_dir = "%s/work"\n[[targets]]\nname = "%s"\n[targets.images]\n"4.5" = "registry.invalid/r@sha256:%064d"\n' "$RUNNER_TEMP" "$1" 0
+          }
+          export OPENSEAT_RUNNER_TOKEN=unused
+          config rhel-9-arm64 >"$RUNNER_TEMP/arm64.toml"
+          config rhel-9-x86_64 >"$RUNNER_TEMP/x86_64.toml"
+          "$bin" check --config "$RUNNER_TEMP/arm64.toml" | tee "$RUNNER_TEMP/check.txt"
+          grep -q '^engine: podman .*, rootless, linux/arm64$' "$RUNNER_TEMP/check.txt"
+          if "$bin" check --config "$RUNNER_TEMP/x86_64.toml" 2>"$RUNNER_TEMP/refused.txt"; then
+            echo "the runner accepted an x86_64 target on arm64" >&2; exit 1
+          fi
+          grep -F 'is built on linux/amd64, but this host is linux/arm64' "$RUNNER_TEMP/refused.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runner-archive-arm64
+          path: ${{ runner.temp }}/runner-dist/*.tar.gz
+          if-no-files-found: error
 
   # Story 4.3 (E04 R5, R6, R8; spine Pre-ship verification gates,
   # "Extension golden-file kit (N and N−1)"): the kit over the Starlark
