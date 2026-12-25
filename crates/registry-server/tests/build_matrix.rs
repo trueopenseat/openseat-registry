@@ -49,7 +49,7 @@ use registry_worker_kit::{
 };
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1399,35 +1399,40 @@ async fn a_scope_run_is_bounded_by_the_builds_it_queues() {
         let (reg, _, text) = sched::start_config(b, none, None).await;
         hosted(&reg, "internal-r").await;
         // Each source with the packages its plan queues builds of: one over
-        // the bound alone, three that reach it together, the packages they
-        // share, and a chain.
+        // the bound alone, the packages it needs, a chain, and in the last
+        // page, which is short, three that reach the bound together.
         let leaves: Vec<String> = (0..25).map(|i| format!("leaf{i:02}")).collect();
+        let mut order: Vec<(String, Vec<String>)> = vec![("wide".into(), leaves.clone())];
+        order.extend(leaves.iter().map(|l| (l.clone(), Vec::new())));
+        order.extend((0..10).map(|i| {
+            let before = (i > 0).then(|| format!("chain{}", i - 1));
+            (format!("chain{i}"), before.into_iter().collect())
+        }));
+        for (i, part) in [&leaves[..9], &leaves[9..18], &leaves[18..]]
+            .into_iter()
+            .enumerate()
+        {
+            order.push((format!("part{i}"), part.to_vec()));
+        }
+        order.push(("tail".into(), Vec::new()));
+        let mut closures: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut sources: Vec<(String, BTreeSet<String>)> = Vec::new();
-        for (name, deps) in [
-            ("wide", &leaves[..]),
-            ("part0", &leaves[..9]),
-            ("part1", &leaves[9..18]),
-            ("part2", &leaves[18..]),
-        ] {
-            let imports = format!("Imports: {}\n", deps.join(", "));
-            let id = publish(&reg, "internal-r", name, "1.0", &imports).await;
-            let closure = deps.iter().cloned().chain([name.to_owned()]).collect();
-            sources.push((id, closure));
-        }
-        for l in &leaves {
-            let id = publish(&reg, "internal-r", l, "1.0", "").await;
-            sources.push((id, [l.clone()].into()));
-        }
-        let mut chain = BTreeSet::new();
-        for i in 0..10 {
-            let imports = match i {
-                0 => String::new(),
-                _ => format!("Imports: chain{}\n", i - 1),
+        for (name, deps) in &order {
+            let imports = match deps.join(", ") {
+                d if d.is_empty() => d,
+                d => format!("Imports: {d}\n"),
             };
-            let name = format!("chain{i}");
-            let id = publish(&reg, "internal-r", &name, "1.0", &imports).await;
-            chain.insert(name);
-            sources.push((id, chain.clone()));
+            let id = publish(&reg, "internal-r", name, "1.0", &imports).await;
+            let mut closure: BTreeSet<String> = deps.iter().cloned().collect();
+            closure.extend(
+                deps.iter()
+                    .filter_map(|d| closures.get(d))
+                    .flatten()
+                    .cloned(),
+            );
+            closure.insert(name.clone());
+            closures.insert(name.clone(), closure.clone());
+            sources.push((id, closure));
         }
         sources.sort();
         let builds = |run: &[(String, BTreeSet<String>)]| {
@@ -1436,10 +1441,10 @@ async fn a_scope_run_is_bounded_by_the_builds_it_queues() {
         };
 
         let reg = reg.restart(&text.replace(none, &matrix("", &all))).await;
-        // 39 sources, ten a run, and two runs cut short by the bound.
-        pass_done(&reg, 8, 6).await;
+        // 40 sources, ten a run at most, and three runs cut short.
+        pass_done(&reg, 8, 7).await;
         let jobs = reg.jobs("build").await;
-        assert_eq!(jobs.len(), 39 * 8, "every source on every target");
+        assert_eq!(jobs.len(), 40 * 8, "every source on every target");
 
         // The same pass again, run by run.
         let state = reg.state();
@@ -1470,19 +1475,22 @@ async fn a_scope_run_is_bounded_by_the_builds_it_queues() {
             let run = &sources[at..end];
             let queued = count("build");
             assert_eq!(queued, builds(run), "none skipped, a shared one once");
-            let before = builds(&run[..run.len() - 1]);
+            let asked = |run: &[(String, BTreeSet<String>)]| {
+                run.iter().map(|(_, c)| c.len()).sum::<usize>() * SUPPORTED.len()
+            };
+            let before = asked(&run[..run.len() - 1]);
             assert!(
                 before < SCOPE_RUN_BUILDS,
                 "{queued} builds, {before} before the last source"
             );
             assert!(run.len() <= 10);
             alone |= run.len() == 1 && queued >= SCOPE_RUN_BUILDS;
-            inside |= run.len() > 1 && run.len() < 10 && !pass.complete;
+            inside |= run.len() > 1 && at >= sources.len() - 9 && !pass.complete;
             at = end;
         }
         assert_eq!(at, sources.len());
         assert!(alone, "the source over the bound was a run of its own");
-        assert!(inside, "a run stopped inside its page");
+        assert!(inside, "a run stopped inside the last, short page");
         drop(state);
         reg.stop().await;
     }
