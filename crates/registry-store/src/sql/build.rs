@@ -6,8 +6,8 @@ use super::{SqlStore, get, json_opt, map_error, parsed, parsed_opt, word, write_
 use crate::model::{
     BIOCONDUCTOR_KEY, BIOCONDUCTOR_SCOPE, BUILD_BLOCKED_BY, BUILD_OUT_OF_SCOPE, Blob,
     BuildAttemptCount, BuildDep, BuildKey, BuildRequest, BuildScope, BuildState, BuildSubject,
-    BuildTriage, BuildWrite, Fence, Outbox, PARKED, PlannedSources, PublishedBinary, SOURCE_DIRS,
-    ScopeEntered,
+    BuildTriage, BuildWrite, Fence, MissingSource, Outbox, PARKED, PlannedSources, PublishedBinary,
+    SOURCE_DIRS, ScopeEntered,
 };
 use crate::repo::{BuildRepo, StoreError, StoreResult};
 use registry_types::event::{kind, priority};
@@ -273,6 +273,16 @@ async fn record_scope(
     Ok(!shrank)
 }
 
+/// SQL: the names a source of a `membership` row's package and version may
+/// have, in any tree.
+fn source_names() -> String {
+    let names: Vec<String> = SOURCE_DIRS
+        .iter()
+        .map(|d| format!("'{d}' || package || '_' || version || '.tar.gz'"))
+        .collect();
+    names.join(", ")
+}
+
 /// Whether `repo` holds an open, non-yanked source file of `package` (in
 /// a Bioconductor release, in any tree).
 async fn holds_source(
@@ -280,15 +290,11 @@ async fn holds_source(
     repo: RepoId,
     package: &str,
 ) -> StoreResult<bool> {
-    let names: Vec<String> = SOURCE_DIRS
-        .iter()
-        .map(|d| format!("'{d}' || package || '_' || version || '.tar.gz'"))
-        .collect();
     let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM membership
          WHERE repo_id = $1 AND package = $2 AND removed_seq IS NULL AND yanked = 0
             AND filename IN ({})",
-        names.join(", ")
+        source_names()
     )))
     .bind(repo.to_string())
     .bind(package.to_owned())
@@ -1003,6 +1009,39 @@ impl BuildRepo for SqlStore {
         .await
         .map_err(map_error)?;
         rows.iter().map(|r| parsed(r, "decision_id")).collect()
+    }
+
+    async fn missing_sources(
+        &self,
+        repo: RepoId,
+        decision: Option<DecisionId>,
+    ) -> StoreResult<Vec<MissingSource>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT d.package, d.version, w.package AS missing
+             FROM build_watches w JOIN decisions d ON d.id = w.decision_id
+             WHERE w.repo_id = $1 AND ($2 = '' OR w.decision_id = $2)
+                AND d.current = 1 AND d.state = 'published'
+                AND w.package NOT IN (
+                    SELECT package FROM membership
+                    WHERE repo_id = $1 AND removed_seq IS NULL AND yanked = 0
+                        AND filename IN ({}))
+             ORDER BY d.package, d.version, w.package",
+            source_names()
+        )))
+        .bind(repo.to_string())
+        .bind(decision.map(|d| d.to_string()).unwrap_or_default())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|r| {
+                Ok(MissingSource {
+                    package: get(r, "package")?,
+                    version: get(r, "version")?,
+                    missing: get(r, "missing")?,
+                })
+            })
+            .collect()
     }
 
     async fn start_build_attempt(

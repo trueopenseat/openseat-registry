@@ -2038,7 +2038,7 @@ pub async fn release_sources_are_planned_and_found<S: Store>(s: &S) {
         (
             &hosted,
             "built",
-            "bioc/ubuntu-24.04-x86_64/4.5/built_1.0.tar.gz",
+            "bioc/ubuntu-24.04-x86_64+4.5+built_1.0.tar.gz",
         ),
     ]
     .into_iter()
@@ -2083,6 +2083,31 @@ pub async fn release_sources_are_planned_and_found<S: Store>(s: &S) {
         let watched = s.build_watches(hosted.id, package).await.unwrap();
         assert_eq!(watched.is_empty(), held, "{package}");
     }
+    // What a source waits for: names the repository holds no source of.
+    let waits = async |repo: &registry_types::id::RepoId, d| {
+        let got = s.missing_sources(*repo, d).await.unwrap();
+        got.into_iter()
+            .map(|w| (w.package, w.version, w.missing))
+            .collect::<Vec<_>>()
+    };
+    let missing = [("soft".to_owned(), "1.0".to_owned(), "built".to_owned())];
+    assert_eq!(waits(&hosted.id, None).await, missing);
+    assert_eq!(waits(&hosted.id, Some(watcher)).await, missing);
+    assert_eq!(waits(&hosted.id, Some(ids["ann"])).await, []);
+    assert_eq!(waits(&proxy.id, None).await, []);
+    let mut ob = Outbox::new();
+    ob.build(BuildWrite::Watch {
+        repo: hosted.id,
+        package: "ann".into(),
+        decision: watcher,
+        missing: false,
+    });
+    s.write_outbox(ob, T0 + 2).await.unwrap();
+    assert_eq!(
+        waits(&hosted.id, None).await,
+        missing,
+        "a dependency it holds is watched, not missing"
+    );
 
     let request = |version: &str| {
         BuildWrite::Request(BuildRequest {

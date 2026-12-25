@@ -186,6 +186,8 @@ mod tests {
         };
         let mut off = cfg.clone();
         off.bioconductor = false;
+        let mut cfg = cfg;
+        cfg.bioconductor = true;
         assert!(bioc(&cfg) && cfg.builds_for(Family::Bioconductor));
         assert!(!bioc(&off) && !off.builds_for(Family::Bioconductor));
         assert!(off.builds() && off.builds_for(Family::Cran));
@@ -193,7 +195,7 @@ mod tests {
         assert_eq!(cfg.scope_text(), [BIOCONDUCTOR_SCOPE, &cap]);
         assert_eq!(off.scope_text(), [cap]);
         let none = BuildConfig::default();
-        assert!(none.bioconductor, "on by default");
+        assert!(!none.bioconductor, "off by default");
         assert!(none.scope_text().is_empty(), "nothing is built");
     }
 }

@@ -20,13 +20,14 @@ mod common;
 use common::bioc_upstream::BiocUpstream;
 use common::sched::{self, of, one, parked, publish_bytes, quiet, wait_builds};
 use common::{Reg, Resp, backends, build};
-use registry_build::{Builds, Family};
+use registry_build::Family;
 use registry_eco_r::fixture::{binary_package, source_package};
 use registry_runner::Runner;
 use registry_runner::config::RunnerConfig;
 use registry_runner::fake::FakeEngine;
-use registry_store::{JobRepo, LifecycleRepo};
+use registry_store::JobRepo;
 use registry_types::event::priority;
+use registry_worker_kit::build::BuildPayload;
 use registry_worker_kit::{
     HttpLeaseClient, JobOutcome, JobResult, LeaseClient, LeaseRequest, LeasedJob,
 };
@@ -38,6 +39,8 @@ use std::time::Duration;
 const NOBLE: &str = build::TARGET;
 const JAMMY: &str = "ubuntu-22.04-x86_64";
 const POOL: &str = build::POOL;
+/// Off by default.
+const ON: &str = "bioconductor = true";
 
 /// A made-up image of `target` for R `minor`.
 fn image(target: &str, minor: &str) -> String {
@@ -253,7 +256,7 @@ fn keyed<'a>(jobs: &'a [Value], package: &str, end: &str) -> Vec<&'a Value> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_releases_binaries_are_its_own() {
     for b in backends() {
-        let (reg, clock, _) = sched::start_config(b, &targets(""), None).await;
+        let (reg, clock, _) = sched::start_config(b, &targets(ON), None).await;
         hosted(&reg, "bioc-old", "3.21", "4.5").await;
         hosted(&reg, "bioc-new", "3.22", "4.5").await;
         sched::hosted(&reg, "internal-r").await;
@@ -379,7 +382,7 @@ async fn a_releases_binaries_are_its_own() {
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_software_tree_of_a_complete_closure_is_built() {
     for b in backends() {
-        let (reg, _, _) = sched::start_config(b, &targets(""), None).await;
+        let (reg, _, _) = sched::start_config(b, &targets(ON), None).await;
         hosted(&reg, "bioc", "3.22", "4.5").await;
         hosted(&reg, "bioc-r44", "3.20", "4.4").await;
         for tree in ["data/annotation", "data/experiment", "workflows", "books"] {
@@ -388,7 +391,7 @@ async fn only_the_software_tree_of_a_complete_closure_is_built() {
             put(&reg, "bioc", ("3.22", tree), &name, "1.0", bytes).await;
         }
         soft(&reg, "bioc-r44", "3.20", "older", "1.0", "").await;
-        soft(
+        let leaves = soft(
             &reg,
             "bioc",
             "3.22",
@@ -399,6 +402,11 @@ async fn only_the_software_tree_of_a_complete_closure_is_built() {
         .await;
         quiet(&reg).await;
         assert!(reg.jobs("build").await.is_empty(), "nothing to build");
+        // An admin sees why (review I2).
+        assert_eq!(
+            reg.decision(&leaves).await["not_built"],
+            json!({ "reason": "dependency_not_in_repository", "missing": ["R6"] })
+        );
 
         soft(
             &reg,
@@ -420,6 +428,7 @@ async fn only_the_software_tree_of_a_complete_closure_is_built() {
         put(&reg, "bioc", ("3.22", "workflows"), "R6", "1.0", r6).await;
         let jobs = wait_builds(&reg, 60, |j| of(j, "leaves").len() == 2).await;
         assert_eq!(jobs.len(), 4);
+        assert!(reg.decision(&leaves).await["not_built"].is_null());
         let fake = FakeEngine::new();
         let (r, _work) = runner(&reg, &fake).await;
         run(&r, 4).await;
@@ -440,94 +449,98 @@ async fn only_the_software_tree_of_a_complete_closure_is_built() {
     }
 }
 
-/// Scope section 6.5 rule 3: what a proxied release holds is built on
-/// demand, its dependencies fetched from the release; at most so many a
-/// day, the rest after midnight.
+/// Scope section 6.5 rule 3 and decision F643: what a proxied release holds
+/// is built on demand, its dependencies fetched from the release, in the
+/// backlog's band (inside the daily CPU budget). Once the repository has its
+/// 10,000 requests of the day the rest is planned after midnight, by
+/// target. A package that needs one the release does not hold spends none.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_proxied_release_is_built_on_demand_and_bounded() {
     for b in backends() {
         let up = BiocUpstream::start().await;
         up.add_package("3.22", "bioc", "appBio", "1.0", "Imports: depBio\n");
         up.add_package("3.22", "bioc", "depBio", "1.0", "");
+        up.add_package("3.22", "bioc", "needsCran", "1.0", "Imports: R6\n");
         up.add_package("3.22", "bioc", "another", "1.0", "");
-        let (reg, _, _) = sched::start_config(b, &targets(""), None).await;
+        let day = registry_types::time::parse_utc_date("2030-03-01").unwrap();
+        let at = day + 22 * 3_600_000;
+        let (reg, clock, _) = sched::start_config(b, &targets(ON), Some(at)).await;
         let config = json!({ "params": params("3.22", "4.5"),
             "upstream": { "url": up.release_url("3.22") } });
         create(&reg, "mirror", "proxy", "bioconductor", config).await;
         let src =
             |p: &str| format!("/default/mirror/packages/3.22/bioc/src/contrib/{p}_1.0.tar.gz");
+        let requests = async |reg: &Reg, package: &str| {
+            let rows = common::text_rows(reg, "build_requests", &["package"]).await;
+            rows.iter()
+                .filter(|r| r["package"].as_deref() == Some(package))
+                .count()
+        };
         reg.wait_text(&src("appBio"), |_| true).await;
-        let jobs = wait_builds(&reg, 60, |j| j.len() == 4).await;
-        for p in ["appBio", "depBio"] {
-            for j in of(&jobs, p) {
-                assert_eq!(j["priority"], priority::BUILD_ON_DEMAND, "{p}");
-            }
+        wait_builds(&reg, 60, |j| j.len() == 4).await;
+        reg.wait_text(&src("needsCran"), |_| true).await;
+        quiet(&reg).await;
+        let jobs = reg.jobs("build").await;
+        assert_eq!(jobs.len(), 4, "nothing for needsCran");
+        for j in &jobs {
+            assert_eq!(j["priority"], priority::BUILD_BACKLOG, "{j}");
         }
-        quiet(&reg).await;
+        for (package, n) in [("appBio", 2), ("depBio", 2), ("needsCran", 0)] {
+            assert_eq!(requests(&reg, package).await, n, "{package}");
+        }
 
-        // A node that has had its two requests of the day (one package on
-        // two targets), planning a source published now.
+        // One request of the day is left, for a package on two targets.
         let state = reg.state();
-        let mut cfg = state.builds.config().clone();
-        cfg.proxy_requests_per_day = 4;
-        let clock = state.clock.clone();
-        let spent = Builds::new(state.store.clone(), state.repos.clone(), cfg, clock);
-        reg.wait_text(&src("another"), |_| true).await;
-        quiet(&reg).await;
-        let requests = common::text_rows(&reg, "build_requests", &["package"]).await;
-        assert_eq!(requests.len(), 6);
-        let d = {
-            let r = reg
-                .admin_get("/api/v1/orgs/default/repos/mirror/files?package=another")
-                .await;
-            r.json()["items"][0]["id"].as_str().unwrap().to_owned()
+        let repo = {
+            let r = reg.admin_get("/api/v1/orgs/default/repos/mirror").await;
+            r.json()["id"].as_str().unwrap().to_owned()
         };
         let mut conn = common::writable_db(&reg).await;
-        sqlx::query("DELETE FROM build_requests WHERE package = 'another'")
-            .execute(&mut conn)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO build_requests
+                 (repo_id, package, version, target, r_minor, tier, created_at, updated_at)
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9995)
+             SELECT $1, 'x' || i, '1.0', 'rhel-9-arm64', '4.5', 'on_demand', $2, $2 FROM n",
+        )
+        .bind(repo)
+        .bind(at)
+        .execute(&mut conn)
+        .await
+        .unwrap();
         sqlx::Connection::close(conn).await.unwrap();
+        reg.wait_text(&src("another"), |_| true).await;
+        let jobs = wait_builds(&reg, 60, |j| of(j, "another").len() == 1).await;
+        assert_eq!(jobs.len(), 5);
+        // One plan is left, which waits (so `quiet` never holds here).
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        let later = loop {
+            let mut plans = reg.jobs("build.plan").await;
+            plans.retain(|j| j["state"] != "done");
+            if plans.len() == 1 && plans[0]["state"] == "queued" {
+                break plans;
+            }
+            assert!(std::time::Instant::now() < end, "{plans:#?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(requests(&reg, "another").await, 1);
+        assert_eq!(of(&reg.jobs("build").await, "another").len(), 1);
         let job = state
             .store
-            .job_by_key("build.plan", &format!("build.plan:{d}"))
+            .job_by_key("build.plan", key(&later[0]))
             .await
             .unwrap()
             .unwrap();
-        let ob = spent.plan(&job).await.unwrap();
+        assert_eq!(job.not_before, day + 86_400_000, "midnight");
+
+        clock.set(day + 86_400_000 + 60_000);
+        wait_builds(&reg, 60, |j| of(j, "another").len() == 2).await;
+        quiet(&reg).await;
+        assert_eq!(requests(&reg, "another").await, 2);
         assert!(
-            ob.jobs.iter().all(|j| j.kind == "build.plan"),
-            "{:?}",
-            ob.jobs
-        );
-        let later = ob.jobs.iter().find(|j| j.not_before.is_some()).unwrap();
-        let now = state.clock.now();
-        let wait = later.not_before.unwrap() - now;
-        assert!(wait > 0 && wait <= 86_400_000, "{wait}");
-        assert_eq!(later.not_before.unwrap() % 86_400_000, 0, "midnight");
-        assert!(
-            !ob.builds
+            reg.jobs("build.plan")
+                .await
                 .iter()
-                .any(|w| matches!(w, registry_store::BuildWrite::Request(_)))
-        );
-        state.store.write_outbox(ob, now).await.unwrap();
-        // One below the bound it is planned; its requests are written once.
-        let mut cfg = spent.config().clone();
-        cfg.proxy_requests_per_day = 5;
-        let free = Builds::new(
-            state.store.clone(),
-            state.repos.clone(),
-            cfg,
-            state.clock.clone(),
-        );
-        let ob = free.plan(&job).await.unwrap();
-        assert_eq!(ob.jobs.iter().filter(|j| j.kind == "build").count(), 2);
-        state.store.write_outbox(ob, now).await.unwrap();
-        let ob = spent.plan(&job).await.unwrap();
-        assert_eq!(
-            ob.jobs.iter().filter(|j| j.kind == "build").count(),
-            2,
-            "it had its requests"
+                .all(|j| j["state"] != "queued")
         );
         drop(state);
         reg.stop().await;
@@ -559,8 +572,8 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
             ranking.display(),
             packages.display()
         );
-        let on = targets(&coverage);
-        let off = targets(&format!("bioconductor = false\n{coverage}"));
+        let on = targets(&format!("{ON}\n{coverage}"));
+        let off = targets(&coverage);
         let (reg, _, text) = sched::start_config(b, &on, None).await;
         let text_off = text.replace(&on, &off);
         assert_ne!(text, text_off);
@@ -581,6 +594,10 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
             t.into_iter().find(|t| t["target"] == NOBLE).unwrap()
         };
         listed(&reg, &cran_bin("internal-r", NOBLE), "shared", "1.0").await;
+        let releases = async |reg: &Reg| {
+            let report = reg.state().builds.coverage().await.unwrap().unwrap();
+            report.to_json()["bioconductor"].clone()
+        };
         let before = row(&reg).await;
         assert!(before["r_minors"][0].is_object(), "{before}");
 
@@ -603,10 +620,39 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
         let by_hand = build::worker_token(&reg, "by-hand").await;
         let running = lease(&reg, &by_hand, NOBLE).await;
         assert_eq!(running.payload["source"]["package"], "running");
+        // The stored payload of a release's build is not one to a node of
+        // a version before 6.5, so it takes no result of it and publishes
+        // none; a runner gets a whole one, as a `cran` build stores it.
+        let whole = |p: &Value| serde_json::from_value::<BuildPayload>(p.clone()).is_ok();
+        assert!(whole(&running.payload));
+        assert_eq!(running.payload["cache_key"], running.idempotency_key);
+        let jobs = reg.jobs("build").await;
+        assert!(jobs.iter().any(|j| key(j).ends_with(":-")));
+        for j in &jobs {
+            assert_eq!(whole(&j["payload"]), key(j).ends_with(":-"), "{j}");
+        }
         soft(&reg, "bioc", "3.22", "waiting", "1.0", "").await;
+        for p in ["needsOne", "needsTwo"] {
+            soft(&reg, "bioc", "3.22", p, "1.0", "Imports: R6\n").await;
+        }
         sched::publish(&reg, "internal-r", "waits", "1.0", "").await;
         wait_builds(&reg, 60, |j| j.len() == 14).await;
         quiet(&reg).await;
+        // What waits for a package the release does not hold, counted.
+        let report = releases(&reg).await;
+        assert_eq!(report["built"], true);
+        let named = |r: &str| {
+            let all = report["releases"].as_array().unwrap();
+            all.iter().find(|x| x["repository"] == r).unwrap().clone()
+        };
+        assert_eq!(report["releases"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            named("default/bioc"),
+            json!({ "repository": "default/bioc", "release": "3.22",
+                "not_built": { "reason": "dependency_not_in_repository", "packages": 2 },
+                "missing_packages": 1, "missing": [{ "package": "R6", "needed_by": 2 }] })
+        );
+        assert_eq!(named("default/mirror")["not_built"]["packages"], 0);
 
         let reg = reg.restart(&text_off).await;
         renew(&reg, &by_hand, &running);
@@ -657,7 +703,25 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
         let gone = row(&reg).await;
         assert_eq!(gone["r_minors"], before["r_minors"]);
         assert_eq!(failed(&gone), 0, "not counted while off");
+        assert_eq!(
+            releases(&reg).await,
+            json!({ "built": false, "releases": [] })
+        );
         assert_eq!(reg.state().builds.failures(None).await.unwrap().len(), 2);
+
+        // A node of a version before 6.5 rendered a package: without its
+        // binaries. The pass lists them again.
+        let mut conn = common::writable_db(&reg).await;
+        let gone =
+            sqlx::query("DELETE FROM index_docs WHERE doc_key LIKE 'bioc/bin/linux/%/PACKAGES%'")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        assert!(gone.rows_affected() > 0);
+        sqlx::Connection::close(conn).await.unwrap();
+        let dir = bin("bioc", "3.22", NOBLE);
+        let r = reg.get(&format!("{dir}/PACKAGES")).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
 
         let done = of(&jobs, "missing")
             .into_iter()
@@ -680,6 +744,10 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
         let jobs = reg.jobs("build").await;
         let now: Vec<Value> = of(&jobs, "missing").into_iter().cloned().collect();
         assert_eq!(now, done, "what is built is not built again");
+        for p in ["missing", "running", "shared"] {
+            let version = if p == "shared" { "2.0" } else { "1.0" };
+            listed(&reg, &dir, p, version).await;
+        }
         assert!(reg.state().builds.config().builds_for(Family::Bioconductor));
         assert_eq!(failed(&row(&reg).await), 1);
         reg.stop().await;
@@ -695,7 +763,7 @@ async fn a_release_package_is_built_and_served() {
     let engine = build::TestEngine::from_env();
     let m = build::single_minor();
     for b in backends() {
-        let (reg, _, _) = sched::start_config(b, &build::build_section(&[m], ""), None).await;
+        let (reg, _, _) = sched::start_config(b, &build::build_section(&[m], ON), None).await;
         hosted(&reg, "bioc", "3.22", m).await;
         soft(&reg, "bioc", "3.22", "depBio", "1.0", "").await;
         soft(&reg, "bioc", "3.22", "appBio", "1.0", "Imports: depBio\n").await;

@@ -479,6 +479,16 @@ pub const SOURCE_DIRS: &[&str] = &[
     "books/",
 ];
 
+/// A published source that waits for a package its repository holds no
+/// source of (story 6.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingSource {
+    pub package: String,
+    pub version: String,
+    /// The missing package.
+    pub missing: String,
+}
+
 /// Which sources a `build.scope` pass plans
 /// ([`crate::BuildRepo::plannable_sources`]): of the active repositories
 /// of a type, the files under `dir`.

@@ -755,7 +755,14 @@ target off, restart, and on again to plan everything once more.
 
 A package published in a Bioconductor release repository (repository type
 `bioconductor`) gets binaries on each enabled target, listed in that
-repository only, when its dependencies are in that repository.
+repository only, when its dependencies are in that repository. This is off
+by default. Switch it on once every node runs this version ("Upgrading"
+below):
+
+```toml
+[build]
+bioconductor = true
+```
 
 - **Which packages.** The software tree (`bioc`) only. The packages of the
   other trees (`data/annotation`, `data/experiment`, `workflows`, `books`)
@@ -771,10 +778,10 @@ repository only, when its dependencies are in that repository.
   image for that minor builds nothing for the release.
 - **Hosted repositories** are built at the hosted tier. **Proxies** are built
   on demand: each software package the proxy publishes counts as a request
-  for each target, while `on_demand` is in `[build] policy`. A proxy makes at
-  most 10,000 such requests a UTC day; packages past that are planned after
-  midnight. Like every on-demand build, they do not stop at
-  `daily_cpu_hours`; only `max_concurrent` holds them back. Switch
+  for each target, while `on_demand` is in `[build] policy`. Once a proxy has
+  made 10,000 such requests in a UTC day, its further packages are planned
+  after midnight. Like every on-demand build, they do not stop at
+  `daily_cpu_hours`; only `max_concurrent` holds them back. Leave
   Bioconductor off if you proxy a release and do not want that.
 - **Where they are.** Under
   `/<org>/<repo>/packages/<release>/bioc/bin/linux/<target>/<r-minor>/src/contrib/`,
@@ -790,23 +797,28 @@ repository only, when its dependencies are in that repository.
 - **No uploads.** An uploaded binary is refused (`cran.binary_as_source`),
   and binary import does not read Bioconductor.
 
-`[build] bioconductor = false` switches these builds off and leaves CRAN's
-alone. Waiting builds are cancelled, a running one finishes and is
-published, and every binary stays listed and served, as for a target.
-Switching it on again plans every published package again. The coverage
-report never counts these binaries; its failure counts include their
-failures while they are switched on.
+Switching it on plans every package that the Bioconductor repositories
+already hold, in the backlog (priority 63).
 
-It is on by default. On the first start of this version, an installation with
-a build target plans the packages its Bioconductor repositories already
-hold, in the backlog (priority 63).
+Switching it off again leaves CRAN's builds alone. Waiting builds are
+cancelled, a running one finishes and is published, and every binary stays
+listed and served, as for a target.
 
-Upgrade every node, and leave no older one running, before relying on these
-builds. An older node does not know them: it cancels the ones whose results
-or inputs it is asked for, and it could publish a release's binary into a
-`cran` repository that holds the same source file and dependencies. Set
-`bioconductor = false` on the upgraded nodes until the last one is done, then
-switch it on.
+**Coverage report.** It counts CRAN packages only, so it never counts these
+binaries as covered or missing. While the switch is off, its failure counts
+leave out the failed builds of releases, and it does not say that they
+exist; the list of failures (`GET /api/v1/builds/failures`) still shows
+them. While it is on, the counts include them.
+
+**Upgrading.** Do not switch it on while a node of an older version runs or
+is paused. Such a node never publishes a release's binary anywhere, because
+it cannot read these jobs. But:
+
+- it writes a release's listing without the binaries. They then stay
+  unlisted, also after the upgrade, until the package's listing is written
+  again (its next version, for example);
+- a build that a runner leases from it fails and is retried, and it takes no
+  result of one.
 
 ## Binary import (E06 story 6.4)
 

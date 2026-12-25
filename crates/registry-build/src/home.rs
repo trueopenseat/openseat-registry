@@ -138,6 +138,18 @@ impl Home {
         }
     }
 
+    /// Makes the `payload` of a release's build unreadable to a node of a
+    /// version before 6.5, which would read past the key's last part and
+    /// could publish the binary into a `cran` repository that holds the
+    /// same source and dependencies. Such a node needs `cache_key` in the
+    /// payload to take a result, so the stored one leaves it out;
+    /// [`payload`] puts it back from the job's key.
+    pub(crate) fn seal(&self, payload: &mut serde_json::Value) {
+        if let (Home::Release { .. }, Some(p)) = (self, payload.as_object_mut()) {
+            p.remove(CACHE_KEY);
+        }
+    }
+
     /// Whether the binary of `cache_key` may be published here: of a
     /// release its own builds only, for the R minor it names.
     pub fn takes(&self, cache_key: &str) -> bool {
@@ -149,6 +161,20 @@ impl Home {
             _ => false,
         }
     }
+}
+
+const CACHE_KEY: &str = "cache_key";
+
+/// The payload of the `build` job `job` as a runner gets it: with the cache
+/// key, which the stored payload of a release's build leaves out
+/// ([`Home::seal`]).
+pub fn payload(job: &registry_store::Job) -> serde_json::Value {
+    let mut payload = job.payload.clone();
+    if let Some(p) = payload.as_object_mut() {
+        p.entry(CACHE_KEY)
+            .or_insert_with(|| job.idempotency_key.clone().into());
+    }
+    payload
 }
 
 /// The release part of a key (as [`key_part`] writes it), if it has one:
@@ -223,7 +249,7 @@ mod tests {
             assert!(!Home::Cran.is_source("a.b", "1.0", &file));
         }
         let binary = home.binary_filename("a.b", "1.0", "rhel-9-arm64", "4.5");
-        assert_eq!(binary, "bioc/rhel-9-arm64/4.5/a.b_1.0.tar.gz");
+        assert_eq!(binary, "bioc/rhel-9-arm64+4.5+a.b_1.0.tar.gz");
         assert!(!home.is_source("a.b", "1.0", &binary));
         assert!(!home.is_source("a.b", "1.0", "a.b_1.0.tar.gz"));
         assert_eq!(

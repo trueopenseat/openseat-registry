@@ -70,12 +70,13 @@
   the software tree is built, and a package builds only when every package
   it depends on, directly or not, is published in its own release
   repository. One that needs a CRAN package is not built. Story 6.6 lifts
-  this limit. On by default where a build target is enabled, for packages
-  published before as well; `[build] bioconductor = false` switches it off.
-  In a proxy, each software package it publishes counts as an on-demand
-  request; past 10,000 a day the rest wait for the next day.
-  `daily_cpu_hours` does not hold those back. Switch it on only once every
-  node runs this version. See README.md, "Bioconductor releases".
+  this limit. Off by default: switch it on with `[build] bioconductor =
+  true` once every node runs this version. A node of an older version writes
+  a release's listing without its binaries. Packages published before are
+  then built too. In a proxy, each software package it publishes counts as
+  an on-demand request; past 10,000 a day the rest wait for the next day.
+  `daily_cpu_hours` does not hold those back. See README.md,
+  "Bioconductor releases".
 
 ### Known limitations
 

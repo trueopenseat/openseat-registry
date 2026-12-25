@@ -18,7 +18,7 @@
 //! E06's derived Linux binaries of the software tree (story 6.5) are at
 //! `packages/<release>/bioc/bin/linux/<target>/<r-minor>/src/contrib/…`,
 //! listed and served as the `cran` type's are; a stored binary's name
-//! carries its tree too (`bioc/<target>/<r-minor>/<package>_<version>.tar.gz`).
+//! carries its tree too (`bioc/<target>+<r-minor>+<package>_<version>.tar.gz`).
 //! Only the derived path creates one: no route takes an upload of one, and
 //! an uploaded one is refused.
 
@@ -60,10 +60,13 @@ pub fn tree_of(package: &str, version: &str, filename: &str) -> Option<&'static 
 }
 
 /// The stored name of the built binary of `package` `version`, of the
-/// software tree, for `target` and `r_minor`.
+/// software tree, for `target` and `r_minor`: one part after the tree. A
+/// node of a version before 6.5 takes all but the last part of a name for
+/// its tree, and would refuse the package's next source beside
+/// `bioc/<target>/<r-minor>/…` as in another tree.
 pub fn binary_filename(package: &str, version: &str, target: &str, r_minor: &str) -> String {
     format!(
-        "{SOFTWARE}/{target}/{r_minor}/{}",
+        "{SOFTWARE}/{target}+{r_minor}+{}",
         source_filename(package, version)
     )
 }
@@ -71,7 +74,10 @@ pub fn binary_filename(package: &str, version: &str, target: &str, r_minor: &str
 /// The target and R minor of a stored binary of the software tree.
 pub fn binary_of(package: &str, version: &str, filename: &str) -> Option<(String, String)> {
     let rest = filename.strip_prefix(SOFTWARE)?.strip_prefix('/')?;
-    match file_kind(package, version, rest)? {
+    let [target, r_minor, file] = rest.split('+').collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    match file_kind(package, version, &format!("{target}/{r_minor}/{file}"))? {
         FileKind::Binary {
             target,
             r_minor,
@@ -195,7 +201,7 @@ impl BioconductorType {
                     bin_at.strip_suffix("/PACKAGES").unwrap_or(&bin_at)
                 ),
                 RouteKind::BlobAt {
-                    filename: format!("{SOFTWARE}/{{target}}/{{rminor}}/{src}"),
+                    filename: format!("{SOFTWARE}/{{target}}+{{rminor}}+{src}"),
                 },
             ),
         ]);
@@ -725,8 +731,10 @@ mod tests {
         for bad in [
             "bioc/acmeBio_1.0.0.tar.gz",
             "rhel-9-arm64/4.5/acmeBio_1.0.0.tar.gz",
-            "workflows/rhel-9-arm64/4.5/acmeBio_1.0.0.tar.gz",
-            "bioc/rhel-9-arm64/4.5/acmeBio_1.0.1.tar.gz",
+            "bioc/rhel-9-arm64/4.5/acmeBio_1.0.0.tar.gz",
+            "workflows/rhel-9-arm64+4.5+acmeBio_1.0.0.tar.gz",
+            "bioc/rhel-9-arm64+4.5+acmeBio_1.0.1.tar.gz",
+            "bioc/rhel-9-arm64+acmeBio_1.0.0.tar.gz",
         ] {
             assert_eq!(of(bad), None, "{bad}");
         }
@@ -783,6 +791,8 @@ mod tests {
         // A binary is in the tree of its source (story 6.5), either way
         // round.
         let binary = binary_filename("acmeBio", "1.0.0", "ubuntu-24.04-x86_64", "4.5");
+        // As a version before 6.5 reads the tree of a name.
+        assert_eq!(binary.rsplit_once('/').unwrap().0, "bioc");
         let both = [claimed[0].clone(), binary.clone()];
         for (new, of) in [
             (binary.as_str(), &claimed[..]),

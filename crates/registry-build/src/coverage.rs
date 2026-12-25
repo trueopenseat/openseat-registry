@@ -321,7 +321,64 @@ pub struct Report {
     pub current_r_minor: Option<CurrentMinor>,
     /// The last `build.rank` of each CRAN proxy building binaries.
     pub ranked_tier: Vec<RankRun>,
+    /// The Bioconductor release repositories, `None` while they are not
+    /// built (story 6.5). They are in no share.
+    pub releases: Option<Vec<Release>>,
     pub targets: Vec<TargetReport>,
+}
+
+/// Why a release's package that waits for a source is not built.
+pub const NOT_IN_REPOSITORY: &str = "dependency_not_in_repository";
+
+/// The packages named in the report as missing from a release, at most.
+const MISSING_LISTED: usize = 50;
+
+/// What a Bioconductor release repository does not build because it needs a
+/// package the repository does not hold (story 6.5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Release {
+    /// `<org>/<repo>`.
+    pub repository: String,
+    pub release: String,
+    /// The packages that wait.
+    pub waiting: usize,
+    /// The packages missing, with how many wait for each: the most wanted
+    /// first.
+    pub missing: Vec<(String, usize)>,
+}
+
+impl Release {
+    pub fn of(repository: String, release: String, rows: &[registry_store::MissingSource]) -> Self {
+        let mut waiting: BTreeSet<&str> = BTreeSet::new();
+        let mut by: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for r in rows {
+            waiting.insert(&r.package);
+            by.entry(&r.missing).or_default().insert(&r.package);
+        }
+        let mut missing: Vec<(String, usize)> = by
+            .into_iter()
+            .map(|(m, p)| (m.to_owned(), p.len()))
+            .collect();
+        missing.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Release {
+            repository,
+            release,
+            waiting: waiting.len(),
+            missing,
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "repository": self.repository,
+            "release": self.release,
+            "not_built": { "reason": NOT_IN_REPOSITORY, "packages": self.waiting },
+            "missing_packages": self.missing.len(),
+            "missing": self.missing.iter().take(MISSING_LISTED)
+                .map(|(p, n)| json!({ "package": p, "needed_by": n }))
+                .collect::<Vec<_>>(),
+        })
+    }
 }
 
 /// What the report reads of one target: its build subjects and triages,
@@ -540,6 +597,11 @@ impl Report {
                 "release_table": c.table,
             })),
             "ranked_tier": self.ranked_tier.iter().map(RankRun::to_json).collect::<Vec<_>>(),
+            "bioconductor": {
+                "built": self.releases.is_some(),
+                "releases": self.releases.iter().flatten().map(Release::to_json)
+                    .collect::<Vec<_>>(),
+            },
             "targets": self.targets.iter().map(|t| json!({
                 "target": t.target,
                 "current_r_minor": t.current_r_minor,
@@ -626,6 +688,22 @@ impl Report {
             None => {
                 let _ = writeln!(o, "- Current R minor: none released per the release table");
             }
+        }
+        if self.releases.is_none() {
+            let _ = writeln!(
+                o,
+                "- Bioconductor releases: not built (`[build] bioconductor` is off); their failures are not counted"
+            );
+        }
+        for r in self.releases.iter().flatten() {
+            let _ = writeln!(
+                o,
+                "- Bioconductor release `{}` ({}), in no share: {} packages not built, because the repository does not hold {} packages they need",
+                r.repository,
+                r.release,
+                r.waiting,
+                r.missing.len()
+            );
         }
         if self.ranked_tier.is_empty() {
             let _ = writeln!(o, "- Ranked tier: no CRAN proxy builds binaries");
@@ -943,8 +1021,44 @@ mod tests {
                 table: "shipped",
             }),
             ranked_tier: Vec::new(),
+            releases: None,
             targets: vec![t],
         }
+    }
+
+    /// Story 6.5: a release's packages that wait, each once whatever its
+    /// versions, and what they lack, the most wanted first.
+    #[test]
+    fn a_release_counts_what_waits_and_what_is_missing() {
+        let row = |package: &str, version: &str, missing: &str| registry_store::MissingSource {
+            package: package.into(),
+            version: version.into(),
+            missing: missing.into(),
+        };
+        let rows = [
+            row("a", "1.0", "cli"),
+            row("a", "1.0", "rlang"),
+            row("a", "1.1", "rlang"),
+            row("b", "1.0", "rlang"),
+        ];
+        let r = Release::of("default/bioc".into(), "3.22".into(), &rows);
+        assert_eq!(r.waiting, 2);
+        assert_eq!(r.missing, [("rlang".to_owned(), 2), ("cli".to_owned(), 1)]);
+        let c = coverage_of(
+            "# source: s\n# date: 2026-12-01\nappa\n",
+            "Package: appa\nVersion: 1.0\n",
+            5_000,
+        );
+        let mut report = report(&c, &["4.5"], &[], &[]);
+        assert!(
+            report
+                .to_markdown()
+                .contains("Bioconductor releases: not built")
+        );
+        report.releases = Some(vec![r]);
+        let text = report.evidence_markdown();
+        let want = "`default/bioc` (3.22), in no share: 2 packages not built, because the repository does not hold 2 packages they need";
+        assert!(text.contains(want), "{text}");
     }
 
     /// A ranking naming `appa` then enough names for the reference scale.

@@ -569,6 +569,14 @@ pub trait BuildRepo: Send + Sync {
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Vec<DecisionId>>> + Send;
+    /// The current published sources of `repo` (only `decision` when given)
+    /// that wait for a package `repo` holds no source of, one row per
+    /// missing package, by name (story 6.5).
+    fn missing_sources(
+        &self,
+        repo: RepoId,
+        decision: Option<DecisionId>,
+    ) -> impl Future<Output = StoreResult<Vec<MissingSource>>> + Send;
     /// A lease of build job `job` under `fencing` began at `now` (the
     /// job's earlier attempts end now): the daily CPU-hour budget.
     fn start_build_attempt(
