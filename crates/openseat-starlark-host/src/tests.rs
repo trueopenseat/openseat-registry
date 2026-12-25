@@ -339,6 +339,7 @@ fn call_started_late(
         limits,
         TestHost,
         start_wait,
+        THREAD_STACK,
         before_start,
         move |state| call_on_thread(&module, "f", &[], state),
     );
@@ -397,6 +398,29 @@ fn a_runaway_that_started_late_is_still_stopped() {
     }
 }
 
+/// The system creates no thread (a process limit, no memory for the
+/// stack): the machine's fault, not the script's. A stack larger than any
+/// address space is refused at once and uses up nothing.
+#[test]
+fn a_thread_the_system_refuses_is_a_busy_machine_not_a_script_error() {
+    let pool = Pool::new(1);
+    let out = on_thread_after(
+        &pool,
+        &limits(),
+        TestHost,
+        START_WAIT,
+        1 << 60,
+        || (),
+        |_| Ok(()),
+    );
+    assert!(
+        matches!(&out.result, Err(Failure::Busy(m)) if m.contains("could not start")),
+        "{:?}",
+        out.result.err()
+    );
+    assert_eq!(pool.live(), 0, "the place was not given back");
+}
+
 #[test]
 fn a_thread_that_never_starts_does_not_hold_its_caller_and_runs_nothing() {
     let pool = Pool::new(1);
@@ -410,6 +434,7 @@ fn a_thread_that_never_starts_does_not_hold_its_caller_and_runs_nothing() {
         &limits(),
         TestHost,
         Duration::from_millis(50),
+        THREAD_STACK,
         move || {
             let _ = held.recv();
         },

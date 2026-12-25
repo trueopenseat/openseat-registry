@@ -192,8 +192,8 @@ pub enum Failure {
     /// function, a non-string dict key, an integer beyond 64 bits, or one
     /// nested too deep.
     BadResult(String),
-    /// The pool had no free place, or the machine did not start the
-    /// evaluation's thread in time: nothing ran.
+    /// The pool had no free place, or the machine did not create or start
+    /// the evaluation's thread: nothing ran.
     Busy(String),
     /// Anything else: the script is wrong. First line says what.
     Script(String),
@@ -836,17 +836,19 @@ fn on_thread<H: Host, T: Send + 'static>(
     host: H,
     job: impl FnOnce(&State) -> Result<T, Failure> + Send + 'static,
 ) -> Outcome<(T, H)> {
-    on_thread_after(pool, limits, host, START_WAIT, || (), job)
+    on_thread_after(pool, limits, host, START_WAIT, THREAD_STACK, || (), job)
 }
 
 /// As [`on_thread`], waiting `start_wait` for the thread to start.
 /// `before_start` runs on the new thread ahead of everything else: tests
-/// hold the thread there, as a machine that does not schedule it would.
+/// hold the thread there, as a machine that does not schedule it would, or
+/// ask for a `stack` no machine has, so that none is created.
 fn on_thread_after<H: Host, T: Send + 'static>(
     pool: &Pool,
     limits: &Limits,
     host: H,
     start_wait: Duration,
+    stack: usize,
     before_start: impl FnOnce() + Send + 'static,
     job: impl FnOnce(&State) -> Result<T, Failure> + Send + 'static,
 ) -> Outcome<(T, H)> {
@@ -866,7 +868,7 @@ fn on_thread_after<H: Host, T: Send + 'static>(
     let thread_abandoned = Arc::clone(&abandoned);
     let spawned = std::thread::Builder::new()
         .name("openseat-starlark".to_owned())
-        .stack_size(THREAD_STACK)
+        .stack_size(stack)
         .spawn(move || {
             // Held until this thread is done, abandoned or not.
             let slot = slot;
@@ -913,8 +915,9 @@ fn on_thread_after<H: Host, T: Send + 'static>(
             let _ = tx.send((result, usage));
         });
     if let Err(e) = spawned {
+        // The system refused a thread or its stack: not the script's doing.
         return Outcome {
-            result: Err(Failure::Script(format!(
+            result: Err(Failure::Busy(format!(
                 "could not start an evaluation thread: {e}"
             ))),
             usage: Usage::default(),
