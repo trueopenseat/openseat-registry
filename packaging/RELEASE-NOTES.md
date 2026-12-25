@@ -39,6 +39,12 @@
   The request limits are `[limits] max_audit_*`; see README.md, "Limits:
   npm audit".
 
+- **Upgrade every node before Julia clients use a proxy.** A Julia proxy
+  no longer stores a document for each version its upstream lists: it finds
+  the file when a client asks for it. A node of an earlier build answers
+  `404` for every version of a proxy that a new node synced first, and for
+  versions listed since, until it is upgraded; Pkg then fails that install.
+  Versions fetched before are not affected.
 - **The upgrade adds an index on `upstream_files`, and writes can wait
   while it is built.** It holds one entry per file a proxy has observed
   upstream. On Postgres, writes to that table wait until the migration has
