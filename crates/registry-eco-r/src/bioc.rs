@@ -680,15 +680,9 @@ mod tests {
                 "{tree}"
             );
         }
-        // No CRAN root, no binaries (E06 story 5).
+        // No CRAN root, and none of its binary paths.
         assert!(m(Method::Get, "src/contrib/PACKAGES").is_err());
-        assert!(
-            m(
-                Method::Get,
-                "packages/3.22/bioc/bin/linux/x/4.5/src/contrib/PACKAGES"
-            )
-            .is_err()
-        );
+        assert!(m(Method::Get, "bin/linux/x/4.5/src/contrib/PACKAGES").is_err());
         // The root a dated view probes is the software tree's PACKAGES.
         let root = t.routes().iter().find_map(|r| match &r.kind {
             RouteKind::IndexDoc { key } if !key.contains('{') => Some(key.clone()),
@@ -701,6 +695,41 @@ mod tests {
         assert!(!params_bound(&t.manifest().params, &values, &other.params));
         let own = m(Method::Get, "packages/3.22/bioc/src/contrib/PACKAGES").unwrap();
         assert!(params_bound(&t.manifest().params, &values, &own.params));
+    }
+
+    /// Story 6.5 crit 2: the software tree's binaries, read only, at the
+    /// release's path and per target and R minor.
+    #[test]
+    fn binaries_have_routes_of_the_software_tree() {
+        let t = BioconductorType::new();
+        let dir =
+            |tree: &str| format!("packages/3.22/{tree}/bin/linux/rhel-9-arm64/4.5/src/contrib");
+        let m = |method, p: &str| match_route(t.routes(), method, p);
+        let list = binary_packages_key("rhel-9-arm64", "4.5");
+        for gz in ["", ".gz"] {
+            let got = m(Method::Get, &format!("{}/PACKAGES{gz}", dir("bioc"))).unwrap();
+            assert_eq!(got.doc_key(), Some(format!("{list}{gz}")));
+            assert_eq!(got.param(RELEASE), "3.22");
+        }
+        let file = format!("{}/acmeBio_1.0.0.tar.gz", dir("bioc"));
+        let name = binary_filename("acmeBio", "1.0.0", "rhel-9-arm64", "4.5");
+        assert_eq!(m(Method::Get, &file).unwrap().filename(), name);
+        assert!(m(Method::Put, &file).is_err(), "no upload");
+        for tree in &TREES[1..] {
+            assert!(m(Method::Get, &format!("{}/PACKAGES", dir(tree))).is_err());
+        }
+
+        let of = |f: &str| binary_of("acmeBio", "1.0.0", f);
+        assert_eq!(of(&name), Some(("rhel-9-arm64".into(), "4.5".into())));
+        assert_eq!(tree_of("acmeBio", "1.0.0", &name), None, "not a source");
+        for bad in [
+            "bioc/acmeBio_1.0.0.tar.gz",
+            "rhel-9-arm64/4.5/acmeBio_1.0.0.tar.gz",
+            "workflows/rhel-9-arm64/4.5/acmeBio_1.0.0.tar.gz",
+            "bioc/rhel-9-arm64/4.5/acmeBio_1.0.1.tar.gz",
+        ] {
+            assert_eq!(of(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -750,6 +779,19 @@ mod tests {
             .unwrap();
         assert_eq!(e.code, "bioconductor.tree_conflict");
         assert!(e.message.contains("`bioc` tree"), "{}", e.message);
+
+        // A binary is in the tree of its source (story 6.5), either way
+        // round.
+        let binary = binary_filename("acmeBio", "1.0.0", "ubuntu-24.04-x86_64", "4.5");
+        let both = [claimed[0].clone(), binary.clone()];
+        for (new, of) in [
+            (binary.as_str(), &claimed[..]),
+            ("bioc/acmeBio_1.1.0.tar.gz", &both),
+        ] {
+            assert!(t.placement_conflict("acmeBio", new, of).is_none(), "{new}");
+        }
+        let e = t.placement_conflict("acmeBio", "workflows/acmeBio_1.0.0.tar.gz", &[binary]);
+        assert_eq!(e.unwrap().code, "bioconductor.tree_conflict");
     }
 
     #[test]
@@ -917,6 +959,38 @@ mod tests {
         assert!(html.contains("href=\"acmeBio_1.0.0.tar.gz\""), "{html}");
         assert!(html.contains("/o/bioc-3-22/packages/3.22/bioc/src/contrib/Archive/acmeBio/"));
         assert!(!html.contains("1.1.0"));
+
+        // Binaries: a part per target and R minor, the newest of each; the
+        // source listing and the archives are as without them.
+        let binary = |version: &str, target: &str| {
+            let mut f = file(version, &binary_filename("acmeBio", version, target, "4.5"));
+            f.facts = json!({ "extra": { "description": { "Built": "R 4.5.1; ; ; unix" } } });
+            f
+        };
+        let (noble, rhel) = ("ubuntu-24.04-x86_64", "rhel-8-x86_64");
+        let mut files = vec![
+            file("1.0.0", "bioc/acmeBio_1.0.0.tar.gz"),
+            file("1.1.0", "bioc/acmeBio_1.1.0.tar.gz"),
+        ];
+        files.extend([
+            binary("1.0.0", noble),
+            binary("1.0.0", rhel),
+            binary("1.1.0", noble),
+        ]);
+        let with = t.render_package(&ctx, "acmeBio", &files).unwrap();
+        let (bin, rest): (Vec<Doc>, Vec<Doc>) = with
+            .into_iter()
+            .partition(|d| d.key.contains("/bin/linux/"));
+        assert_eq!(rest, docs);
+        let bin: BTreeMap<String, String> = bin
+            .into_iter()
+            .map(|d| (d.key, String::from_utf8(d.bytes).unwrap()))
+            .collect();
+        assert_eq!(bin.len(), 2);
+        for (target, version) in [(noble, "1.1.0"), (rhel, "1.0.0")] {
+            let text = &bin[&binary_packages_key(target, "4.5")];
+            assert!(text.contains(&format!("Version: {version}\n")), "{text}");
+        }
         let config = t.render_root(&ctx, &[]);
         assert!(config.is_err(), "no r_minor: no version map");
     }
@@ -946,5 +1020,27 @@ mod tests {
             .validate(&up("bioc/acmeBio_1.0.0.tar.gz"), &bin)
             .unwrap_err();
         assert_eq!(e.code, "cran.binary_as_source");
+
+        // Under a binary's name (story 6.5): refused from a client, taken
+        // from the derived path when it was built for the name's R minor.
+        let mut input = up(&binary_filename("acmeBio", "1.0.0", "rhel-9-x86_64", "4.5"));
+        let e = t.validate(&input, &bin).unwrap_err();
+        assert_eq!(e.code, "cran.binary_as_source");
+        input.source = UploadSource::Upstream;
+        let v = t.validate(&input, &bin).unwrap();
+        assert_eq!(v.media_type, BINARY_MEDIA_TYPE);
+        assert_eq!(
+            v.purl,
+            "pkg:bioconductor/acmeBio@1.0.0?distro=rhel-9-x86_64&r=4.5"
+        );
+        let facts = t.facts(&v, &bin).unwrap();
+        assert_eq!(facts["extra"]["tree"], SOFTWARE);
+        assert_eq!(facts["extra"]["binary"]["target"], "rhel-9-x86_64");
+        assert!(t.validate(&input, &src).is_err(), "a source is no binary");
+        input.filename = binary_filename("acmeBio", "1.0.0", "rhel-9-x86_64", "4.4");
+        assert!(
+            t.validate(&input, &bin).is_err(),
+            "built for another R minor"
+        );
     }
 }

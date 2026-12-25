@@ -2594,6 +2594,14 @@ mod tests {
             "build.targets[0]"
         );
 
+        // Story 6.5 crit 2: Bioconductor releases are built unless switched
+        // off, which leaves the rest as it is.
+        assert!(cfg.bioconductor);
+        let mut no_bioc = read(&format!("[build]\nbioconductor = false\n{all}")).unwrap();
+        assert!(!no_bioc.bioconductor);
+        no_bioc.bioconductor = true;
+        assert_eq!(no_bioc, cfg);
+
         // Switched off: as absent, but still checked.
         let (a, b) = ("ubuntu-24.04-x86_64", "rhel-8-arm64");
         let off = read(&format!(
