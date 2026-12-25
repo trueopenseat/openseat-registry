@@ -72,7 +72,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     assert_eq!(
         applied.iter().map(|m| m.number).collect::<Vec<_>>(),
         [
-            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 27, 99
+            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 27, 28, 99
         ],
         "an additive newer migration is compatible"
     );
@@ -83,7 +83,7 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 27
+            binary: 28
         })
     );
 }
@@ -107,7 +107,7 @@ async fn postgres_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 27
+            binary: 28
         })
     );
 }
@@ -492,6 +492,7 @@ where
         .map(|m| m.number)
         .collect();
     assert!(applied.contains(&26), "{applied:?}");
+    assert_eq!(applied.last(), Some(&28));
 }
 
 #[tokio::test]
@@ -514,6 +515,119 @@ async fn postgres_upgrade_to_0026_adds_the_import_tables() {
     let (url, _schema) = fresh_schema(&base).await;
     let s = open_postgres(url.clone()).await;
     binary_imports_are_added(s, || open_postgres(url)).await;
+}
+
+/// E09 story 3: migration 0028 is an index alone: a store at 0026 gains it
+/// and keeps its observations, which are then found by URL through it. `s`
+/// is at the newest schema: the index is dropped and its row removed, then
+/// `reopen` applies it again. `prebuilt`: over an index an operator built
+/// beforehand, as the release notes say.
+async fn observed_urls_are_indexed<F, Fut>(s: SqlStore, prebuilt: bool, reopen: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = SqlStore>,
+{
+    use registry_store::{Backend, UpstreamRepo};
+    use registry_types::id::{OrgId, RepoId, RowId};
+    use sqlx::Row;
+    let (org, repo) = (OrgId::new(), RepoId::new());
+    let url = "http://upstream.invalid/package/u/t";
+    for sql in [
+        "DROP INDEX upstream_files_by_url".to_owned(),
+        "DELETE FROM schema_migrations WHERE number = 28".to_owned(),
+        format!(
+            "INSERT INTO organisations (id, created_at, updated_at, revision, name, state)
+             VALUES ('{org}', 1, 1, 1, 'o', 'active')"
+        ),
+        format!(
+            "INSERT INTO repositories (id, created_at, updated_at, revision, org_id, name, kind,
+                repo_type, visibility, state, config, head_seq)
+             VALUES ('{repo}', 1, 1, 1, '{org}', 'r', 'proxy', 't', 'public', 'active', '{{}}', 0)"
+        ),
+        format!(
+            "INSERT INTO upstream_files (id, repo_id, package, version, filename, url,
+                observed_at, refreshed_at)
+             VALUES ('{}', '{repo}', 'p', '1', 'f', '{url}', 1, 1)",
+            RowId::new()
+        ),
+        match (prebuilt, s.backend()) {
+            (false, _) => "SELECT 1".to_owned(),
+            (true, b) => format!(
+                "CREATE INDEX {}upstream_files_by_url ON upstream_files
+                 (repo_id, substr(url, 1, 512))",
+                if b == Backend::Postgres {
+                    "CONCURRENTLY "
+                } else {
+                    ""
+                }
+            ),
+        },
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(s.writer_pool())
+            .await
+            .unwrap();
+    }
+    s.close().await;
+    drop(s);
+    let s = reopen().await;
+    let found = s.upstream_file_by_url(repo, url).await.unwrap().unwrap();
+    assert_eq!(found.package, "p");
+    // The lookup's own condition uses the index, whatever little is there.
+    let mut tx = s.writer_pool().begin().await.unwrap();
+    let explain = match s.backend() {
+        Backend::Sqlite => "EXPLAIN QUERY PLAN",
+        Backend::Postgres => {
+            sqlx::query("SET LOCAL enable_seqscan = off")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            "EXPLAIN"
+        }
+    };
+    let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{explain} SELECT id FROM upstream_files
+         WHERE repo_id = 'r' AND substr(url, 1, 512) = substr('u', 1, 512) AND url = 'u'"
+    )))
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| r.try_get::<String, _>(r.len() - 1).unwrap())
+    .collect();
+    assert!(
+        plan.iter().any(|l| l.contains("upstream_files_by_url")),
+        "{plan:?}"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_upgrade_to_0028_indexes_observed_urls() {
+    for prebuilt in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = StoreTarget::Sqlite {
+            path: dir.path().join("registry.db"),
+            readers: 2,
+        };
+        let s = SqlStore::open(&target, T0).await.unwrap();
+        observed_urls_are_indexed(s, prebuilt, || async {
+            SqlStore::open(&target, T0).await.unwrap()
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn postgres_upgrade_to_0028_indexes_observed_urls() {
+    let Some(base) = postgres_url() else {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
+        return;
+    };
+    for prebuilt in [false, true] {
+        let (url, _schema) = fresh_schema(&base).await;
+        let s = open_postgres(url.clone()).await;
+        observed_urls_are_indexed(s, prebuilt, || open_postgres(url)).await;
+    }
 }
 
 fn postgres_url() -> Option<String> {
