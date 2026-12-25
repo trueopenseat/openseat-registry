@@ -115,6 +115,15 @@ pub enum Role {
     Scheduler,
 }
 
+impl Role {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Role::Serve => "serve",
+            Role::Scheduler => "scheduler",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ServerCfg {
@@ -309,6 +318,26 @@ impl Default for RescanCfg {
             page_size: 1000,
         }
     }
+}
+
+/// Whether a node raises the fleet floor itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Finalize {
+    /// At the first use of a feature that older nodes would misread, once no
+    /// older node can have the store open.
+    #[default]
+    Auto,
+    /// Only `openseat-registry fleet finalize` does.
+    Manual,
+}
+
+/// `[fleet]` (E06 story 6.7, ruling F537). Every node needs the same value:
+/// any node on `auto` may raise the floor.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FleetCfg {
+    pub finalize: Finalize,
 }
 
 /// `[gate_audit]` (config-schema.json E03; story 3.3 review F14): what
@@ -1073,6 +1102,8 @@ pub struct Config {
     pub rescan: RescanCfg,
     /// `[gate_audit]` (E03 AD-69; story 3.3 review F14).
     pub gate_audit: GateAuditCfg,
+    /// `[fleet]` (E06 story 6.7).
+    pub fleet: FleetCfg,
     /// `[download_log]` (E02 AD-53).
     pub download_log: DownloadLogCfg,
     /// `[signin]` (owner ruling OQ-46; read only with `[auth.oidc]`).

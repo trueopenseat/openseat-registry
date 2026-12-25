@@ -61,6 +61,29 @@ pub enum RepoCommand {
     List { org: String },
 }
 
+/// `openseat-registry fleet …` (E06 story 6.7).
+#[derive(Subcommand, Clone, Debug)]
+pub enum FleetCommand {
+    /// Show the nodes, the fleet floor, and which features wait for it.
+    Status,
+    /// Let no node older than this one open the store again, so that the
+    /// features older nodes would misread can be used. It cannot be undone:
+    /// after it, a rollback means restoring a backup. Refused while an older
+    /// node runs.
+    Finalize {
+        /// Raise the floor to this level only (default: the level of the node
+        /// that answers).
+        #[arg(long)]
+        to: Option<i64>,
+        /// You have stopped, not paused, every node of a build that does not
+        /// record itself. Needed once, on a Postgres store made by such a
+        /// build: the registry cannot see those nodes, and one that still
+        /// runs would serve files it should refuse.
+        #[arg(long)]
+        all_nodes_upgraded: bool,
+    },
+}
+
 /// `openseat-registry seed <org> <repo> --from lockfile <file>` or
 /// `--from top-<N>`: starts a background seed that queues fetch-and-scan
 /// of a proxy's packages before anyone asks for them (api-v1 `seedRepo`),
@@ -590,6 +613,23 @@ pub fn run_org(client: &Client, cmd: &OrgCommand) -> Result<Value> {
             client.post("/orgs", &body)
         }
         OrgCommand::List => list_all(client, "/orgs"),
+    }
+}
+
+/// Runs a `fleet` subcommand; returns what to print.
+pub fn run_fleet(client: &Client, cmd: &FleetCommand) -> Result<Value> {
+    match cmd {
+        FleetCommand::Status => client.get("/fleet"),
+        FleetCommand::Finalize {
+            to,
+            all_nodes_upgraded,
+        } => {
+            let mut body = json!({ "all_nodes_upgraded": all_nodes_upgraded });
+            if let Some(to) = to {
+                body["to"] = json!(to);
+            }
+            client.post("/fleet/finalize", &body)
+        }
     }
 }
 

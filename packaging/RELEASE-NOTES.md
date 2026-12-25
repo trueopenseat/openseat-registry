@@ -39,6 +39,26 @@
   The request limits are `[limits] max_audit_*`; see README.md, "Limits:
   npm audit".
 
+- **The fleet floor: some features wait until older replicas are gone.**
+  `openseat-registry fleet status` shows the replicas and what waits. SQLite
+  and stores created by this version need no step. A Postgres store created
+  by an earlier build needs one, once: stop every replica of that build (do
+  not pause it) and run `openseat-registry fleet finalize
+  --all-nodes-upgraded`. After the floor has risen the previous version no
+  longer starts on the store. A Postgres replica that cannot read its
+  database for 30 seconds now answers `503 fleet.node_stale` on every route.
+  So does one that is left on a standby server, after up to 75 seconds: a
+  fail-over must move the replicas to the new primary. A primary that is full
+  or read-only is not such a case: the replicas go on serving what they can
+  read.
+  Before a rollback, take a `[fleet]` section out of the configuration: the
+  previous version refuses it. See README.md, "The fleet floor".
+- **An admin can quarantine a yanked file directly.** A yanked file still
+  downloads by an exact version or a dated URL, but `quarantine` was
+  refused for it (`409 lifecycle.invalid_transition`) until it was
+  unyanked. It is now unyanked and quarantined in one step, which the
+  audit log shows as two events, and a later `clear` yanks it again. This
+  holds for every repository type.
 - **The upgrade adds an index on `upstream_files`, and writes can wait
   while it is built.** It holds one entry per file a proxy has observed
   upstream. On Postgres, writes to that table wait until the migration has

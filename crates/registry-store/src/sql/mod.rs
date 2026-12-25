@@ -15,6 +15,7 @@ mod build;
 mod bulk;
 mod downloads;
 mod federation;
+mod fleet;
 mod identity;
 mod imports;
 mod jobs;
@@ -29,10 +30,10 @@ mod trust;
 mod upstream;
 mod views;
 
-use crate::model::{AppliedMigration, NewEvent, Outbox};
+use crate::model::{AppliedMigration, NewEvent, Opening, Outbox};
 use crate::repo::{StoreError, StoreResult};
 use registry_types::Millis;
-use registry_types::id::EventId;
+use registry_types::id::{EventId, RowId};
 use sqlx::any::{AnyPoolOptions, AnyRow};
 use sqlx::{Any, AnyPool, Executor, Row, Transaction};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -65,8 +66,9 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
     ),
     (8, include_str!("../../migrations/sqlite/0008_trust.sql")),
     // 0009 was reserved for story 2.3, which merged after 0010 and took
-    // 0011: a database that already ran 0010 never runs an older number.
-    // 0009 stays unused.
+    // 0011; 0009 stays unused. A number is always higher than every one
+    // merged before it (`cargo xtask migrations`): a store runs a lower one
+    // too, but a build that lacks it would pass for one that has it.
     (
         10,
         include_str!("../../migrations/sqlite/0010_policies.sql"),
@@ -123,6 +125,17 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
     (
         28,
         include_str!("../../migrations/sqlite/0028_upstream_files_by_url.sql"),
+    ),
+    // 0029 is E06 story 6.7's.
+    (
+        29,
+        include_str!("../../migrations/sqlite/0029_superseded_binaries.sql"),
+    ),
+    // 0030 is the fleet floor's (story 6.7); a renumbering at merge changes
+    // `level::FLEET` with it.
+    (
+        30,
+        include_str!("../../migrations/sqlite/0030_fleet_nodes.sql"),
     ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
@@ -209,10 +222,27 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
         28,
         include_str!("../../migrations/postgres/0028_upstream_files_by_url.sql"),
     ),
+    // 0029 is E06 story 6.7's.
+    (
+        29,
+        include_str!("../../migrations/postgres/0029_superseded_binaries.sql"),
+    ),
+    // 0030 is the fleet floor's (story 6.7); a renumbering at merge changes
+    // `level::FLEET` with it.
+    (
+        30,
+        include_str!("../../migrations/postgres/0030_fleet_nodes.sql"),
+    ),
 ];
 
 /// Serialises migrations between Postgres replicas (`pg_advisory_xact_lock`).
 const MIGRATION_LOCK: i64 = 0x6f73_7272_6d69_6772;
+
+/// Postgres ends a session whose transaction has stood still for so long
+/// (nothing here waits for anything but the database inside one). So what a
+/// paused process had open can not be committed once it is no longer counted
+/// (`NODE_LIVE_MS`) and the fleet floor may have passed it.
+const IDLE: &str = "SET idle_in_transaction_session_timeout = '30s'";
 
 /// Which database a store runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,7 +282,70 @@ pub struct SqlStore {
     pub(crate) backend: Backend,
     pub(crate) writer: AnyPool,
     pub(crate) readers: AnyPool,
+    /// This process as `nodes` records it.
+    pub(crate) node: Arc<Node>,
+    /// Asked before every write ([`WriteGate`]).
+    gate: Arc<std::sync::OnceLock<WriteGate>>,
     _process_lock: Option<Arc<File>>,
+}
+
+/// Whether this process may write now: `Ok`, or why not. A process the fleet
+/// floor may have passed (E06 story 6.7) must not go on with a job or a
+/// sweep it began before; here every step of each passes by.
+pub type WriteGate =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = StoreResult<()>> + Send>> + Send + Sync>;
+
+/// The process that opened the store.
+pub(crate) struct Node {
+    pub(crate) id: RowId,
+    pub(crate) opening: Opening,
+    /// What `level` starts from: the newest migration it knows.
+    pub(crate) newest: i64,
+    /// [`SqlStore::node_level`].
+    level: std::sync::atomic::AtomicI64,
+}
+
+impl Node {
+    pub(crate) fn level(&self) -> i64 {
+        self.level.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether this build has migration `number`.
+    fn knows(&self, backend: Backend, number: i64) -> bool {
+        if number == self.opening.test_lacks.unwrap_or(i64::MIN) {
+            return false;
+        }
+        number <= self.opening.test_level.unwrap_or(i64::MIN)
+            || backend.migrations().iter().any(|(n, _)| *n == number)
+    }
+
+    /// Takes the numbers `applied` to the store: the level ends below the
+    /// first one this build does not have. A number merged after a higher one
+    /// is applied all the same, by the builds that have it, and one that has
+    /// only the higher does not know its data. Never up again: what a store
+    /// has applied stays.
+    pub(crate) fn see(&self, backend: Backend, applied: &[i64]) -> i64 {
+        let missing = applied.iter().filter(|n| !self.knows(backend, **n)).min();
+        if let Some(missing) = missing {
+            let below = applied.iter().filter(|n| *n < missing).max();
+            let level = below.copied().unwrap_or(0).min(self.newest);
+            self.level
+                .fetch_min(level, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.level()
+    }
+
+    fn new(backend: Backend, opening: &Opening) -> Self {
+        let newest = opening
+            .test_level
+            .unwrap_or_else(|| SqlStore::newest_migration(backend));
+        Self {
+            id: RowId::new(),
+            newest,
+            level: newest.into(),
+            opening: opening.clone(),
+        }
+    }
 }
 
 impl std::fmt::Debug for SqlStore {
@@ -269,17 +362,49 @@ impl SqlStore {
     /// database holds a migration this binary cannot run on, and with
     /// [`StoreError::Unavailable`] if another process has the SQLite file.
     pub async fn open(target: &StoreTarget, now: Millis) -> StoreResult<SqlStore> {
+        Self::open_as(target, &Opening::default(), now).await
+    }
+
+    /// [`Self::open`] by a process that says who it is. It is recorded in
+    /// `nodes` before this returns, whoever it is, so that the fleet floor
+    /// never rises past a process that has the store open.
+    pub async fn open_as(
+        target: &StoreTarget,
+        opening: &Opening,
+        now: Millis,
+    ) -> StoreResult<SqlStore> {
         sqlx::any::install_default_drivers();
-        match target {
-            StoreTarget::Sqlite { path, readers } => Self::open_sqlite(path, *readers, now).await,
+        let store = match target {
+            StoreTarget::Sqlite { path, readers } => {
+                Self::open_sqlite(path, *readers, opening, now).await?
+            }
             StoreTarget::Postgres {
                 url,
                 max_connections,
-            } => Self::open_postgres(url, *max_connections, now).await,
+            } => Self::open_postgres(url, *max_connections, opening, now).await?,
+        };
+        // Migrated and recorded are two commits: the record waits for a
+        // raise in progress, which may itself wait for a table a migration
+        // holds. The floor is read again with the record, and nothing is
+        // served in between.
+        let floor = store.beat(now).await?;
+        if floor > store.node_level() {
+            store.close().await;
+            return Err(StoreError::SchemaTooNew {
+                db: floor,
+                binary: store.node_level(),
+            });
         }
+        Ok(store)
     }
 
-    async fn open_sqlite(path: &Path, readers: u32, now: Millis) -> StoreResult<SqlStore> {
+    async fn open_sqlite(
+        path: &Path,
+        readers: u32,
+        opening: &Opening,
+        now: Millis,
+    ) -> StoreResult<SqlStore> {
+        let node = Node::new(Backend::Sqlite, opening);
         let process_lock = lock_for_this_process(path)?;
         let url = format!("sqlite://{}", encode_path(path));
         let writer = AnyPoolOptions::new()
@@ -297,7 +422,7 @@ impl SqlStore {
             .connect(&format!("{url}?mode=rwc"))
             .await
             .map_err(map_error)?;
-        migrate(&writer, Backend::Sqlite, now).await?;
+        migrate(&writer, Backend::Sqlite, node.newest, now).await?;
         let readers = AnyPoolOptions::new()
             .max_connections(readers.max(1))
             .after_connect(|conn, _| {
@@ -314,28 +439,50 @@ impl SqlStore {
             backend: Backend::Sqlite,
             writer,
             readers,
+            node: Arc::new(node),
+            gate: Arc::default(),
             _process_lock: Some(Arc::new(process_lock)),
         })
     }
 
-    async fn open_postgres(url: &str, max: u32, now: Millis) -> StoreResult<SqlStore> {
+    async fn open_postgres(
+        url: &str,
+        max: u32,
+        opening: &Opening,
+        now: Millis,
+    ) -> StoreResult<SqlStore> {
+        let node = Node::new(Backend::Postgres, opening);
         let pool = AnyPoolOptions::new()
             .max_connections(max.max(2))
             .acquire_timeout(Duration::from_secs(10))
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    conn.execute(IDLE).await?;
+                    Ok(())
+                })
+            })
             .connect(url)
             .await
             .map_err(|e| StoreError::Unavailable(redact_url_error(&e.to_string(), url)))?;
-        migrate(&pool, Backend::Postgres, now).await?;
+        migrate(&pool, Backend::Postgres, node.newest, now).await?;
         Ok(SqlStore {
             backend: Backend::Postgres,
             writer: pool.clone(),
             readers: pool,
+            node: Arc::new(node),
+            gate: Arc::default(),
             _process_lock: None,
         })
     }
 
     pub fn backend(&self) -> Backend {
         self.backend
+    }
+
+    /// This process's level in this store: the newest migration it knows, or
+    /// the one before the first that the store has and it does not.
+    pub fn node_level(&self) -> i64 {
+        self.node.level()
     }
 
     /// The newest migration this binary knows.
@@ -378,7 +525,26 @@ impl SqlStore {
         Ok(())
     }
 
+    /// Sets, once, what every clone of this store asks before it writes.
+    pub fn set_write_gate(&self, gate: WriteGate) {
+        let _ = self.gate.set(gate);
+    }
+
+    pub(crate) async fn may_write(&self) -> StoreResult<()> {
+        match self.gate.get() {
+            Some(gate) => gate().await,
+            None => Ok(()),
+        }
+    }
+
     pub(crate) async fn begin(&self) -> StoreResult<Transaction<'static, Any>> {
+        self.may_write().await?;
+        self.begin_ungated().await
+    }
+
+    /// [`Self::begin`] for what a process below the floor may still write:
+    /// its own record, and the log of the downloads it has served.
+    pub(crate) async fn begin_ungated(&self) -> StoreResult<Transaction<'static, Any>> {
         openseat_telemetry::store_transaction();
         self.writer.begin().await.map_err(map_error)
     }
@@ -522,7 +688,7 @@ fn min_compatible(sql: &str) -> i64 {
 /// Applies pending migrations, each with its record in one transaction
 /// (AD-27). On Postgres the whole run holds an advisory lock, so one
 /// replica migrates and the others wait and then find nothing to do.
-async fn migrate(pool: &AnyPool, backend: Backend, now: Millis) -> StoreResult<()> {
+async fn migrate(pool: &AnyPool, backend: Backend, level: i64, now: Millis) -> StoreResult<()> {
     let mut tx = pool.begin().await.map_err(map_error)?;
     if backend == Backend::Postgres {
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -551,11 +717,11 @@ async fn migrate(pool: &AnyPool, backend: Backend, now: Millis) -> StoreResult<(
     .await
     .map_err(map_error)?;
     let applied = applied_migrations_on(&mut *tx).await?;
-    let newest = SqlStore::newest_migration(backend);
-    if let Some(too_new) = applied.iter().find(|m| m.min_compatible > newest) {
+    let floor = applied.iter().map(|m| m.min_compatible).max();
+    if let Some(floor) = floor.filter(|f| *f > level) {
         return Err(StoreError::SchemaTooNew {
-            db: too_new.min_compatible,
-            binary: newest,
+            db: floor,
+            binary: level,
         });
     }
     let done: Vec<i64> = applied.iter().map(|m| m.number).collect();
@@ -576,6 +742,11 @@ async fn migrate(pool: &AnyPool, backend: Backend, now: Millis) -> StoreResult<(
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;
+    }
+    if applied.is_empty() {
+        // A store born tracked: nothing that is not recorded in `nodes` has
+        // opened it, and from now on nothing can.
+        fleet::set_floor(&mut tx, crate::level::FLEET).await?;
     }
     tx.commit().await.map_err(map_error)?;
     Ok(())
@@ -804,5 +975,40 @@ mod tests {
         for ((n, s), (m, p)) in pairs {
             assert_eq!((n, min_compatible(s)), (m, min_compatible(p)));
         }
+    }
+
+    /// AD-28 (E06 story 6.7): a superseded decision has `current = 2`, and a
+    /// dated view still serves its bytes. A query that says `current = 1`
+    /// passes it by: right for what holds a file name now, wrong for
+    /// whatever holds, judges or scans bytes that can still be downloaded
+    /// (`current IN (1, 2)`). So each new one is a choice: make it, then
+    /// change the number here.
+    #[test]
+    fn a_query_of_current_decisions_is_a_choice() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sql");
+        let mut found = std::collections::BTreeMap::new();
+        for f in std::fs::read_dir(dir).unwrap() {
+            let f = f.unwrap();
+            let name = f.file_name().into_string().unwrap();
+            let text = std::fs::read_to_string(f.path()).unwrap();
+            // This file's own words are not queries.
+            let n = text.matches("current = 1").count();
+            if n > 0 && name != "mod.rs" {
+                found.insert(name, n);
+            }
+        }
+        let chosen = [
+            ("build.rs", 8),
+            ("imports.rs", 1),
+            ("jobs.rs", 1),
+            ("lifecycle.rs", 14),
+            ("policies.rs", 1),
+            ("views.rs", 2),
+        ];
+        assert_eq!(
+            found,
+            chosen.map(|(f, n)| (f.to_owned(), n)).into(),
+            "a query with `current = 1` came or went: see this test's comment"
+        );
     }
 }

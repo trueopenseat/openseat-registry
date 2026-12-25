@@ -71,6 +71,7 @@ pub struct Decision {
     pub repo_id: RepoId,
     pub artifact_id: ArtifactId,
     pub policy_revision: String,
+    /// It holds its file name in the repository.
     pub current: bool,
     pub state: DecisionState,
     pub reason: Option<String>,
@@ -92,6 +93,12 @@ pub struct Decision {
     /// E03 (OQ-21): the source decision of a derived artifact (E06 writes
     /// it; the gate audit reads it).
     pub derived_from: Option<DecisionId>,
+    /// E06 story 6.7 (INV-3 as amended): the decision of the rebuild that
+    /// replaced this built binary under its file name; that one may have been
+    /// superseded since, so this is not always the name's present holder. It
+    /// is not `current` then, and goes on deciding for its own bytes: a view
+    /// dated before the change serves them, by this decision and no other.
+    pub superseded_by: Option<DecisionId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -920,6 +927,62 @@ pub struct StageWrite {
     /// Written with a new decision when the uploader may stage but not
     /// publish (AD-57); ignored when the decision exists already.
     pub hold: Option<PublishHold>,
+}
+
+/// What takes a built binary's file name over (E06 story 6.7).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Superseding {
+    /// A binary this repository has no decision for: its blob, its artifact
+    /// (as [`StageWrite::artifact`]) and its decision, which is written in
+    /// the state it comes with (`published`, or `yanked` where the old one
+    /// is).
+    New {
+        blob: Blob,
+        artifact: Box<Artifact>,
+        decision: Box<Decision>,
+    },
+    /// A binary superseded here before comes back: its own decision, at the
+    /// `revision` read, becomes current again in `state`: `yanked` when it
+    /// or the old one is, else `published`.
+    Returning {
+        id: DecisionId,
+        revision: i64,
+        state: DecisionState,
+    },
+}
+
+/// A rebuild replacing the built binary of decision `old` under its file
+/// name ([`crate::LifecycleRepo::supersede_derived`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SupersedeWrite {
+    pub old: DecisionId,
+    /// The revision `old` was read at.
+    pub old_revision: i64,
+    pub by: Superseding,
+    /// What the new bytes were judged by.
+    pub judged: Judged,
+    /// The id of the new membership row.
+    pub membership: MembershipId,
+    /// The outbox events whose seqs close the old row and open the new one.
+    pub close_event: usize,
+    pub open_event: usize,
+}
+
+/// What [`crate::LifecycleRepo::supersede_derived`] did; only `Superseded`
+/// wrote anything.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SupersedeOutcome {
+    /// The new holder of the name.
+    Superseded(Box<Decision>),
+    /// The old file or the new one is no built binary (an upload, a proxied
+    /// or an imported file), or they are not built from one source: INV-3
+    /// keeps the name.
+    NotDerived,
+    /// The source is not `published` now: nothing new is served from it.
+    SourceNotPublished,
+    /// A verdict of the new bytes, or an exemption, came or went since they
+    /// were judged: judge again.
+    JudgedAgain,
 }
 
 /// A membership change made with a decision transition (AD-29).
@@ -1785,5 +1848,174 @@ mod tests {
                 watch(false),
             ]
         );
+    }
+}
+
+/// Who opens the store, as `nodes` records it (E06 story 6.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opening {
+    pub instance: String,
+    /// The process's roles, comma separated.
+    pub roles: String,
+    /// Whether this process may raise the fleet floor itself, at the first
+    /// use of a feature that needs it (`fleet.finalize = "auto"`).
+    pub auto_finalize: bool,
+    /// Tests: the process is of a build whose newest migration is this one.
+    #[doc(hidden)]
+    pub test_level: Option<i64>,
+    /// Tests: a lower migration that this build does not have.
+    #[doc(hidden)]
+    pub test_lacks: Option<i64>,
+}
+
+impl Default for Opening {
+    fn default() -> Self {
+        Self {
+            instance: "unnamed".to_owned(),
+            roles: String::new(),
+            auto_finalize: true,
+            test_level: None,
+            test_lacks: None,
+        }
+    }
+}
+
+/// A process that has the store open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FleetNode {
+    pub id: RowId,
+    pub instance: String,
+    pub roles: String,
+    /// `SqlStore::node_level` when it was last seen.
+    pub level: i64,
+    pub started_at: Millis,
+    pub seen_at: Millis,
+    /// The start of its unbroken run of records.
+    pub steady_since: Millis,
+    /// Seen within [`NODE_LIVE_MS`].
+    pub live: bool,
+    /// May raise the floor past others ([`node_settled`]).
+    pub settled: bool,
+}
+
+/// Whether a process last seen at `seen_at` may still answer at `at`, both
+/// by the database's clock. A row from the future (that clock went back) is
+/// of a process that lives.
+pub const fn node_live(seen_at: Millis, at: Millis) -> bool {
+    seen_at > at.saturating_sub(NODE_LIVE_MS)
+}
+
+/// Whether a process has recorded itself without a gap for [`NODE_LIVE_MS`]
+/// up to `at`. Then the database took writes all that time, its clock made no
+/// jump, and it lost no rows: every other process that could record itself
+/// has, and a silent one is gone or knows that it is not counted.
+pub const fn node_settled(steady_since: Millis, seen_at: Millis, at: Millis) -> bool {
+    at.saturating_sub(steady_since) >= NODE_LIVE_MS && unbroken(seen_at, at)
+}
+
+/// Whether a record at `at` continues the run of the one at `seen_at`.
+pub const fn unbroken(seen_at: Millis, at: Millis) -> bool {
+    let gap = at.saturating_sub(seen_at);
+    -NODE_GAP_MS < gap && gap < NODE_GAP_MS
+}
+
+/// A process unseen for this long serves nothing any more: it stops
+/// answering [`NODE_FRESH_MS`] after its last look at the floor.
+pub const NODE_LIVE_MS: i64 = 90_000;
+
+/// How long a process may answer on one look at the floor.
+pub const NODE_FRESH_MS: i64 = 30_000;
+
+/// The longest gap in an unbroken run of records.
+pub const NODE_GAP_MS: i64 = 30_000;
+
+/// What a process that can read but not record itself goes by: nothing may
+/// raise the floor for [`NODE_FRESH_MS`] and 15 seconds more, in which the
+/// requests it has let in end.
+pub const NODE_SAFE_MS: i64 = NODE_LIVE_MS - NODE_FRESH_MS - 15_000;
+
+/// The floor as a process reads it that cannot record itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloorRead {
+    pub floor: i64,
+    /// No process can raise the floor past this one within
+    /// [`NODE_FRESH_MS`]: the others still count this one, or no newer one
+    /// is near to [`node_settled`].
+    pub holds: bool,
+}
+
+/// The fleet as this process reads it now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fleet {
+    /// The lowest level that may have the store open.
+    pub floor: i64,
+    /// This process.
+    pub id: RowId,
+    pub level: i64,
+    /// Every process that can start records itself.
+    pub tracked: bool,
+    /// Live ones first, then by instance and start.
+    pub nodes: Vec<FleetNode>,
+}
+
+/// Why the floor does not rise to `needs` by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FleetWait {
+    /// `fleet.finalize = "manual"`.
+    Manual,
+    /// The store is older than the record of its processes: nobody but the
+    /// operator knows whether an unrecorded one still runs.
+    Untracked,
+    /// Recorded processes below the level are live.
+    OlderNodes,
+    /// This process has not recorded itself for [`NODE_LIVE_MS`] without a
+    /// gap: another may live that had no time to.
+    Settling,
+}
+
+impl FleetWait {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Untracked => "untracked",
+            Self::OlderNodes => "older_nodes",
+            Self::Settling => "settling",
+        }
+    }
+}
+
+/// A feature's level is above the floor, and the floor does not rise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotFinalized {
+    pub needs: i64,
+    pub floor: i64,
+    pub why: FleetWait,
+    /// The live processes below `needs`, by instance.
+    pub blocked_by: Vec<String>,
+}
+
+#[cfg(test)]
+mod fleet_tests {
+    use super::*;
+
+    /// The times of the fleet floor, without a clock.
+    #[test]
+    fn who_lives_and_who_may_raise() {
+        let at = 1_000_000_000;
+        assert!(node_live(at - NODE_LIVE_MS + 1, at));
+        assert!(!node_live(at - NODE_LIVE_MS, at));
+        assert!(node_live(at + 86_400_000, at), "the clock went back");
+
+        let long = at - NODE_LIVE_MS;
+        assert!(node_settled(long, at, at));
+        assert!(!node_settled(long + 1, at, at));
+        // Its own record is old: the database took no write, lost the last
+        // ones, or its clock jumped forward.
+        assert!(node_settled(long, at - NODE_GAP_MS + 1, at));
+        assert!(!node_settled(long, at - NODE_GAP_MS, at));
+        assert!(!node_settled(long, at + NODE_GAP_MS, at), "or back");
+
+        // Nobody raises while one who read "it holds" may answer.
+        const { assert!(NODE_SAFE_MS + NODE_FRESH_MS < NODE_LIVE_MS) }
     }
 }
