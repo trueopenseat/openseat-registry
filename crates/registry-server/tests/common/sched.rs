@@ -9,7 +9,7 @@ use registry_eco_r::fixture::source_package;
 use registry_runner::Runner;
 use registry_runner::fake::FakeEngine;
 use registry_store::LeaseRepo;
-use registry_types::time::{Clock, OffsetClock};
+use registry_types::time::OffsetClock;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::path::Path;

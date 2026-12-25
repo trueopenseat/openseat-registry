@@ -19,11 +19,11 @@ use common::backends;
 use common::build::{TARGET, image, wait_builds, wait_text};
 use common::cran_upstream::{CranUpstream, md5_hex};
 use common::sched::{self, binary_path, of, one, ppm_path, publish, quiet, run_one, ua_get};
-use common::supersede::{Told, asks_a_script, digest, digest_of, holder};
+use common::supersede::{HookClock, Told, asks_a_script, digest, digest_of, holder};
 use registry_blob::BlobStore;
 use registry_build::Builds;
 use registry_lifecycle::Lifecycle;
-use registry_lifecycle::policy::{ScriptAnswer, ScriptFault};
+use registry_lifecycle::policy::{BoxFuture, ScriptAnswer, ScriptFault};
 use registry_repo::Repos;
 use registry_runner::Runner;
 use registry_runner::config::RunnerConfig;
@@ -31,7 +31,7 @@ use registry_runner::fake::FakeEngine;
 use registry_store::kinds::{MAX_LATER, build_plan_job, build_replan_job};
 use registry_store::{BuildRepo, BuildWrite, Job, JobRepo, LifecycleRepo, Outbox, SqlStore};
 use registry_types::event::priority;
-use registry_types::time::{Clock, OffsetClock};
+use registry_types::time::{Clock, OffsetClock, SharedClock};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use sqlx::{Column, Connection, Row};
@@ -522,8 +522,11 @@ async fn a_quarantine_spends_no_more_than_the_budget() {
         clock.set(clock.now() + HOUR);
         let newer = ppm_path("prox", "depq", "1.1");
         reg.wait_text(&newer, |_| true).await;
+        ua_get(&reg, &newer).await;
+        wait_builds(&reg, 60, |j| of(j, "depq").len() == 2).await;
         publish(&reg, "cran", "hdep", "1.1", "").await;
         quiet(&reg).await;
+        build_on(&reg, image("4.5"), "4.5.1").await;
         let dep = holder(&reg, "prox", "depq", "depq_1.0.tar.gz").await.id;
         let hdep = holder(&reg, "cran", "hdep", "hdep_1.0.tar.gz").await.id;
         for d in [dep, hdep] {
@@ -708,7 +711,7 @@ async fn a_quarantine_plans_what_it_holds_in_pages() {
         }
         assert_eq!(pages, [200, 200, 50], "{b:?}");
         drop(st);
-        let reg = reg.restart(&text).await;
+        let reg = restart_later(reg, &text).await;
         let until = Instant::now() + Duration::from_secs(120);
         loop {
             let jobs = reg.jobs("build.plan").await;
@@ -821,6 +824,13 @@ async fn a_failed_rebuild_changes_nothing() {
     }
 }
 
+/// Another process, two days on: the lease of [`sched::stand_down`] ended.
+async fn restart_later(reg: Reg, text: &str) -> Reg {
+    let now = reg.state().clock.now();
+    let clock = Arc::new(OffsetClock::at(now + 2 * sched::DAY_MS));
+    reg.restart_clocked(text, clock).await
+}
+
 /// Criterion 19 (P2): the process ends after it recorded a rebuild and
 /// before anything planned it: the plan was recorded with it, and the binary
 /// takes the name after the restart. The plan is of that build alone (ruling
@@ -862,7 +872,7 @@ async fn a_crash_after_a_rebuild_loses_nothing() {
         assert_eq!(run_one(&reg, &runner).await.as_deref(), Some("linker"));
         drop(runner);
         assert!(body(&reg, &live("linker")).await == first, "nobody planned");
-        let reg = reg.restart(&text).await;
+        let reg = restart_later(reg, &text).await;
         let until = Instant::now() + Duration::from_secs(60);
         while body(&reg, &live("linker")).await == first {
             assert!(Instant::now() < until, "{b:?}: never replaced");
@@ -1062,6 +1072,78 @@ async fn a_refused_rebuild_is_reported_once() {
     }
 }
 
+fn lifecycle(reg: &Reg, clock: SharedClock) -> Lifecycle<SqlStore> {
+    let st = reg.state();
+    let blobs = BlobStore::local(&reg.blob_dir()).unwrap();
+    let scanners = st.lifecycle().scanners().to_vec();
+    Lifecycle::new(st.store.clone(), blobs, scanners, clock)
+}
+
+/// The registry's planner, over another lifecycle.
+fn builds_by(reg: &Reg, lc: Lifecycle<SqlStore>, clock: SharedClock) -> Builds<SqlStore> {
+    let st = reg.state();
+    let repos = Repos::new(
+        st.store.clone(),
+        BlobStore::local(&reg.blob_dir()).unwrap(),
+        lc,
+        registry_server::app::type_registry(),
+        clock.clone(),
+        openseat_telemetry::Metrics::global(),
+        1 << 24,
+        4,
+        reg.base.clone(),
+    );
+    let cfg = st.builds.config().clone();
+    Builds::new(st.store.clone(), repos, cfg, clock)
+}
+
+/// The plan of `appr` finds its dependency's rebuild put in place by
+/// `appd`'s own plan between its look and its commit (each built key brings
+/// a plan, so this is common): it is done, and nothing is tried again later.
+/// Moved in between by something else, the same binary is replaced at the
+/// next try.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_race_is_no_reason_to_come_back() {
+    for b in backends() {
+        for other_plan in [true, false] {
+            let (reg, clock, [appd, appr], news) = two_waiting(b).await;
+            let st = reg.state();
+            let own = st.builds.clone();
+            let job = replan(&reg, &appd).await;
+            let mut hook: Option<BoxFuture<'static, ()>> = Some(if other_plan {
+                Box::pin(async move { drop(own.plan(&job).await.unwrap()) })
+            } else {
+                let was = holder(&reg, "cran", "appd", &file("appd")).await;
+                let st = reg.state();
+                Box::pin(async move {
+                    let p = registry_types::Principal::bootstrap_admin();
+                    let yank = registry_types::Transition::Yank;
+                    let lc = st.lifecycle();
+                    lc.transition(&p, was.id, yank, was.revision, None)
+                        .await
+                        .unwrap();
+                })
+            });
+            let hooked = Arc::new(HookClock {
+                inner: clock.clone(),
+                hook: std::sync::Mutex::new(Box::new(move || hook.take())),
+            });
+            let builds = builds_by(&reg, lifecycle(&reg, hooked), clock.clone());
+            let ob = builds.plan(&replan(&reg, &appr).await).await.unwrap();
+            let again = |j: &registry_store::NewJob| j.payload["later"].is_number();
+            assert!(!ob.jobs.iter().any(again), "{b:?} {other_plan}: {ob:?}");
+            for (p, bytes) in ["appd", "appr"].into_iter().zip(&news) {
+                let now = holder(&reg, "cran", p, &file(p)).await;
+                assert_eq!(digest_of(&reg, &now).await, digest(bytes), "{p}");
+            }
+            let n = superseded(&reg, 0, "appd").await.len();
+            assert_eq!(n, 1, "{b:?} {other_plan}: replaced once");
+            drop(st);
+            reg.stop().await;
+        }
+    }
+}
+
 /// Ruling F787: a policy that cannot be asked now is asked three times for
 /// one package and then for no other in that plan, which ends in time and
 /// comes back later, by itself, five times at most. Then it is reported. One
@@ -1080,27 +1162,8 @@ async fn a_policy_that_is_busy_ends_no_plan_and_no_loop() {
             transient: true,
         }));
         let st = reg.state();
-        let blobs = BlobStore::local(&reg.blob_dir()).unwrap();
-        let scanners = st.lifecycle().scanners().to_vec();
-        let lc = Lifecycle::new(st.store.clone(), blobs.clone(), scanners, clock.clone())
-            .decide_runner(told.clone());
-        let repos = Repos::new(
-            st.store.clone(),
-            blobs,
-            lc,
-            registry_server::app::type_registry(),
-            clock.clone(),
-            openseat_telemetry::Metrics::global(),
-            1 << 24,
-            4,
-            reg.base.clone(),
-        );
-        let builds: Builds<SqlStore> = Builds::new(
-            st.store.clone(),
-            repos,
-            st.builds.config().clone(),
-            clock.clone(),
-        );
+        let lc = lifecycle(&reg, clock.clone()).decide_runner(told.clone());
+        let builds = builds_by(&reg, lc, clock.clone());
         let refusals = |ob: &Outbox| {
             let of = ob.builds.iter();
             of.filter(|w| matches!(w, BuildWrite::Refused(_))).count()

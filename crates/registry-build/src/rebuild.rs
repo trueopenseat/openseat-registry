@@ -216,14 +216,14 @@ impl<S: Store + Send + Sync> Builds<S> {
                 Err(e) => e,
             };
             match refused.code {
-                // It moved since it was read: evaluated under a new policy,
-                // yanked, replaced. What is there now decides.
+                // It moved since it was read: another plan put the wanted one
+                // there, or it was evaluated under a new policy, yanked or
+                // quarantined. What is there now decides.
                 RegistryCode::ConflictRevision => match self.place(repo, at).await? {
-                    Place::Held(now) if now.digest == old.digest && !now.is_wanted(base) => {
-                        decision = now.decision;
-                    }
-                    Place::Held(now) if now.digest == old.digest => return Ok(Replaced::Left),
-                    _ => return Ok(Replaced::Later(None)),
+                    Place::Held(now) if now.is_wanted(base) => return Ok(Replaced::Done),
+                    Place::Held(now) if now.digest == old.digest => decision = now.decision,
+                    Place::Taken => return Ok(Replaced::Left),
+                    Place::Held(_) | Place::Free => return Ok(Replaced::Later(None)),
                 },
                 RegistryCode::PolicyEvaluationFailed if is_transient(&refused) => {
                     unjudged = Some(refusal(refused.code, &refused));

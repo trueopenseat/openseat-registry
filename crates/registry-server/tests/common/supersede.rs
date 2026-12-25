@@ -8,7 +8,8 @@ use registry_lifecycle::policy::{
 };
 use registry_lifecycle::{SupersedeCause, Supersession};
 use registry_store::{Decision, LifecycleRepo};
-use registry_types::{Digest, Result};
+use registry_types::time::{Clock, OffsetClock};
+use registry_types::{Digest, Millis, Result};
 use serde_json::Value;
 use sqlx::Connection;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -110,26 +111,26 @@ pub async fn supersede(
 
 /// A `[decide]` runner that answers what it was last told, counting.
 pub struct Told {
-    pub answer: Mutex<Result<ScriptAnswer, ScriptFault>>,
+    pub answer: Mutex<std::result::Result<ScriptAnswer, ScriptFault>>,
     pub asked: AtomicUsize,
 }
 
 impl DecideRunner for Told {
-    fn check<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<i64, CheckError>> {
+    fn check<'a>(&'a self, _: &'a str) -> BoxFuture<'a, std::result::Result<i64, CheckError>> {
         Box::pin(async { Ok(1) })
     }
     fn decide<'a>(
         &'a self,
         _: &'a DecideScript,
         _: Value,
-    ) -> BoxFuture<'a, Result<ScriptAnswer, ScriptFault>> {
+    ) -> BoxFuture<'a, std::result::Result<ScriptAnswer, ScriptFault>> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { self.answer.lock().unwrap().clone() })
     }
 }
 
 impl Told {
-    pub fn that(answer: Result<ScriptAnswer, ScriptFault>) -> Arc<Self> {
+    pub fn that(answer: std::result::Result<ScriptAnswer, ScriptFault>) -> Arc<Self> {
         Arc::new(Self {
             answer: Mutex::new(answer),
             asked: AtomicUsize::new(0),
@@ -146,4 +147,24 @@ pub async fn asks_a_script(reg: &Reg, repo: &str) {
         .send(put.header("content-type", "application/toml").body(toml))
         .await;
     assert!(r.status.is_success(), "{}", r.json());
+}
+
+/// Runs between what a writer read and its commit; `None`: no more.
+pub type Hook = Box<dyn FnMut() -> Option<BoxFuture<'static, ()>> + Send>;
+
+/// A clock that runs `hook` inside each reading: a writer reads it between
+/// what it judges by and its commit.
+pub struct HookClock {
+    pub inner: Arc<OffsetClock>,
+    pub hook: Mutex<Hook>,
+}
+
+impl Clock for HookClock {
+    fn now(&self) -> Millis {
+        let hook = (self.hook.lock().unwrap())();
+        if let Some(f) = hook {
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f));
+        }
+        self.inner.now()
+    }
 }
