@@ -784,8 +784,13 @@ async fn a_releases_binary_in_a_cran_repository_is_told_and_removed() {
         let of = seen["provenance"]["cache_key"].as_str().unwrap();
         assert!(of.ends_with(":bioc-3.22"), "{of}");
         assert_eq!(reg.transition(&id, "quarantine").await.status, 200);
-        let gone = |t: &str| !t.contains("Package: plainBio\n");
-        build::wait_text(&reg, &format!("{cran}/PACKAGES"), 60, gone).await;
+        // It was the listing's only package.
+        let list = format!("{cran}/PACKAGES");
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while reg.get(&list).await.status != StatusCode::NOT_FOUND {
+            assert!(std::time::Instant::now() < end, "still listed");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         let r = reg.get(&format!("{cran}/plainBio_1.0.tar.gz")).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN);
         assert!(
