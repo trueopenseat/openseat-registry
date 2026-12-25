@@ -73,11 +73,11 @@
   this limit; the decision view and the coverage report say which packages
   wait for it. Off by default: switch it on with `[build] bioconductor =
   true` once every node runs this version. A node of an older version writes
-  a release's listing without its binaries. Switching it on also builds the
-  packages published before. In a proxy, fetching a software package builds it. These
-  builds run in the backlog: set `daily_cpu_hours` to limit them, since
-  without it only `max_concurrent` does. See README.md,
-  "Bioconductor releases".
+  a release's listing without its binaries, and a dated view it wrote stays
+  that way. Switching it on also builds the packages published before. In a
+  proxy, fetching a software package builds it. These builds run in the
+  backlog: set `daily_cpu_hours` to limit them, since without it only
+  `max_concurrent` does. See README.md, "Bioconductor releases".
 
 ### Known limitations
 

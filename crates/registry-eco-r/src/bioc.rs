@@ -66,9 +66,16 @@ pub fn tree_of(package: &str, version: &str, filename: &str) -> Option<&'static 
 /// `bioc/<target>/<r-minor>/…` as in another tree.
 pub fn binary_filename(package: &str, version: &str, target: &str, r_minor: &str) -> String {
     format!(
-        "{SOFTWARE}/{target}+{r_minor}+{}",
+        "{}{}",
+        binary_prefix(target, r_minor),
         source_filename(package, version)
     )
+}
+
+/// What the name of every binary for `target` and `r_minor` begins with,
+/// before `<package>_<version>.tar.gz`.
+pub fn binary_prefix(target: &str, r_minor: &str) -> String {
+    format!("{SOFTWARE}/{target}+{r_minor}+")
 }
 
 /// The target and R minor of a stored binary of the software tree.

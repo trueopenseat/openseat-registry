@@ -1015,8 +1015,15 @@ impl BuildRepo for SqlStore {
         &self,
         repo: RepoId,
         decision: Option<DecisionId>,
+        binaries: &[String],
     ) -> StoreResult<Vec<MissingSource>> {
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        if binaries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: Vec<String> = (0..binaries.len())
+            .map(|i| format!("${} || d.package || '_' || d.version || '.tar.gz'", i + 3))
+            .collect();
+        let sql = format!(
             "SELECT d.package, d.version, w.package AS missing
              FROM build_watches w JOIN decisions d ON d.id = w.decision_id
              WHERE w.repo_id = $1 AND ($2 = '' OR w.decision_id = $2)
@@ -1025,14 +1032,22 @@ impl BuildRepo for SqlStore {
                     SELECT package FROM membership
                     WHERE repo_id = $1 AND removed_seq IS NULL AND yanked = 0
                         AND filename IN ({}))
+                AND (SELECT COUNT(*) FROM decisions b
+                     WHERE b.repo_id = d.repo_id AND b.package = d.package
+                        AND b.version = d.version AND b.current = 1
+                        AND b.filename IN ({})) < {}
              ORDER BY d.package, d.version, w.package",
-            source_names()
-        )))
-        .bind(repo.to_string())
-        .bind(decision.map(|d| d.to_string()).unwrap_or_default())
-        .fetch_all(&self.readers)
-        .await
-        .map_err(map_error)?;
+            source_names(),
+            names.join(", "),
+            binaries.len()
+        );
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(repo.to_string())
+            .bind(decision.map(|d| d.to_string()).unwrap_or_default());
+        for b in binaries {
+            q = q.bind(b.clone());
+        }
+        let rows = q.fetch_all(&self.readers).await.map_err(map_error)?;
         rows.iter()
             .map(|r| {
                 Ok(MissingSource {

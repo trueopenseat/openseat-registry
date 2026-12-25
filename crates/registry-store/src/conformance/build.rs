@@ -2084,12 +2084,15 @@ pub async fn release_sources_are_planned_and_found<S: Store>(s: &S) {
         assert_eq!(watched.is_empty(), held, "{package}");
     }
     // What a source waits for: names the repository holds no source of.
-    let waits = async |repo: &registry_types::id::RepoId, d| {
-        let got = s.missing_sources(*repo, d).await.unwrap();
+    let one = ["bioc/ubuntu-24.04-x86_64+4.5+".to_owned()];
+    let two = [one[0].clone(), "bioc/rhel-9-arm64+4.5+".to_owned()];
+    let waits_on = async |repo: &registry_types::id::RepoId, d, on: &[String]| {
+        let got = s.missing_sources(*repo, d, on).await.unwrap();
         got.into_iter()
             .map(|w| (w.package, w.version, w.missing))
             .collect::<Vec<_>>()
     };
+    let waits = async |repo: &registry_types::id::RepoId, d| waits_on(repo, d, &one).await;
     let missing = [("soft".to_owned(), "1.0".to_owned(), "built".to_owned())];
     assert_eq!(waits(&hosted.id, None).await, missing);
     assert_eq!(waits(&hosted.id, Some(watcher)).await, missing);
@@ -2108,6 +2111,20 @@ pub async fn release_sources_are_planned_and_found<S: Store>(s: &S) {
         missing,
         "a dependency it holds is watched, not missing"
     );
+    // With its binaries it waits for nothing: with each wanted one, and of
+    // its own version.
+    for (n, file, on_one, on_two) in [
+        (230, "bioc/ubuntu-24.04-x86_64+4.5+soft_0.9.tar.gz", 1, 1),
+        (231, "bioc/ubuntu-24.04-x86_64+4.5+soft_1.0.tar.gz", 0, 1),
+        (232, "bioc/rhel-9-arm64+4.5+soft_1.0.tar.gz", 0, 0),
+    ] {
+        let version = if n == 230 { "0.9" } else { "1.0" };
+        publish_file(s, &hosted, "soft", version, Some(file), digest(n)).await;
+        for (on, want) in [(&one[..], on_one), (&two[..], on_two), (&[], 0)] {
+            let got = waits_on(&hosted.id, Some(watcher), on).await;
+            assert_eq!(got.len(), want, "{file} {on:?}");
+        }
+    }
 
     let request = |version: &str| {
         BuildWrite::Request(BuildRequest {

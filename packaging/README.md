@@ -851,8 +851,10 @@ them. But:
 - a build that a runner leases from it fails, and is retried later.
 
 If this happened, or after a rollback to an older version, upgrade every
-node, switch Bioconductor off, restart, and on again: the binaries are
-listed again and what is missing is built.
+node, switch Bioconductor off, restart, and on again: the live listings
+have the binaries again and what is missing is built. A dated view is
+written once, when its day closes: one that an older node wrote keeps
+lacking the binaries, and nothing repairs it.
 
 ## Binary import (E06 story 6.4)
 

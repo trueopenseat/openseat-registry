@@ -601,12 +601,21 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
         let before = row(&reg).await;
         assert!(before["r_minors"][0].is_object(), "{before}");
 
+        // One linking to another that is yanked later: it has its binaries
+        // and waits for nothing.
+        let hdrs = soft(&reg, "bioc", "3.22", "hdrs", "1.0", "").await;
+        let linker = soft(&reg, "bioc", "3.22", "linker", "1.0", "LinkingTo: hdrs\n").await;
+        wait_builds(&reg, 60, |j| j.len() == 6).await;
+        run(&r, 4).await;
+        listed(&reg, &bin("bioc", "3.22", NOBLE), "linker", "1.0").await;
+        assert_eq!(reg.transition(&hdrs, "yank").await.status, 200);
+
         // A release holds a package the report misses, one that is
         // covered at a newer version, and one that fails.
         soft(&reg, "bioc", "3.22", "missing", "1.0", "").await;
         soft(&reg, "bioc", "3.22", "shared", "2.0", "").await;
         soft(&reg, "bioc", "3.22", "badBio", "1.0", "").await;
-        wait_builds(&reg, 60, |j| j.len() == 8).await;
+        wait_builds(&reg, 60, |j| j.len() == 12).await;
         run(&r, 6).await;
         listed(&reg, &bin("bioc", "3.22", NOBLE), "missing", "1.0").await;
         let after = row(&reg).await;
@@ -616,7 +625,7 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
 
         // A runner has one build of `running` when it is switched off.
         soft(&reg, "bioc", "3.22", "running", "1.0", "").await;
-        wait_builds(&reg, 60, |j| j.len() == 10).await;
+        wait_builds(&reg, 60, |j| j.len() == 14).await;
         let by_hand = build::worker_token(&reg, "by-hand").await;
         let running = lease(&reg, &by_hand, NOBLE).await;
         assert_eq!(running.payload["source"]["package"], "running");
@@ -636,8 +645,10 @@ async fn releases_switched_off_and_on_leave_cran_alone() {
             soft(&reg, "bioc", "3.22", p, "1.0", "Imports: R6\n").await;
         }
         sched::publish(&reg, "internal-r", "waits", "1.0", "").await;
-        wait_builds(&reg, 60, |j| j.len() == 14).await;
+        wait_builds(&reg, 60, |j| j.len() == 18).await;
         quiet(&reg).await;
+        assert!(has(&reg, &bin("bioc", "3.22", NOBLE), "linker").await);
+        assert!(reg.decision(&linker).await["not_built"].is_null());
         // What waits for a package the release does not hold, counted.
         let report = releases(&reg).await;
         assert_eq!(report["built"], true);

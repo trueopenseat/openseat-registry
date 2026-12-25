@@ -322,6 +322,14 @@ pub fn plan_on_publish(cfg: &BuildConfig, repo: &Repository, d: &Decision) -> Ou
     ob
 }
 
+/// The tier of the builds of a Bioconductor release repository (story 6.5).
+fn release_tier(kind: RepoKind) -> Tier {
+    match kind {
+        RepoKind::Hosted => Tier::Hosted,
+        _ => Tier::OnDemand,
+    }
+}
+
 /// The `build.demand` job of a binary demand record (E05), when the
 /// on-demand tier is enabled and the wanted target and R minor are built.
 pub fn demand_job_for(
@@ -697,10 +705,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             // Story 6.5 crit 2: the release's one R minor (no window; F36),
             // on every target with an image for it. A proxy's sources are
             // wanted on demand ([`Self::admit`] bounds how many a day).
-            let tier = match repo.kind {
-                RepoKind::Hosted => Tier::Hosted,
-                _ => Tier::OnDemand,
-            };
+            let tier = release_tier(repo.kind);
             for t in &self.cfg.targets {
                 want(&t.name, r_minor, tier);
             }
@@ -2046,17 +2051,31 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// waits for: its repository holds no source of them. Empty while
     /// releases are not built (story 6.5).
     pub async fn missing_dependencies(&self, repo: RepoId, id: DecisionId) -> Result<Vec<String>> {
-        let built = match self.store.repository(repo).await? {
-            Some(r) => Home::of(&r).is_some_and(|h| {
-                h.family() == Family::Bioconductor && self.cfg.builds_for(h.family())
-            }),
-            None => false,
-        };
-        if !built {
+        let Some(repository) = self.store.repository(repo).await? else {
             return Ok(Vec::new());
-        }
-        let rows = self.store.missing_sources(repo, Some(id)).await?;
+        };
+        let wanted = self.release_binaries(&repository);
+        let rows = self.store.missing_sources(repo, Some(id), &wanted).await?;
         Ok(rows.into_iter().map(|r| r.missing).collect())
+    }
+
+    /// What the names of the binaries begin with that a package of the
+    /// release `repo` is built for now ([`Self::wants`]). Empty for a
+    /// repository of another type, and while releases are not built.
+    fn release_binaries(&self, repo: &Repository) -> Vec<String> {
+        let Some(Home::Release { r_minor, .. }) = Home::of(repo) else {
+            return Vec::new();
+        };
+        let tier = Some(release_tier(repo.kind));
+        self.cfg
+            .targets
+            .iter()
+            .filter_map(|t| {
+                self.cfg
+                    .in_scope(Family::Bioconductor, &t.name, &r_minor, tier)
+            })
+            .map(|s| registry_eco_r::bioc::binary_prefix(&s.target.name, &r_minor))
+            .collect()
     }
 
     /// Per active release repository, what is not built because it needs a
@@ -2081,7 +2100,10 @@ impl<S: Store + Send + Sync> Builds<S> {
             out.push(coverage::Release::of(
                 format!("{org}/{}", repo.name),
                 release,
-                &self.store.missing_sources(repo.id, None).await?,
+                &self
+                    .store
+                    .missing_sources(repo.id, None, &self.release_binaries(&repo))
+                    .await?,
             ));
         }
         out.sort_by(|a, b| a.repository.cmp(&b.repository));
