@@ -105,15 +105,7 @@ impl InternalHandler for BuildExamineHandler {
         &'a self,
         job: &'a Job,
     ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
-        Box::pin(async move {
-            // Test fixture: a node playing the previous release has no
-            // worker of this kind, so the job waits for a newer one.
-            #[cfg(feature = "test-fixtures")]
-            while self.0.own_requirements_only() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            self.0.examine(job).await
-        })
+        Box::pin(self.0.examine(job))
     }
 }
 
@@ -884,6 +876,40 @@ async fn evict_view_cache(state: &AppState, idle: Duration) {
     }
 }
 
+/// Test fixture: a `build.examine` worker that is not there while the node
+/// plays the previous release, which has none: what is queued stays so.
+#[cfg(feature = "test-fixtures")]
+async fn examine_unless_old(
+    jobs: registry_jobs::Jobs<SqlStore>,
+    holder: String,
+    handler: Arc<dyn InternalHandler>,
+    rx: watch::Receiver<bool>,
+    builds: registry_build::Builds<SqlStore>,
+) {
+    let stopping = || *rx.borrow() || rx.has_changed().is_err();
+    let pause = Duration::from_millis(50);
+    while !stopping() {
+        if builds.own_requirements_only() {
+            tokio::time::sleep(pause).await;
+            continue;
+        }
+        let (stop, stopped) = watch::channel(false);
+        let run =
+            jobs.run_internal_up_to(kind::BUILD_EXAMINE, &holder, handler.clone(), stopped, None);
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                () = &mut run => break,
+                () = tokio::time::sleep(pause) => {
+                    if stopping() || builds.own_requirements_only() {
+                        let _ = stop.send(true);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn start_workers(
     state: &Arc<AppState>,
     n: u32,
@@ -925,6 +951,14 @@ fn start_workers(
             let handler = handler.clone();
             let rx = rx.clone();
             let holder = format!("{}/{name}-{i}", state.instance);
+            #[cfg(feature = "test-fixtures")]
+            if k == kind::BUILD_EXAMINE {
+                let builds = state.builds.clone();
+                handles.push(tokio::spawn(examine_unless_old(
+                    jobs, holder, handler, rx, builds,
+                )));
+                continue;
+            }
             // E06 story 6.2 review F206: with two fetch workers or more,
             // the first is kept for fetches above the pre-scan band (a
             // client's first fetch), so seeds and build-driven prefetches

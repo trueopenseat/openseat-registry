@@ -7,8 +7,9 @@
 //! failed key is kept (the negative cache) until an input changes, and the
 //! list is one: a key whose list now is none it failed with is built again
 //! ([`fingerprint`]). A key is compared for that once per failure and rule
-//! set ([`examined_stamp`], [`unexamined`]); the comparison is a job of its
-//! own, asked for by the retry sweep ([`to_examine`]).
+//! set ([`examined_stamp`]), and once a day after that, should a change have
+//! been missed; the comparison is a job of its own, asked for by the retry
+//! sweep ([`to_examine`]).
 
 use registry_repo::sysreqs::{self, Platform, Rules};
 use registry_store::{BuildExamination, BuildState, BuildSubject, SYSREQS_EXAMINED};
@@ -28,27 +29,34 @@ pub(crate) fn examined_stamp() -> String {
     format!("{SYSREQS_SCHEME}:{}", sysreqs::rules().version())
 }
 
-/// Whether `s` is a failed key not examined under `stamp` yet. One whose
-/// job is leased still is left for a later sweep: its row cannot be
-/// reopened until the job ends.
-pub(crate) fn unexamined(s: &BuildSubject, stamp: &str) -> bool {
-    s.key_state == Some(BuildState::Failed)
-        && s.job_state != Some(JobState::Leased)
-        && s.key_failure
-            .as_ref()
-            .and_then(|f| f[SYSREQS_EXAMINED].as_str())
-            != Some(stamp)
+/// Whether `s` is a failed key that can be examined. One whose job is
+/// leased still is left for a later sweep: its row cannot be reopened until
+/// the job ends.
+pub(crate) fn examinable(s: &BuildSubject) -> bool {
+    s.key_state == Some(BuildState::Failed) && s.job_state != Some(JobState::Leased)
 }
 
-/// Which of the `stale` keys the sweep asks to have compared now, at most
+/// Whether the failed key `s` was compared under `stamp`.
+pub(crate) fn examined(s: &BuildSubject, stamp: &str) -> bool {
+    let failure = s.key_failure.as_ref();
+    failure.and_then(|f| f[SYSREQS_EXAMINED].as_str()) == Some(stamp)
+}
+
+/// How long a comparison holds. A plan compares a key whenever a dependency
+/// changes; a node of an earlier release that handles the change (after a
+/// rollback, say) compares nothing and takes the watch away. Compared again
+/// this much later, the key is found (follow-up review N1).
+const EXAMINE_AGAIN_MS: Millis = 86_400_000;
+
+/// Which of the `failed` keys the sweep asks to have compared now, at most
 /// `max` waiting at once (those queued or running count). `asked` holds the
 /// last `build.examine` job of each key. First the failures never asked for
-/// under `stamp`, then those whose job ended without a
-/// comparison (it went dead, or its node does not build the target) at
-/// least `retry` ago, the longest ago first: none holds the page, and none
-/// is given up.
+/// under `stamp`; then those whose job ended without a comparison (it went
+/// dead, its node does not build the target, or no plan met the key) at
+/// least `retry` ago; then those compared a day ago; the longest ago first.
+/// None holds the page, and none is given up.
 pub(crate) fn to_examine<'a>(
-    stale: &[&'a BuildSubject],
+    failed: &[&'a BuildSubject],
     asked: &[BuildExamination],
     stamp: &str,
     retry: Millis,
@@ -58,49 +66,64 @@ pub(crate) fn to_examine<'a>(
     let asked: HashMap<&str, &BuildExamination> =
         asked.iter().map(|a| (a.cache_key.as_str(), a)).collect();
     let mut waiting = 0;
-    let mut due: Vec<(Millis, &BuildSubject)> = Vec::new();
-    for s in stale {
-        let Some(a) = asked.get(s.cache_key.as_str()) else {
-            due.push((0, s));
-            continue;
-        };
-        match a.state {
-            JobState::Queued | JobState::Leased => waiting += 1,
-            JobState::Failed => {}
-            _ => {
-                let ended = a.finished_at.unwrap_or(0);
-                if a.stamp != stamp || s.key_updated_at.is_some_and(|at| at > ended) {
-                    // It was for other rules, or for another failure.
-                    due.push((0, s));
-                } else if ended.saturating_add(retry) <= now {
-                    due.push((ended, s));
-                }
+    let mut due: Vec<(bool, Millis, &BuildSubject)> = Vec::new();
+    for s in failed {
+        let known = examined(s, stamp);
+        let a = asked.get(s.cache_key.as_str());
+        match a.map(|a| a.state) {
+            Some(JobState::Queued | JobState::Leased) => {
+                waiting += 1;
+                continue;
             }
+            Some(JobState::Failed) => continue,
+            _ => {}
+        }
+        let failed_at = s.key_updated_at.unwrap_or(0);
+        // The last job, unless it was for other rules or another failure.
+        let ended = a
+            .filter(|a| a.stamp == stamp)
+            .map(|a| a.finished_at.unwrap_or(0))
+            .filter(|ended| *ended >= failed_at);
+        let (since, wait) = match (known, ended) {
+            (false, None) => (0, 0),
+            (false, Some(ended)) => (ended, retry),
+            (true, ended) => (ended.unwrap_or(failed_at), EXAMINE_AGAIN_MS),
+        };
+        if since.saturating_add(wait) <= now {
+            due.push((known, since, s));
         }
     }
-    due.sort_by_key(|(at, _)| *at);
+    due.sort_by_key(|(known, since, _)| (*known, *since));
     due.truncate(max.saturating_sub(waiting));
-    due.into_iter().map(|(_, s)| s).collect()
+    due.into_iter().map(|(_, _, s)| s).collect()
 }
 
-/// The most re-plans the sweep queues of one blocked build
-/// ([`replan_due`]).
-const MAX_REPLANS: i64 = 8;
+/// How many re-plans of one blocked build back off ([`replan_due`]); from
+/// then on there is one a day.
+const REPLANS_BACKING_OFF: i64 = 8;
+
+const REPLAN_DAILY_MS: i64 = 86_400_000;
 
 /// The wait after the first of them; it doubles with each.
 const REPLAN_AFTER_MS: i64 = 300_000;
 
 /// Whether a build dead with `result`, blocked by one that goes on, is
 /// planned again now, and how many re-plans it had. The first is at once;
-/// a plan that wants the build re-arms it, so one still dead was lost or is
-/// wanted by nothing (its request was pruned, its key changed): it is tried
-/// again after 5 minutes, doubling, eight times in all (over ten hours). A
-/// later want plans it itself.
+/// a plan that wants the build re-arms it, so one still dead was lost, is
+/// wanted by nothing (its request was pruned, its key changed) or cannot be
+/// planned now (a dependency is yanked). It is tried again after 5 minutes,
+/// doubling, eight times in all (over ten hours), then once a day: what can
+/// be planned again later is found, whatever kept it (follow-up review N3).
 pub(crate) fn replan_due(result: Option<&Value>, now: Millis) -> (bool, i64) {
     let member = |m: &str| result.and_then(|r| r[m].as_i64()).unwrap_or(0);
     let n = member("replans");
-    let next = member("replanned_at").saturating_add(REPLAN_AFTER_MS << (n - 1).clamp(0, 30));
-    (n == 0 || (n < MAX_REPLANS && next <= now), n)
+    let wait = if n < REPLANS_BACKING_OFF {
+        REPLAN_AFTER_MS << (n - 1).max(0)
+    } else {
+        REPLAN_DAILY_MS
+    };
+    let next = member("replanned_at").saturating_add(wait);
+    (n == 0 || next <= now, n)
 }
 
 /// A list of distribution packages as a set: the sha256 hex of the sorted
@@ -197,9 +220,9 @@ mod tests {
         }
     }
 
-    /// F515, F517: no stamp, another scheme's and another rule set's are
-    /// stale; the current one is not. Nor is a key that is not failed, or
-    /// whose job is still leased, examined.
+    /// F515, F517: with no stamp, another scheme's or another rule set's, a
+    /// failed key was not compared; with the current one it was. A key that
+    /// is not failed, or whose job is still leased, is not examined.
     #[test]
     fn a_failed_key_is_examined_once_per_rule_set() {
         let now = examined_stamp();
@@ -214,19 +237,17 @@ mod tests {
             stamped(&format!("1:{version}")),
             stamped("2:r-hub/r-system-requirements@0000 (2020-01-01)"),
         ] {
-            assert!(
-                unexamined(&subject(failed, done, stale.clone()), &now),
-                "{stale}"
-            );
+            let s = subject(failed, done, stale.clone());
+            assert!(examinable(&s) && !examined(&s, &now), "{stale}");
         }
-        assert!(!unexamined(&subject(failed, done, stamped(&now)), &now));
+        assert!(examined(&subject(failed, done, stamped(&now)), &now));
         let fresh = json!({ "class": "compile" });
         for (state, job) in [
             (None, JobState::Dead),
             (Some(BuildState::Built), done),
             (failed, JobState::Leased),
         ] {
-            assert!(!unexamined(&subject(state, job, fresh.clone()), &now));
+            assert!(!examinable(&subject(state, job, fresh.clone())));
         }
     }
 
@@ -267,11 +288,28 @@ mod tests {
         assert_eq!(pick(5_000, 100), ["k4", "k5", "k6", "k2", "k0"]);
         assert_eq!(pick(5_000, 3), ["k4", "k5"], "one is waiting");
         assert!(pick(5_000, 1).is_empty());
+        // Follow-up review N1: compared, a key is compared again a day
+        // after, behind every other; with no job of its own, a day after it
+        // failed.
+        let day = EXAMINE_AGAIN_MS;
+        let mut all = all.clone();
+        for i in [2, 5] {
+            all[i].key_failure = Some(json!({ (SYSREQS_EXAMINED): "2:now" }));
+        }
+        let failed: Vec<&BuildSubject> = all.iter().collect();
+        let pick = |now| -> Vec<&str> {
+            let due = to_examine(&failed, &asked, "2:now", 1_000, now, 100);
+            due.iter().map(|s| s.cache_key.as_str()).collect()
+        };
+        assert_eq!(pick(day + 99), ["k4", "k6", "k0"]);
+        assert_eq!(pick(day + 100), ["k4", "k6", "k0", "k5"]);
+        assert_eq!(pick(day + 200), ["k4", "k6", "k0", "k5", "k2"]);
     }
 
-    /// F519: the re-plans of a blocked build back off and end.
+    /// F519, follow-up review N3: the re-plans of a blocked build back off to
+    /// one a day, and never end.
     #[test]
-    fn a_blocked_build_is_planned_again_a_bounded_number_of_times() {
+    fn a_blocked_build_is_planned_again_ever_more_rarely() {
         let mut result = json!({ "blocked_by": {} });
         let mut at = Vec::new();
         for minute in 0..3 * 24 * 60 {
@@ -283,7 +321,7 @@ mod tests {
                 result["replanned_at"] = json!(now);
             }
         }
-        assert_eq!(at, [0, 5, 15, 35, 75, 155, 315, 635]);
+        assert_eq!(at, [0, 5, 15, 35, 75, 155, 315, 635, 2075, 3515]);
         assert!(replan_due(None, 0).0);
     }
 

@@ -778,8 +778,8 @@ async fn what_an_old_nodes_worker_takes_is_not_lost() {
 }
 
 /// F519 (review E2): a dependant nothing wants any more, blocked by a build
-/// that was reopened and built, is planned again a bounded number of times;
-/// wanted again, it builds.
+/// that was reopened and built, is planned again ever more rarely, down to
+/// once a day (follow-up review N3); wanted again, it builds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_blocked_build_nothing_wants_is_not_planned_for_ever() {
     for b in backends() {
@@ -828,12 +828,12 @@ async fn a_blocked_build_nothing_wants_is_not_planned_for_ever() {
         let clock = std::sync::Arc::new(registry_types::time::OffsetClock::at(at));
         let cfg = st.builds.config().clone();
         let later = Builds::new(st.store.clone(), st.repos.clone(), cfg, clock.clone());
-        let mut last = 0;
+        let mut replans = Vec::new();
         for i in 1..=576 {
             clock.set(at + i * 300_000);
             let (_, mut ob) = later.retry_dead().await.unwrap();
             if !ob.jobs.is_empty() {
-                last = i;
+                replans.push(i);
                 let now = clock.now();
                 // Counted, not run: the registry's own clock is not there
                 // yet, and its re-plan showed that nothing wants it.
@@ -843,10 +843,12 @@ async fn a_blocked_build_nothing_wants_is_not_planned_for_ever() {
                     .unwrap();
             }
         }
-        assert!(last < 288, "still planned after a day: {last}");
+        let (backing_off, daily): (Vec<i64>, Vec<i64>) = replans.iter().partition(|i| **i < 144);
+        assert_eq!(daily.len(), 1, "one more in these two days: {replans:?}");
+        assert!(backing_off.len() <= 8, "{replans:?}");
         quiet(&reg).await;
         let now = top().await;
-        assert_eq!(now["result"]["replans"], 8, "{now}");
+        assert_eq!(now["result"]["replans"], 9, "{now}");
         assert_eq!(now["finished_at"], dead["finished_at"], "the same failure");
         // Wanted again (by its request; the day's demand was recorded).
         let mut ob = Outbox::new();
@@ -997,18 +999,128 @@ async fn examinations_are_bounded_and_dead_ones_come_back() {
         let until = Instant::now() + Duration::from_secs(120);
         loop {
             sweeps(&reg, 1).await;
-            let all = store.build_subjects(None).await.unwrap();
-            let left = all
+            let all = store.build_examinations().await.unwrap();
+            let done = all
                 .iter()
-                .filter(|s| s.key_failure.as_ref().unwrap()[SYSREQS_EXAMINED].is_null())
+                .filter(|a| a.state == registry_types::JobState::Done)
                 .count();
-            if left == 0 {
-                assert_eq!(all.len(), 150);
+            if done == 150 {
                 break;
             }
-            assert!(Instant::now() < until, "{left} never examined");
+            assert!(Instant::now() < until, "{done} of 150 examined");
         }
         assert!(asked(&other).await.0.is_empty(), "each once");
+        // Follow-up review N2: no plan met them, so none counts as
+        // compared: they are asked for again after `retry_after`.
+        let all = store.build_subjects(None).await.unwrap();
+        let stamped = |s: &registry_store::BuildSubject| {
+            s.key_failure.as_ref().unwrap()[SYSREQS_EXAMINED].is_string()
+        };
+        assert!(!all.iter().any(stamped));
+        reg.state().builds.set_own_requirements_only(true);
+        reg_clock.set(reg_clock.now() + 2 * 3_600_000);
+        assert_eq!(asked(&other).await.0.len(), 100);
+        reg.stop().await;
+    }
+}
+
+/// Follow-up review N2: a failed build that cannot be planned when it is
+/// examined (a dependency yanked; its repository read-only) was not
+/// compared. It does not count as compared: it is asked for again, and
+/// repaired once it can be planned.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_no_plan_met_is_not_taken_as_compared() {
+    for b in backends() {
+        for yanked in [true, false] {
+            let (reg, clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+            reg.state().builds.set_own_requirements_only(true);
+            hosted(&reg, REPO).await;
+            let xml = publish(&reg, REPO, "xml", "1.0", "SystemRequirements: libxml2\n").await;
+            publish(&reg, REPO, "mid", "1.0", "Imports: xml\n").await;
+            wait_builds(&reg, 60, |j| j.len() == 2).await;
+            quiet(&reg).await;
+            let fake = FakeEngine::new().needs("xml", &["libxml2-dev"]);
+            let (runner, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
+            run_all(&reg, &runner).await;
+            assert_eq!(failures(&reg).await.len(), 1);
+            let block = async |on: bool| {
+                if yanked {
+                    let t = if on { "yank" } else { "unyank" };
+                    let r = reg.transition(&xml, t).await;
+                    assert!(r.status.is_success(), "{}", r.json());
+                } else {
+                    let path = format!("/api/v1/orgs/default/repos/{REPO}");
+                    let revision = reg.admin_get(&path).await.json()["revision"].clone();
+                    let state = if on { "read_only" } else { "active" };
+                    let body = json!({ "state": state, "revision": revision });
+                    let r = reg.send_patch(&path, body).await;
+                    assert!(r.status.is_success(), "{}", r.json());
+                }
+            };
+            block(true).await;
+            reg.state().builds.set_own_requirements_only(false);
+            let store = reg.state().store.clone();
+            let until = Instant::now() + Duration::from_secs(60);
+            loop {
+                sweeps(&reg, 1).await;
+                let jobs = store.build_examinations().await.unwrap();
+                if jobs
+                    .iter()
+                    .any(|j| j.state == registry_types::JobState::Done)
+                {
+                    break;
+                }
+                assert!(Instant::now() < until, "never examined");
+            }
+            let failed = key(&reg, "mid").await.unwrap();
+            assert_eq!(failed.state, BuildState::Failed);
+            assert_eq!(
+                failed.failure.unwrap()[SYSREQS_EXAMINED],
+                Value::Null,
+                "{b:?} yanked: {yanked}: nothing was compared"
+            );
+            block(false).await;
+            clock.set(clock.now() + 2 * 3_600_000);
+            run_until_built(&reg, &runner, &["mid"]).await;
+            drop(store);
+            reg.stop().await;
+        }
+    }
+}
+
+/// Follow-up review N1: a compared failure watches its dependencies. After a
+/// rollback a node of the earlier release handles a dependency's new
+/// version: it takes the watch away and compares nothing. The build is
+/// compared again within a day of the upgrade, and repaired.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_requirement_an_old_node_handled_is_found_within_a_day() {
+    for b in backends() {
+        let (reg, clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        hosted(&reg, REPO).await;
+        let fake = FakeEngine::new().needs("needy", &["libuv1-dev"]);
+        let (runner, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
+        // Built before anything needs it, so no plan watches it as unbuilt.
+        publish(&reg, REPO, "dep", "1.0", "").await;
+        wait_builds(&reg, 60, |j| j.len() == 1).await;
+        run_until_built(&reg, &runner, &["dep"]).await;
+        let needy = publish(&reg, REPO, "needy", "1.0", "Imports: dep\n").await;
+        wait_builds(&reg, 60, |j| j.len() == 2).await;
+        run_all(&reg, &runner).await;
+        let compared = examined(&reg, "needy").await;
+        let store = reg.state().store.clone();
+        let repo = replan_job(&reg, &needy).await.repo_id.unwrap();
+        assert_eq!(store.build_watches(repo, "dep").await.unwrap().len(), 1);
+
+        reg.state().builds.set_own_requirements_only(true);
+        publish(&reg, REPO, "dep", "2.0", "SystemRequirements: libuv\n").await;
+        quiet(&reg).await;
+        assert!(store.build_watches(repo, "dep").await.unwrap().is_empty());
+        reg.state().builds.set_own_requirements_only(false);
+        sweeps(&reg, 3).await;
+        assert_eq!(key(&reg, "needy").await.unwrap(), compared, "not yet");
+        clock.set(clock.now() + 25 * 3_600_000);
+        run_until_built(&reg, &runner, &["needy"]).await;
+        drop(store);
         reg.stop().await;
     }
 }

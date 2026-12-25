@@ -2096,9 +2096,9 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// is planned again until its plan re-arms it, so a re-plan lost after
     /// its dependency's retry committed (a failed re-plan, outbox write or
     /// crash) is made good by a later sweep. One that no plan re-arms is
-    /// wanted by nothing: its re-plans back off and end
-    /// ([`requirements::replan_due`]), so such leftovers never fill the
-    /// sweep's page.
+    /// wanted by nothing, or cannot be planned now: its re-plans back off to
+    /// one a day ([`requirements::replan_due`]), so such leftovers never fill
+    /// the sweep's page.
     ///
     /// Then a bounded number of failed keys are asked to be examined
     /// ([`Self::examine_failed`]). Returns how many were queued again, and
@@ -2214,7 +2214,8 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// `build.examine` job each ([`Self::examine`]), at most
     /// [`MAX_EXAMINED_PER_SWEEP`] waiting at once. Nothing is stamped here:
     /// a key is examined once a comparison says so, and asked for again
-    /// after `retry_after` when its job ended without one. A key of a
+    /// after `retry_after` when its job ended without one, and a day after
+    /// one ([`requirements::to_examine`]). A key of a
     /// target or R minor not built now is left for when it is built again.
     async fn examine_failed(
         &self,
@@ -2226,23 +2227,24 @@ impl<S: Store + Send + Sync> Builds<S> {
             return Ok(());
         }
         let stamp = requirements::examined_stamp();
-        let stale: Vec<&registry_store::BuildSubject> = subjects
+        let failed: Vec<&registry_store::BuildSubject> = subjects
             .iter()
-            .filter(|s| {
-                requirements::unexamined(s, &stamp) && self.builds_now(&s.target, &s.r_minor)
-            })
+            .filter(|s| requirements::examinable(s) && self.builds_now(&s.target, &s.r_minor))
             .collect();
-        if stale.is_empty() {
+        if failed.is_empty() {
             return Ok(());
         }
         let asked = self.store.build_examinations().await?;
         let retry = self.cfg.retry_after_ms;
         let due =
-            requirements::to_examine(&stale, &asked, &stamp, retry, now, MAX_EXAMINED_PER_SWEEP);
+            requirements::to_examine(&failed, &asked, &stamp, retry, now, MAX_EXAMINED_PER_SWEEP);
         if !due.is_empty() {
             tracing::info!(
                 queued = due.len(),
-                unexamined = stale.len(),
+                unexamined = failed
+                    .iter()
+                    .filter(|s| !requirements::examined(s, &stamp))
+                    .count(),
                 event = "build.failures_examined",
                 "failed builds are compared with the system requirements they would be sent now"
             );
@@ -2267,7 +2269,9 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// is not wanted itself (a proxy's closure, an R minor of a
     /// dependant's window alone), through a build the key blocks. One plan
     /// a repository is enough: they see the same closure. A key that no
-    /// repository wants is stamped too; it is compared when it is wanted.
+    /// plan met (no repository wants it, one is read-only, a dependency is
+    /// yanked) was not compared and is not stamped: it is asked for again
+    /// (follow-up review N2).
     pub async fn examine(&self, job: &Job) -> Result<Outbox> {
         let mut ob = Outbox::new();
         let key = job.payload["cache_key"].as_str().unwrap_or_default();
@@ -2289,11 +2293,13 @@ impl<S: Store + Send + Sync> Builds<S> {
                     return Ok(ob);
                 }
             }
-            ob.build(BuildWrite::Examined {
-                cache_key: k.cache_key,
-                failed_at: k.updated_at,
-                stamp: requirements::examined_stamp(),
-            });
+            if !done.is_empty() {
+                ob.build(BuildWrite::Examined {
+                    cache_key: k.cache_key,
+                    failed_at: k.updated_at,
+                    stamp: requirements::examined_stamp(),
+                });
+            }
         }
         Ok(ob)
     }
