@@ -4,6 +4,7 @@
 use crate::dist::parse_filename;
 use crate::{name, version};
 use registry_repo::types::{TypeError, UpstreamCodec, UpstreamEntry};
+use registry_repo::weight;
 use serde::Deserialize;
 
 /// The `Accept` of upstream reads: JSON first, HTML for older indexes.
@@ -176,6 +177,12 @@ impl UpstreamCodec for PypiCodec {
         let text = String::from_utf8_lossy(body);
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let mut out: Vec<UpstreamEntry> = if text.trim_start().starts_with('{') {
+            if !weight::json_fits(text.as_bytes()) {
+                return Err(TypeError::new(
+                    "pypi.bad_upstream",
+                    "the page holds too many values for its size",
+                ));
+            }
             let page: JsonPage = serde_json::from_str(text)
                 .map_err(|e| TypeError::new("pypi.bad_upstream", e.to_string()))?;
             page.files

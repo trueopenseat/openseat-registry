@@ -14,6 +14,7 @@
 use crate::{name, render, version};
 use base64::Engine as _;
 use registry_repo::types::{MemberFileView, NewVersion, PackageWrite, TypeError};
+use registry_repo::weight;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -91,10 +92,12 @@ fn attachment_bundle(a: &Attachment<'_>, what: &str) -> Result<Value, TypeError>
     let not = || invalid(format!("the attachment `{what}` is not a Sigstore bundle"));
     let data: Value = a
         .get("data")
+        .filter(|raw| weight::json_fits(raw.get().as_bytes()))
         .and_then(|raw| serde_json::from_str(raw.get()).ok())
         .ok_or_else(not)?;
     match data {
         Value::Object(_) => Ok(data),
+        Value::String(s) if !weight::json_fits(s.as_bytes()) => Err(not()),
         Value::String(s) => serde_json::from_str::<Value>(&s)
             .ok()
             .filter(Value::is_object)
@@ -123,6 +126,9 @@ pub fn package_write(
         if k == "_attachments" {
             raw_attachments = Some(raw);
         } else {
+            if !weight::json_fits(raw.get().as_bytes()) {
+                return Err(invalid("the document holds too many values for its size"));
+            }
             let v: Value =
                 serde_json::from_str(raw.get()).map_err(|_| invalid("the document is not JSON"))?;
             doc.insert(k, v);

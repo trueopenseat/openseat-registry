@@ -19,6 +19,7 @@ pub mod fake;
 
 use config::RunnerConfig;
 use engine::{Engine, EngineInfo, Limits, Mount, RunSpec};
+use openseat_archive::Go;
 use registry_types::{Error, RegistryCode};
 use registry_worker_kit::build::{
     BuildPayload, BuildResult, BuildStatus, Failure, FailureClass, InstalledDep, InstalledPackage,
@@ -245,22 +246,26 @@ pub fn open_output(path: &Path) -> std::io::Result<std::fs::File> {
 /// `Built: R 4.5.1; …`.
 pub fn built_r_version(binary: &Path) -> Option<String> {
     let f = open_output(binary).ok()?;
-    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(f));
-    for entry in ar.entries().ok()? {
-        let mut e = entry.ok()?;
-        let path = e.path().ok()?.to_string_lossy().into_owned();
+    let mut built = None;
+    // The file is the build's own: only what the tar reader takes into
+    // memory by itself is bounded.
+    openseat_archive::members(f, usize::MAX, u64::MAX, |e| {
+        let path = String::from_utf8_lossy(&e.path_bytes()).into_owned();
         let parts: Vec<&str> = path.trim_start_matches("./").split('/').collect();
         if parts.len() != 2 || parts[1] != "DESCRIPTION" {
-            continue;
+            return Ok(Go::On);
         }
         let mut text = String::new();
-        e.by_ref().take(1 << 20).read_to_string(&mut text).ok()?;
-        return text.lines().find_map(|l| {
-            let rest = l.strip_prefix("Built:")?.trim().strip_prefix("R ")?;
-            Some(rest.split(';').next()?.trim().to_owned())
-        });
-    }
-    None
+        if e.take(1 << 20).read_to_string(&mut text).is_ok() {
+            built = text.lines().find_map(|l| {
+                let rest = l.strip_prefix("Built:")?.trim().strip_prefix("R ")?;
+                Some(rest.split(';').next()?.trim().to_owned())
+            });
+        }
+        Ok(Go::Stop)
+    })
+    .ok()?;
+    built
 }
 
 /// This host's name: `HOSTNAME` when the environment has it (a shell
@@ -1540,24 +1545,29 @@ mod tests {
         assert_eq!(redact_signed("plain"), "plain");
     }
 
+    /// Behind a name longer than any path, which the tar reader would take
+    /// into memory whole, nothing is read.
     #[test]
     fn the_r_version_is_read_from_the_binary() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("b.tar.gz");
-        let f = std::fs::File::create(&path).unwrap();
-        let mut t = tar::Builder::new(flate2::write::GzEncoder::new(
-            f,
-            flate2::Compression::default(),
-        ));
-        let desc =
-            b"Package: a\nVersion: 1\nBuilt: R 4.5.1; x86_64-pc-linux-gnu; 2026-01-01; unix\n";
-        let mut h = tar::Header::new_gnu();
-        h.set_size(desc.len() as u64);
-        h.set_mode(0o644);
-        h.set_cksum();
-        t.append_data(&mut h, "a/DESCRIPTION", &desc[..]).unwrap();
-        t.into_inner().unwrap().finish().unwrap();
-        assert_eq!(built_r_version(&path).as_deref(), Some("4.5.1"));
+        let read = |first: &str| {
+            let f = std::fs::File::create(&path).unwrap();
+            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut t = tar::Builder::new(gz);
+            let desc =
+                b"Package: a\nVersion: 1\nBuilt: R 4.5.1; x86_64-pc-linux-gnu; 2026-01-01; unix\n";
+            for (name, text) in [(first, &b"x"[..]), ("a/DESCRIPTION", desc)] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(text.len() as u64);
+                h.set_mode(0o644);
+                t.append_data(&mut h, name, text).unwrap();
+            }
+            t.into_inner().unwrap().finish().unwrap();
+            built_r_version(&path)
+        };
+        assert_eq!(read("a/R/a").as_deref(), Some("4.5.1"));
+        assert_eq!(read(&"x".repeat(300_000)), None);
     }
 
     // --- the runner over a stub registry (story 6.1 review) ---------------

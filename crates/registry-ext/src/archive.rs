@@ -24,6 +24,7 @@
 //! error, and a zip whose central directory repeats a path is unreadable.
 
 use flate2::read::{DeflateDecoder, MultiGzDecoder};
+use openseat_archive::Go;
 use openseat_starlark_host::{Clock, HostFault};
 use registry_repo::types::ArchiveReader;
 use serde_json::{Value, json};
@@ -408,64 +409,55 @@ impl Archive {
             pos: 0,
             charged: &mut self.tar_charged,
         };
-        let mut archive = tar::Archive::new(counted);
         let mut repeated = false;
-        let end = (|| {
-            let Ok(entries) = archive.entries() else {
-                return End::Error;
-            };
-            let mut seen = HashSet::new();
-            for (i, entry) in entries.enumerate() {
-                if i >= MAX_ENTRIES {
-                    return End::Error;
-                }
-                let Ok(mut entry) = entry else {
-                    return End::Error;
-                };
-                let (path, mut lossy) = text_of(&entry.path_bytes());
-                let header = entry.header();
-                let Ok(size) = header.size() else {
-                    return End::Error;
-                };
-                let kind = tar_kind(header.entry_type());
-                let mode = header.mode().unwrap_or(0o644);
-                let hard = header.entry_type().is_hard_link();
-                let link = if header.entry_type().is_symlink() || hard {
-                    entry.link_name_bytes().map(|l| {
-                        let (l, bad) = text_of(&l);
-                        lossy |= bad;
-                        l
-                    })
-                } else {
-                    None
-                };
-                // A repeated path fails closed: the visitor never sees
-                // a second copy.
-                if !seen.insert(normalised(&path)) {
-                    repeated = true;
-                    return End::Error;
-                }
-                let e = Entry {
-                    path,
-                    size,
-                    kind,
-                    mode,
-                    link,
-                    hard,
-                    lossy,
-                };
-                if let Step::Stop = visit(&e, &mut entry) {
-                    return End::Stopped;
-                }
-            }
-            if over.get() {
-                // The members seen so far may not be all of them.
-                End::Error
+        let mut stopped = false;
+        let mut seen = HashSet::new();
+        let broken = || openseat_archive::Refused::from("not a member".to_owned());
+        // The bytes unpacked are bounded and charged by the readers below.
+        let walked = openseat_archive::members_of(counted, MAX_ENTRIES, u64::MAX, |entry| {
+            let (path, mut lossy) = text_of(&entry.path_bytes());
+            let header = entry.header();
+            let size = header.size().map_err(|_| broken())?;
+            let kind = tar_kind(header.entry_type());
+            let mode = header.mode().unwrap_or(0o644);
+            let hard = header.entry_type().is_hard_link();
+            let link = if header.entry_type().is_symlink() || hard {
+                entry.link_name_bytes().map(|l| {
+                    let (l, bad) = text_of(&l);
+                    lossy |= bad;
+                    l
+                })
             } else {
-                End::Complete
+                None
+            };
+            // A repeated path fails closed: the visitor never sees
+            // a second copy.
+            if !seen.insert(normalised(&path)) {
+                repeated = true;
+                return Err(broken());
             }
-        })();
-        drop(archive);
+            let e = Entry {
+                path,
+                size,
+                kind,
+                mode,
+                link,
+                hard,
+                lossy,
+            };
+            if let Step::Stop = visit(&e, entry) {
+                stopped = true;
+                return Ok(Go::Stop);
+            }
+            Ok(Go::On)
+        });
+        let end = match walked {
+            Err(_) => End::Error,
+            Ok(()) if stopped => End::Stopped,
+            // The members seen so far may not be all of them.
+            Ok(()) if over.get() => End::Error,
+            Ok(()) => End::Complete,
+        };
         self.repeated |= repeated;
         let fault = fault.borrow_mut().take();
         match fault {
@@ -1235,6 +1227,14 @@ mod tests {
             .entries(Some(1), None, 1024, false, &mut Free)
             .unwrap();
         assert_eq!((seen.len(), why), (1, "limit"));
+    }
+
+    /// A name is taken into memory whole before its member is seen: one
+    /// longer than any path ends the reading.
+    #[test]
+    fn a_tarball_with_a_very_long_name_is_broken() {
+        let bytes = tar_gz(&[("a", 1), (&"x".repeat(300_000), 1)]);
+        assert_eq!(paths(&bytes, 1 << 20), None);
     }
 
     /// Charges counted, never refused.

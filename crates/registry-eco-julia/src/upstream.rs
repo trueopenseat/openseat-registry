@@ -12,8 +12,8 @@
 //! tree hash is checked against the one it was observed under before it
 //! is kept. Pure, as every codec is: the host does the HTTP.
 
-use crate::bounds::{self, over};
-use crate::{name, tarball_name, tree};
+use crate::{bounds, name, tarball_name, tree};
+use openseat_archive::{Go, over};
 use registry_repo::types::{
     FetchCheck, FetchRefusal, HeldIndex, IndexPackage, IndexRedirects, TypeError, UpstreamCodec,
     UpstreamEntry, UpstreamIndex,
@@ -446,17 +446,17 @@ fn is_read(path: &str) -> bool {
 fn unpack(body: &[u8], limits: &Limits) -> Result<BTreeMap<String, String>, TypeError> {
     let mut out = BTreeMap::new();
     let mut paths = 0usize;
-    bounds::members(body, limits.members, limits.unpacked, |e| {
+    openseat_archive::members(body, limits.members, limits.unpacked, |e| {
         if !matches!(
             e.header().entry_type(),
             tar::EntryType::Regular | tar::EntryType::Continuous
         ) {
-            return Ok(());
+            return Ok(Go::On);
         }
         let path = String::from_utf8_lossy(&e.path_bytes()).into_owned();
         let path = path.trim_start_matches("./");
         if !is_read(path) {
-            return Ok(());
+            return Ok(Go::On);
         }
         paths += path.len();
         if path.len() > tree::MAX_PATH || paths > limits.paths {
@@ -479,7 +479,7 @@ fn unpack(body: &[u8], limits: &Limits) -> Result<BTreeMap<String, String>, Type
         if let Ok(text) = String::from_utf8(text) {
             out.insert(path.to_owned(), text);
         }
-        Ok(())
+        Ok(Go::On)
     })
     .map_err(|e| {
         if e.limit {

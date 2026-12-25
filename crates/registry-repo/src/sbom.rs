@@ -42,6 +42,9 @@ pub fn classify(bytes: &[u8]) -> Result<(&'static str, String, &'static str)> {
     if bytes.len() > MAX_SBOM {
         return Err(sbom_invalid("larger than 8 MiB"));
     }
+    if !crate::weight::json_fits(bytes) {
+        return Err(sbom_invalid("it holds too many values for its size"));
+    }
     let v: Value = serde_json::from_slice(bytes).map_err(|_| sbom_invalid("not JSON"))?;
     let Some(o) = v.as_object() else {
         return Err(sbom_invalid("not a JSON object"));
@@ -265,6 +268,14 @@ impl<S: Store + Send + Sync> Repos<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_document_of_more_values_than_its_size_allows_is_refused() {
+        let v = "{\"a\":0},".repeat(500_000);
+        let doc = format!(r#"{{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{v}0]}}"#);
+        let e = classify(doc.as_bytes()).unwrap_err();
+        assert!(e.message.contains("too many values"), "{e:?}");
+    }
 
     #[test]
     fn cyclonedx_and_spdx_documents_are_told_apart_and_others_refused() {

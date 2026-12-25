@@ -2278,6 +2278,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "openseat-archive"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "tar",
+]
+
+[[package]]
 name = "openseat-error"
 version = "0.1.0"
 dependencies = [
@@ -2841,6 +2849,7 @@ dependencies = [
  "clap",
  "flate2",
  "hex",
+ "openseat-archive",
  "openseat-error",
  "registry-adapter-kit",
  "registry-blob",
@@ -2890,6 +2899,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "flate2",
+ "openseat-archive",
  "registry-adapter-kit",
  "registry-server",
  "registry-worker-kit",
@@ -2987,6 +2997,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "hex",
+ "openseat-archive",
  "registry-eco-julia",
  "registry-repo",
  "registry-types",
@@ -3006,6 +3017,7 @@ dependencies = [
  "cap",
  "flate2",
  "hex",
+ "openseat-archive",
  "registry-eco-npm",
  "registry-repo",
  "registry-types",
@@ -3021,8 +3033,10 @@ dependencies = [
 name = "registry-eco-pypi"
 version = "0.1.0"
 dependencies = [
+ "cap",
  "flate2",
  "hex",
+ "openseat-archive",
  "registry-eco-pypi",
  "registry-repo",
  "registry-types",
@@ -3036,9 +3050,11 @@ dependencies = [
 name = "registry-eco-r"
 version = "0.1.0"
 dependencies = [
+ "cap",
  "flate2",
  "hex",
  "md-5",
+ "openseat-archive",
  "registry-repo",
  "registry-types",
  "serde_json",
@@ -3051,6 +3067,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "hex",
+ "openseat-archive",
  "openseat-starlark-host",
  "openseat-telemetry",
  "registry-ext",
@@ -3132,6 +3149,7 @@ dependencies = [
  "flate2",
  "hex",
  "nix 0.31.4",
+ "openseat-archive",
  "registry-runner",
  "registry-types",
  "registry-worker-kit",

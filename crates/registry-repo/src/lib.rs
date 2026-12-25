@@ -20,6 +20,7 @@ mod turn;
 pub mod types;
 pub mod upstream;
 pub mod views;
+pub mod weight;
 
 use bytes::Bytes;
 use openseat_telemetry::Metrics;
