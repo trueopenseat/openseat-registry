@@ -520,8 +520,9 @@ async fn postgres_upgrade_to_0026_adds_the_import_tables() {
 /// E09 story 3: migration 0027 is an index alone: a store at 0026 gains it
 /// and keeps its observations, which are then found by URL through it. `s`
 /// is at the newest schema: the index is dropped and its row removed, then
-/// `reopen` applies it again.
-async fn observed_urls_are_indexed<F, Fut>(s: SqlStore, reopen: F)
+/// `reopen` applies it again. `prebuilt`: over an index an operator built
+/// beforehand, as the release notes say.
+async fn observed_urls_are_indexed<F, Fut>(s: SqlStore, prebuilt: bool, reopen: F)
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = SqlStore>,
@@ -549,6 +550,18 @@ where
              VALUES ('{}', '{repo}', 'p', '1', 'f', '{url}', 1, 1)",
             RowId::new()
         ),
+        match (prebuilt, s.backend()) {
+            (false, _) => "SELECT 1".to_owned(),
+            (true, b) => format!(
+                "CREATE INDEX {}upstream_files_by_url ON upstream_files
+                 (repo_id, substr(url, 1, 512))",
+                if b == Backend::Postgres {
+                    "CONCURRENTLY "
+                } else {
+                    ""
+                }
+            ),
+        },
     ] {
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .execute(s.writer_pool())
@@ -590,13 +603,18 @@ where
 
 #[tokio::test]
 async fn sqlite_upgrade_to_0027_indexes_observed_urls() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = StoreTarget::Sqlite {
-        path: dir.path().join("registry.db"),
-        readers: 2,
-    };
-    let s = SqlStore::open(&target, T0).await.unwrap();
-    observed_urls_are_indexed(s, || async { SqlStore::open(&target, T0).await.unwrap() }).await;
+    for prebuilt in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = StoreTarget::Sqlite {
+            path: dir.path().join("registry.db"),
+            readers: 2,
+        };
+        let s = SqlStore::open(&target, T0).await.unwrap();
+        observed_urls_are_indexed(s, prebuilt, || async {
+            SqlStore::open(&target, T0).await.unwrap()
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -605,9 +623,11 @@ async fn postgres_upgrade_to_0027_indexes_observed_urls() {
         eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
         return;
     };
-    let (url, _schema) = fresh_schema(&base).await;
-    let s = open_postgres(url.clone()).await;
-    observed_urls_are_indexed(s, || open_postgres(url)).await;
+    for prebuilt in [false, true] {
+        let (url, _schema) = fresh_schema(&base).await;
+        let s = open_postgres(url.clone()).await;
+        observed_urls_are_indexed(s, prebuilt, || open_postgres(url)).await;
+    }
 }
 
 fn postgres_url() -> Option<String> {

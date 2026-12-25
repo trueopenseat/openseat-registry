@@ -100,6 +100,56 @@ fn many(repo: &Repository) -> Vec<NewUpstream> {
     out
 }
 
+/// Files added to what is known of a package are written as any others; the
+/// rest stays as it was. The package is checked, and found when anything of
+/// it is known.
+pub async fn an_added_observation_removes_nothing<S: Store>(s: &S) {
+    let o = org("acme");
+    s.insert_org(&o, Outbox::new(), T0).await.unwrap();
+    let r = proxy(s, &o, "proxy").await;
+    let add = async |files: &[ObservedFile], at: i64| {
+        let mut ob = Outbox::new();
+        ob.job(render(&r, "pkg", 20, 1));
+        s.observe_upstream_added(r.id, "pkg", files, ob, at)
+            .await
+            .unwrap()
+    };
+    assert!(!add(&[], T0).await, "nothing is known of it");
+    assert_eq!(
+        s.upstream_checked_at(r.id, "pkg").await.unwrap(),
+        Some(T0),
+        "found or not"
+    );
+    assert_eq!(s.queue_depth("index.render").await.unwrap(), 1, "outbox");
+    let listed = [seen("1", "pkg-1.tar.gz"), seen("2", "pkg-2.tar.gz")];
+    s.observe_upstream_listed(r.id, "pkg", &listed, Outbox::new(), T0)
+        .await
+        .unwrap();
+    assert!(add(&[], T1).await, "known, though nothing is added");
+    let mut moved = seen("1", "pkg-1.tar.gz");
+    moved.url = "http://upstream.invalid/moved".to_owned();
+    assert!(add(&[moved.clone(), seen("0", "pkg-0.tar.gz")], T1).await);
+    let got: Vec<(String, String, i64, i64)> = s
+        .upstream_files(r.id, "pkg")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.version, f.url, f.observed_at, f.refreshed_at))
+        .collect();
+    let row = |f: &ObservedFile, seen: i64, refreshed: i64| {
+        (f.version.clone(), f.url.clone(), seen, refreshed)
+    };
+    assert_eq!(
+        got,
+        [
+            row(&seen("0", "pkg-0.tar.gz"), T1, T1),
+            row(&moved, T0, T1),
+            row(&listed[1], T0, T0)
+        ]
+    );
+    assert_eq!(s.upstream_checked_at(r.id, "pkg").await.unwrap(), Some(T1));
+}
+
 /// Written together, packages leave what they leave written one by one:
 /// their rows, the repository's first observation day, their jobs, and no
 /// check of the package itself.

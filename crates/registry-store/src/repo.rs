@@ -443,6 +443,18 @@ pub trait UpstreamRepo: Send + Sync {
         outbox: Outbox,
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// As [`Self::observe_upstream`], but `files` are not all the package
+    /// has: the files known besides them stay as they are, whoever wrote
+    /// them and when (E09 story 3: an index sync may be writing the package
+    /// at the same time). Whether any file is known then.
+    fn observe_upstream_added(
+        &self,
+        repo: RepoId,
+        package: &str,
+        files: &[ObservedFile],
+        outbox: Outbox,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// As [`Self::observe_upstream_listed`] for each of `packages`, in one
     /// transaction and a few statements however many they are (E09 story
     /// 3). Only for packages the repository has observed no file of: one

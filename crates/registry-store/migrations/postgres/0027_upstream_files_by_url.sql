@@ -5,7 +5,9 @@
 -- index holds the URL's first 512 characters: Postgres refuses an index
 -- entry of more than about 2700 bytes, and a longer URL was always
 -- observed. Additive: a binary of any earlier schema ignores the index and
--- keeps it up to date. Forward-only: never edit after a release contains
+-- keeps it up to date. An operator may build it beforehand (Postgres: with
+-- CONCURRENTLY, which no transaction can hold), so that the migration does
+-- not keep writers waiting for the build. Forward-only: never edit after a release contains
 -- it. The other backend's file of the same number holds the same logical
 -- schema (AD-27).
-CREATE INDEX upstream_files_by_url ON upstream_files (repo_id, substr(url, 1, 512));
+CREATE INDEX IF NOT EXISTS upstream_files_by_url ON upstream_files (repo_id, substr(url, 1, 512));

@@ -39,6 +39,27 @@
   The request limits are `[limits] max_audit_*`; see README.md, "Limits:
   npm audit".
 
+- **The upgrade adds an index on `upstream_files`, and writes can wait
+  while it is built.** It holds one entry per file a proxy has observed
+  upstream. On Postgres, writes to that table wait until the migration has
+  committed. If a replica of the previous build records an observation
+  meanwhile, it waits holding a lock that every write with an audit event
+  needs, so those writes wait too, on every replica. Reads go on. As a
+  guide: the build took 3.7 s for 1 million rows (600 MB) on one
+  development machine with Postgres 16; it depends on the disk and on how
+  many rows there are. On SQLite the registry starts once it is built.
+  With a large installation on Postgres, build it before the upgrade, while
+  the previous build runs; the migration then finds it and builds nothing:
+
+  ```sql
+  CREATE INDEX CONCURRENTLY upstream_files_by_url
+      ON upstream_files (repo_id, substr(url, 1, 512));
+  ```
+
+  Check that it is valid before you upgrade: `\d upstream_files` must not
+  mark it `INVALID`. If it does, drop it and build it again. Otherwise
+  upgrade at a quiet time.
+
 ### Known limitations
 
 - **R binary builds that went dead for infrastructure are retried on a

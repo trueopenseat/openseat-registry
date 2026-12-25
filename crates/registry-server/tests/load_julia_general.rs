@@ -1017,7 +1017,7 @@ async fn the_harness_measures_a_small_first_sync() {
                 .clone()
         };
         // The packages are written in bulk, in one transaction at least
-        // (`julia_first_sync.rs` holds the sync to how few statements), and
+        // (`bulk_sync.rs` holds the sync to how few statements), and
         // at least one alias blob per version rendered (the root render's
         // own, or a render job's before it).
         assert!(n(&phase("observe")["statements"]) >= 4, "{r:#}");

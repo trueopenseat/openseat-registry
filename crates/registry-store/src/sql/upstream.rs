@@ -44,6 +44,17 @@ const NEW_FILE_COLS: [(&str, Kind); 16] = [
     ("facts_extra", Kind::Text),
 ];
 
+/// What one package's observation says of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Observation {
+    /// All its files, read from its own documents.
+    Package,
+    /// All its files, read from the repository's index.
+    Listed,
+    /// Some of its files, read from its own documents.
+    Added,
+}
+
 /// Packages named in one statement, at most.
 const NAMED: usize = 500;
 
@@ -120,8 +131,8 @@ fn upstream_from(r: &AnyRow) -> StoreResult<UpstreamFile> {
 }
 
 impl SqlStore {
-    /// Records one package's observed files; with `checked`, also the
-    /// package's check time.
+    /// Records one package's observed files, as `what` says, and whether
+    /// any is known then.
     async fn observe(
         &self,
         repo: RepoId,
@@ -129,10 +140,9 @@ impl SqlStore {
         files: &[ObservedFile],
         outbox: Outbox,
         now: Millis,
-        checked: bool,
-    ) -> StoreResult<()> {
+        what: Observation,
+    ) -> StoreResult<bool> {
         let mut tx = self.begin_write().await?;
-        // Files the upstream no longer lists are gone (yanked, deleted).
         let known = sqlx::query(
             "SELECT version, filename FROM upstream_files WHERE repo_id = $1 AND package = $2",
         )
@@ -141,7 +151,10 @@ impl SqlStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(map_error)?;
-        for row in &known {
+        let kept = what == Observation::Added;
+        let found = !files.is_empty() || (kept && !known.is_empty());
+        // Files the upstream no longer lists are gone (yanked, deleted).
+        for row in known.iter().filter(|_| !kept) {
             let (version, filename): (String, String) =
                 (get(row, "version")?, get(row, "filename")?);
             if files
@@ -162,7 +175,7 @@ impl SqlStore {
             .await
             .map_err(map_error)?;
         }
-        if checked {
+        if what != Observation::Listed {
             sqlx::query(
             "INSERT INTO upstream_checks (repo_id, package, checked_at, found) VALUES ($1, $2, $3, $4)
              ON CONFLICT (repo_id, package) DO UPDATE
@@ -171,7 +184,7 @@ impl SqlStore {
         .bind(repo.to_string())
         .bind(package.to_owned())
         .bind(now)
-        .bind(i64::from(!files.is_empty()))
+        .bind(i64::from(found))
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;
@@ -211,7 +224,7 @@ impl SqlStore {
         }
         write_outbox(self, &mut tx, &outbox, now).await?;
         tx.commit().await.map_err(map_error)?;
-        Ok(())
+        Ok(found)
     }
 
     /// The repository's first observation day, if it had none.
@@ -297,7 +310,9 @@ impl UpstreamRepo for SqlStore {
         outbox: Outbox,
         now: Millis,
     ) -> StoreResult<()> {
-        self.observe(repo, package, files, outbox, now, true).await
+        self.observe(repo, package, files, outbox, now, Observation::Package)
+            .await
+            .map(drop)
     }
 
     async fn observe_upstream_listed(
@@ -308,7 +323,21 @@ impl UpstreamRepo for SqlStore {
         outbox: Outbox,
         now: Millis,
     ) -> StoreResult<()> {
-        self.observe(repo, package, files, outbox, now, false).await
+        self.observe(repo, package, files, outbox, now, Observation::Listed)
+            .await
+            .map(drop)
+    }
+
+    async fn observe_upstream_added(
+        &self,
+        repo: RepoId,
+        package: &str,
+        files: &[ObservedFile],
+        outbox: Outbox,
+        now: Millis,
+    ) -> StoreResult<bool> {
+        self.observe(repo, package, files, outbox, now, Observation::Added)
+            .await
     }
 
     async fn observe_new_upstream(

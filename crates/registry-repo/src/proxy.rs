@@ -645,33 +645,23 @@ impl<S: Store + Send + Sync> Repos<S> {
                 files.push(observed(&url, e));
             }
         }
-        if !index_urls.is_empty() {
-            // What the sync recorded, read after the listings so a sync
-            // that ran meanwhile is kept; a listing the upstream lost (a
-            // 404 or an error page) takes nothing away.
-            for f in self.store.upstream_files(repo.id, package).await? {
-                if !files
-                    .iter()
-                    .any(|o| o.version == f.version && o.filename == f.filename)
-                {
-                    files.push(ObservedFile {
-                        url: f.url,
-                        version: f.version,
-                        filename: f.filename,
-                        upstream_sha256: f.upstream_sha256,
-                        meta: f.meta,
-                        announced: f.announced,
-                    });
-                }
-            }
-        }
         let mut ob = Outbox::new();
         ob.job(registry_store::kinds::render_job(repo.id, Some(package)));
         ob.job(registry_store::kinds::render_job(repo.id, None));
-        let found = !files.is_empty();
-        self.store
-            .observe_upstream(repo.id, package, &files, ob, self.clock.now())
-            .await?;
+        let now = self.clock.now();
+        let found = if index_urls.is_empty() {
+            self.store
+                .observe_upstream(repo.id, package, &files, ob, now)
+                .await?;
+            !files.is_empty()
+        } else {
+            // What the sync recorded stays, a sync's that runs right now
+            // too; a listing the upstream lost (a 404 or an error page)
+            // takes nothing away.
+            self.store
+                .observe_upstream_added(repo.id, package, &files, ob, now)
+                .await?
+        };
         (self.notify_jobs)();
         Ok(found)
     }

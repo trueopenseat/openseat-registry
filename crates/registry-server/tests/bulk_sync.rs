@@ -199,6 +199,19 @@ async fn let_through(reg: &Reg) {
         .unwrap();
 }
 
+/// Keeps every other writer waiting until the transaction ends: SQLite's
+/// one writer, or on Postgres the lock that each write takes first.
+async fn hold(reg: &Reg) -> sqlx::Transaction<'static, sqlx::Any> {
+    let mut held = reg.state().store.writer_pool().begin().await.unwrap();
+    if reg.backend == Backend::Postgres {
+        sqlx::query("SELECT value FROM event_seq WHERE id = 1 FOR UPDATE")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+    }
+    held
+}
+
 const INDEX: &str = "src/contrib/PACKAGES";
 
 /// The statements of a sync that finds N packages new do not grow by one
@@ -208,6 +221,8 @@ const INDEX: &str = "src/contrib/PACKAGES";
 #[tokio::test(flavor = "multi_thread")]
 async fn a_syncs_statements_do_not_grow_with_its_packages() {
     let _turn = turn().await;
+    // Of every backend, before any fails the test.
+    let mut over = Vec::new();
     for b in backends() {
         let up = CranUpstream::start().await;
         let (reg, _) = serving(b).await;
@@ -238,24 +253,24 @@ async fn a_syncs_statements_do_not_grow_with_its_packages() {
         let of_many = first(&many).await;
         assert_eq!(observed(&reg, &many).await.len(), 420);
         // SQLite takes some hundred rows a statement.
-        assert!(
-            of_many <= of_few + 12,
-            "{b:?}: {of_many} statements for 420 packages, {of_few} for 20"
-        );
+        if of_many > of_few + 12 {
+            over.push(format!(
+                "{b:?}: {of_many} statements for 420 packages, {of_few} for 20"
+            ));
+        }
         // A later sync finds 400 new packages: all its statements but the
         // read of what is known, the root's job and the sync's record.
         SEEN.lock().unwrap().clear();
         assert!(reg.state().repos.sync_index(&few).await.unwrap());
         let seen = std::mem::take(&mut *SEEN.lock().unwrap());
         assert_eq!(observed(&reg, &few).await, observed(&reg, &many).await);
-        assert!(
-            seen.len() <= of_few + 40,
-            "{b:?}: {} statements: {seen:#?}",
-            seen.len()
-        );
+        if seen.len() > of_few + 40 {
+            over.push(format!("{b:?}: {} statements in a later sync", seen.len()));
+        }
         reg.stop().await;
         up.stop();
     }
+    assert!(over.is_empty(), "{over:#?}");
 }
 
 /// A sync that ends after some of its transactions leaves whole packages,
@@ -367,14 +382,8 @@ async fn a_package_observed_during_a_sync_is_merged_with() {
         let other = proxy(&reg, "other", "cran", &up.url).await;
         reg.state().repos.sync_index(&other).await.unwrap();
         let repo = proxy(&reg, "cran", "cran", &up.url).await;
-        // The one writer, or its lock: the sync waits before its write.
-        let mut held = reg.state().store.writer_pool().begin().await.unwrap();
-        if b == Backend::Postgres {
-            sqlx::query("SELECT value FROM event_seq WHERE id = 1 FOR UPDATE")
-                .execute(&mut *held)
-                .await
-                .unwrap();
-        }
+        // The sync waits before its write.
+        let mut held = hold(&reg).await;
         SEEN.lock().unwrap().clear();
         let (state, r) = (reg.state(), repo.clone());
         let sync = tokio::spawn(async move { state.repos.sync_index(&r).await });
@@ -419,6 +428,49 @@ async fn a_package_observed_during_a_sync_is_merged_with() {
         let same = store.upstream_files(repo.id, "p0002").await.unwrap();
         assert_eq!(same[0].refreshed_at, 1, "{b:?}: not written again");
         assert_eq!(renders(&reg, &repo).await, ["p0000", "p0001"], "{b:?}");
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// The other way round: a refresh of a package reads what is known, and
+/// before it writes another replica's sync records the package. The refresh
+/// found nothing of its own to add, and takes nothing away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_takes_nothing_a_sync_wrote_meanwhile() {
+    let _turn = turn().await;
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        publish(&up, 1);
+        let (reg, _) = serving(b).await;
+        let repo = proxy(&reg, "cran", "cran", &up.url).await;
+        reg.state().repos.sync_index(&repo).await.unwrap();
+        let mut held = hold(&reg).await;
+        SEEN.lock().unwrap().clear();
+        let (state, r) = (reg.state(), repo.clone());
+        let refresh = tokio::spawn(async move { state.repos.refresh_package(&r, "p0009").await });
+        // It has read all it reads once its write waits: some time after
+        // its own document, which this upstream does not have.
+        let end = Instant::now() + Duration::from_secs(60);
+        while !up.paths().iter().any(|p| p.ends_with("Archive/p0009/")) {
+            assert!(Instant::now() < end, "the refresh read its document");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!refresh.is_finished(), "{b:?}: its write waits");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO upstream_files (id, repo_id, package, version, filename, url,
+                observed_at, refreshed_at)
+             VALUES ('{}', '{}', 'p0009', '1.0', 'p0009_1.0.tar.gz', 'http://u/p0009', 1, 1)",
+            registry_types::id::RowId::new(),
+            repo.id
+        )))
+        .execute(&mut *held)
+        .await
+        .unwrap();
+        held.commit().await.unwrap();
+        assert!(refresh.await.unwrap().unwrap(), "{b:?}: it is found");
+        assert_eq!(observed(&reg, &repo).await["p0009"].len(), 1, "{b:?}");
         reg.stop().await;
         up.stop();
     }
