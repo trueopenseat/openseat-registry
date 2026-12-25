@@ -238,12 +238,29 @@ impl Rules {
     /// The system packages `text` (a `SystemRequirements` field) needs on
     /// `p`.
     pub fn resolve(&self, text: &str, p: &Platform) -> Resolution {
+        self.resolve_all(&[text], p)
+    }
+
+    /// The system packages all of `texts` (the `SystemRequirements` fields
+    /// of a package and of what is installed with it) need on `p`: the
+    /// union, each rule and package once, in the order of the rules, so
+    /// the order of the texts changes nothing. Each text is matched on its
+    /// own: a pattern never matches across two of them.
+    pub fn resolve_all(&self, texts: &[&str], p: &Platform) -> Resolution {
         let mut out = Resolution::default();
-        if text.trim().is_empty() {
+        let texts: Vec<&str> = texts
+            .iter()
+            .copied()
+            .filter(|t| !t.trim().is_empty())
+            .collect();
+        if texts.is_empty() {
             return out;
         }
         for r in &self.rules {
-            if !r.patterns.iter().any(|re| re.is_match(text)) {
+            if !texts
+                .iter()
+                .any(|t| r.patterns.iter().any(|re| re.is_match(t)))
+            {
                 continue;
             }
             let applies = |c: &RawConstraint| {
@@ -337,6 +354,33 @@ mod tests {
         assert_eq!(got.install_scripts, ["dnf install -y libxml2-devel"]);
         assert_eq!(r.resolve("", &rhel), Resolution::default());
         assert_eq!(r.resolve("nothing known here", &rhel).packages.len(), 0);
+    }
+
+    /// F512: the union over a package and what is installed with it.
+    #[test]
+    fn the_requirements_of_several_packages_are_their_union() {
+        let r = rules();
+        let p = r.platform("ubuntu", "24.04").unwrap();
+        let (xml, uv, both) = ("libxml2 (>= 2.9)", "libuv", "libuv, libxml2");
+        for one in [xml, uv, both, "", "nothing known here"] {
+            assert_eq!(r.resolve_all(&[one], &p), r.resolve(one, &p), "{one}");
+        }
+        let union = r.resolve_all(&[xml, uv], &p);
+        assert_eq!(union, r.resolve(both, &p), "in the order of the rules");
+        let mut packages = union.packages.clone();
+        packages.sort();
+        assert_eq!(packages, ["libuv1-dev", "libxml2-dev"]);
+        assert_eq!(union.rules.len(), 2, "{:?}", union.rules);
+        assert_eq!(union.install_scripts.len(), 1, "one command");
+        assert_eq!(r.resolve_all(&[uv, xml], &p), union, "texts reordered");
+        assert_eq!(r.resolve_all(&[xml, "", uv, xml], &p), union, "duplicates");
+        assert_eq!(r.resolve_all(&[], &p), Resolution::default());
+        assert_eq!(r.resolve_all(&["", " "], &p), Resolution::default());
+        // Never across two texts, whatever separates them.
+        assert_eq!(
+            r.resolve_all(&["lib", "xml2"], &p).packages,
+            Vec::<String>::new()
+        );
     }
 
     #[test]

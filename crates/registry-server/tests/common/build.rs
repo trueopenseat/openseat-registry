@@ -221,7 +221,10 @@ pub async fn wait_text(reg: &Reg, path: &str, secs: u64, check: impl Fn(&str) ->
         }
         if std::time::Instant::now() > until {
             let builds = reg.jobs("build").await;
-            panic!("{path} never held: {} {text}\nbuilds: {builds:#?}", r.status);
+            panic!(
+                "{path} never held: {} {text}\nbuilds: {builds:#?}",
+                r.status
+            );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

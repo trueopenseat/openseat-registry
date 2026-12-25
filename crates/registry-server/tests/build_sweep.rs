@@ -1130,3 +1130,41 @@ async fn a_dead_dependency_keeps_its_backoff() {
         up.stop();
     }
 }
+
+/// Story 6.5 with rulings F511 to F519: a failed build of the sweep that is
+/// built again, because what it is told to install changed, stays in the
+/// sweep's band. The walk reopens it, and later walks leave it alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopened_build_of_the_sweep_stays_last() {
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        up.add_package("xml", "1.0", "SystemRequirements: libxml2\n");
+        up.add_package("reader", "1.0", "Imports: xml\n");
+        let (reg, clock, _) = start(b, ON, &up).await;
+        walked(&reg, "2030-03-01").await;
+        // As a release before the ruling: told of its own requirements only.
+        reg.state().builds.set_own_requirements_only(true);
+        next_day(&reg, &clock, "2030-03-02").await;
+        let fake = FakeEngine::new().failing(&["reader"]);
+        let (r, _work) = sched::runner(&reg, &fake, &["4.5"]).await;
+        for p in ["xml", "reader"] {
+            assert_eq!(sched::run_one(&reg, &r).await.as_deref(), Some(p));
+        }
+        next_day(&reg, &clock, "2030-03-03").await;
+        assert_eq!(one(&reg.jobs("build").await, "reader")["attempts"], 1);
+
+        reg.state().builds.set_own_requirements_only(false);
+        next_day(&reg, &clock, "2030-03-04").await;
+        let jobs = reg.jobs("build").await;
+        let j = one(&jobs, "reader");
+        assert_eq!(j["state"], "queued", "{j}");
+        assert_eq!(j["priority"], priority::BUILD_SWEEP, "{j}");
+        assert_eq!(j["attempts"], 0);
+        assert_eq!(sched::run_one(&reg, &r).await.as_deref(), Some("reader"));
+        next_day(&reg, &clock, "2030-03-05").await;
+        let jobs = reg.jobs("build").await;
+        assert_eq!(one(&jobs, "reader")["attempts"], 1, "once per list");
+        reg.stop().await;
+        up.stop();
+    }
+}

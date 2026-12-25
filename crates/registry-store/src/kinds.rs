@@ -115,6 +115,13 @@ pub const KINDS: &[KindSpec] = &[
         dedupe: Dedupe::Forever,
         max_attempts: 3,
     },
+    // Ruling F519: one per failed build key, queued by the retry sweep.
+    KindSpec {
+        name: kind::BUILD_EXAMINE,
+        executor: Executor::Internal,
+        dedupe: Dedupe::Rearm,
+        max_attempts: 5,
+    },
     // E06 story 6.4: a proxy's binary import, once per UTC hour or per
     // admin run (the slot is in the key).
     KindSpec {
@@ -602,6 +609,29 @@ pub fn build_rank_job(repo: RepoId, day: &str) -> NewJob {
         not_before: None,
     }
 }
+
+/// The comparison of the failed build key `cache_key` with the system
+/// requirements it would be sent now (ruling F519); `stamp` names the rules
+/// of the node that asks.
+pub fn build_examine_job(cache_key: &str, stamp: &str) -> NewJob {
+    NewJob {
+        kind: kind::BUILD_EXAMINE.to_owned(),
+        idempotency_key: format!("{BUILD_EXAMINE_PREFIX}{cache_key}"),
+        priority: priority::BUILD,
+        max_attempts: spec(kind::BUILD_EXAMINE).map_or(5, |s| s.max_attempts),
+        dedupe: Dedupe::Rearm,
+        capabilities_required: vec![],
+        payload: serde_json::json!({ "cache_key": cache_key, "stamp": stamp }),
+        repo_id: None,
+        subject_digest: None,
+        timeout_ms: 300_000,
+        pool: None,
+        not_before: None,
+    }
+}
+
+/// The idempotency key of a `build.examine` job: this, then the cache key.
+pub const BUILD_EXAMINE_PREFIX: &str = "build.examine:";
 
 /// The pass that plans the published sources again once the configured
 /// builds grew (E06 story 6.5; build-job.yaml `build.scope`).

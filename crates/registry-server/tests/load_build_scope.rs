@@ -529,7 +529,11 @@ async fn settle_builds(reg: &Reg, held: &[String]) -> Value {
             }
             95 | 96 => {
                 failed += 1;
-                let f = json!({ "class": "compile", "message": "fixture" });
+                // Compared already (F515): an examination of each would
+                // queue builds beside the walk.
+                let rules = registry_repo::sysreqs::rules().version();
+                let f = json!({ "class": "compile", "message": "fixture",
+                    (registry_store::SYSREQS_EXAMINED): format!("2:{rules}") });
                 ("failed", "NULL,NULL".to_owned(), quoted(&f.to_string()))
             }
             97 => {

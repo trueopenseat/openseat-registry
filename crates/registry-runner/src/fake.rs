@@ -73,6 +73,9 @@ pub struct FakeEngine {
     /// Packages whose build exits 1 after writing this to the log (E06
     /// story 6.3: a failure as a real build's log shows it).
     logs: Arc<BTreeMap<String, String>>,
+    /// The distribution packages each package compiles against: a build
+    /// that installs one from source fails without them (ruling F519).
+    needs: Arc<BTreeMap<String, Vec<String>>>,
     /// Packages whose build passes its limit (the run ends `timed_out`).
     timeouts: Arc<BTreeSet<String>>,
     /// The container platform the engine says it runs (`None`: it says
@@ -249,6 +252,20 @@ impl FakeEngine {
         self
     }
 
+    /// Compiling `package`, as the source or as a dependency installed for
+    /// another, needs these distribution packages in the image: without one
+    /// the build fails as a missing header does.
+    #[must_use]
+    pub fn needs(mut self, package: &str, system: &[&str]) -> Self {
+        let mut n = (*self.needs).clone();
+        n.insert(
+            package.to_owned(),
+            system.iter().map(|s| (*s).to_owned()).collect(),
+        );
+        self.needs = Arc::new(n);
+        self
+    }
+
     /// Builds of these packages pass their limit (`timed_out`).
     #[must_use]
     pub fn times_out(mut self, packages: &[&str]) -> Self {
@@ -363,6 +380,32 @@ impl FakeEngine {
                 if let Some((n, _)) = description(&e.path()) {
                     let _ = writeln!(log, "== installing dependency {n} (fake)");
                     have.insert(n);
+                }
+            }
+        }
+        // Every source here is compiled: the dependencies, then the package.
+        let system: BTreeSet<String> = self
+            .state
+            .0
+            .lock()
+            .unwrap()
+            .images
+            .get(&spec.image)
+            .map(|i| i.manifest.lines())
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.split('\t').next())
+            .map(str::to_owned)
+            .collect();
+        for p in have.iter().chain([&name]) {
+            for s in self.needs.get(p).into_iter().flatten() {
+                if !system.contains(s) {
+                    return fail(
+                        &mut log,
+                        &format!(
+                            "{p}.c:1:10: fatal error: {s}.h: No such file or directory\nERROR: compilation failed for package '{p}'"
+                        ),
+                    );
                 }
             }
         }

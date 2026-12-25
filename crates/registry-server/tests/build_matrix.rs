@@ -1531,3 +1531,81 @@ async fn a_page_with_nothing_to_build_is_one_run() {
         reg.stop().await;
     }
 }
+
+/// Review of PR 43, s3: what a retry of a dead backlog build brings back
+/// stays in the backlog. The build it blocked is planned again in its own
+/// band, so neither it nor what it waits for leaves the daily budget. A
+/// publication that needs one of them still raises it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retried_backlog_build_stays_in_the_backlog() {
+    for b in backends() {
+        let none = "\n[build]\ntimeout = \"20m\"\n";
+        let on_text = matrix("retry_after = \"1h\"", &[(X86, "")]);
+        let t0 = parse_utc_date("2030-03-01").unwrap() + 10 * 3_600_000;
+        let (reg, clock, text) = sched::start_config(b, none, Some(t0)).await;
+        hosted(&reg, "internal-r").await;
+        publish(&reg, "internal-r", "deep", "1.0", "").await;
+        publish(&reg, "internal-r", "mid", "1.0", "Imports: deep\n").await;
+        publish(&reg, "internal-r", "top", "1.0", "Imports: mid\n").await;
+        let reg = reg
+            .restart_clocked(&text.replace(none, &on_text), clock.clone())
+            .await;
+        pass_done(&reg, 1, 1).await;
+        let of = async |p: &str| {
+            let j = on(&reg.jobs("build").await, X86, p)[0].clone();
+            (
+                state(std::slice::from_ref(&j), X86, p).to_owned(),
+                j["priority"].clone(),
+            )
+        };
+        let backlog = |s: &str| (s.to_owned(), json!(priority::BUILD_BACKLOG));
+        for p in ["deep", "mid", "top"] {
+            assert_eq!(of(p).await, backlog("queued"), "{p}");
+        }
+        // deep's runner dies for good; the others are blocked by it.
+        let token = token(&reg, "by-hand").await;
+        let client = HttpLeaseClient::new(&reg.base, &token);
+        for _ in 0..3 {
+            let deep = lease(&client, X86).await;
+            assert_eq!(deep.payload["source"]["package"], "deep");
+            let error = registry_worker_kit::JobError {
+                code: "runner.infrastructure".into(),
+                message: "fixture".into(),
+            };
+            let result = JobResult {
+                fencing: deep.fencing,
+                idempotency_key: deep.idempotency_key.clone(),
+                outcome: JobOutcome::Failed,
+                result: None,
+                error: Some(error),
+            };
+            client.result(&deep.id, result).await.unwrap();
+        }
+        wait_builds(&reg, 30, |j| {
+            ["deep", "mid", "top"]
+                .iter()
+                .all(|p| state(j, X86, p) == "dead")
+        })
+        .await;
+        // Due: deep is queued again, and what it blocked is planned again.
+        clock.set(registry_types::time::Clock::now(&*clock) + 3_700_000);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while of("top").await.0 != "queued" {
+            assert!(std::time::Instant::now() < end, "{:?}", of("top").await);
+            let _ = registry_server::scheduler::housekeeping(&reg.state(), true).await;
+            quiet(&reg).await;
+        }
+        for p in ["deep", "mid", "top"] {
+            assert_eq!(of(p).await, backlog("queued"), "{p}: raised by nobody");
+        }
+        // Somebody needs mid now.
+        publish(&reg, "internal-r", "fresh", "1.0", "Imports: mid\n").await;
+        wait_builds(&reg, 30, |j| on(j, X86, "fresh").len() == 1).await;
+        quiet(&reg).await;
+        for p in ["deep", "mid"] {
+            assert_eq!(of(p).await.1, priority::BUILD, "{p}");
+        }
+        assert_eq!(of("top").await, backlog("queued"));
+        reg.stop().await;
+    }
+}
