@@ -120,7 +120,8 @@ pub struct AppState {
     pub public_url: String,
     pub scheduler_active: AtomicBool,
     pub scheduler_fencing: AtomicI64,
-    /// Scheduler ticks this process has finished while active.
+    /// Scheduler ticks this process has finished: every pass they started
+    /// has ended.
     pub scheduler_ticks: AtomicU64,
     /// Build sweep passes (dead-build retries and build metrics) this
     /// process has finished, off the scheduler loop (story 6.3 review
@@ -130,6 +131,8 @@ pub struct AppState {
     /// sweep at the reference scale).
     #[cfg(feature = "test-fixtures")]
     pub test_build_sweep_delay_ms: AtomicU64,
+    #[cfg(feature = "test-fixtures")]
+    pub test_scheduler: scheduler::TestDelays,
     pub token_file: PathBuf,
     /// The lease contract, served in process and over `/api/v1/jobs/*`.
     pub lease: Arc<crate::lease::LeaseBackend>,
@@ -957,6 +960,8 @@ pub async fn start_with_apis(
         build_sweeps: AtomicU64::new(0),
         #[cfg(feature = "test-fixtures")]
         test_build_sweep_delay_ms: AtomicU64::new(0),
+        #[cfg(feature = "test-fixtures")]
+        test_scheduler: scheduler::TestDelays::default(),
         auth,
         signin,
         federation,

@@ -639,8 +639,15 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           git fetch --no-tags origin "+refs/heads/${GITHUB_BASE_REF}:refs/remotes/origin/${GITHUB_BASE_REF}"
-          git fetch --no-tags --deepen=500 origin
-          base="$(git merge-base HEAD "origin/${GITHUB_BASE_REF}")"
+          # The checked-out commit by name: once a newer push replaces it, no
+          # ref of the remote leads to it, and deepening the refs would leave
+          # it without its parents. (`--deepen` does nothing for it even by
+          # name; `--depth` does.)
+          git fetch --no-tags --depth=500 origin "$GITHUB_SHA"
+          if ! base="$(git merge-base HEAD "origin/${GITHUB_BASE_REF}")"; then
+            echo "::error::no merge base of $GITHUB_SHA and ${GITHUB_BASE_REF} in the last 500 commits; if a newer push replaced this commit, look at that run"
+            exit 1
+          fi
           file=conformance/extension-kit/api-surface.json
           if git cat-file -e "$base:$file" 2>/dev/null; then
             git show "$base:$file" >"$RUNNER_TEMP/api-surface-base.json"
