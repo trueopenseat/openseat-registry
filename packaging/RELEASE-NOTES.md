@@ -139,6 +139,24 @@
 - **`coverage-install-sample.sh --sysreqs`** installs each sampled binary's
   recorded system requirements in its container first.
 
+- **Binaries for Bioconductor release repositories.** A package published in
+  a Bioconductor release repository gets binaries on each enabled target,
+  listed in that repository only, when its dependencies are in that
+  repository. They are built for the release's one R minor. The limit: only
+  the software tree is built, and a package builds only when every package
+  it depends on, directly or not, is published in its own release
+  repository. One that needs a CRAN package is not built. Story 6.6 lifts
+  this limit; the decision view and the coverage report say which packages
+  wait for it. Off by default: switch it on with `[build] bioconductor =
+  true` once every node runs this version. A node of an older version writes
+  a release's listing without its binaries, and a dated view it wrote stays
+  that way. In a rare case it also publishes a release's binary into a CRAN
+  repository that holds the same source and dependencies; README.md says how
+  to find and remove one. Switching it on also builds the packages published before. In a
+  proxy, fetching a software package builds it. These builds run in the
+  backlog: set `daily_cpu_hours` to limit them, since without it only
+  `max_concurrent` does. See README.md, "Bioconductor releases".
+
 ### Fixed
 
 - **R packages over a system library now build.** A runner installs a

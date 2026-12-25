@@ -892,6 +892,107 @@ just as a paused scheduler with the old configuration comes back. Once every
 node is upgraded and runs the new configuration, switch the
 target off, restart, and on again to plan everything once more.
 
+### Bioconductor releases
+
+A package published in a Bioconductor release repository (repository type
+`bioconductor`) gets binaries on each enabled target, listed in that
+repository only, when its dependencies are in that repository. This is off
+by default. Switch it on once every node runs this version ("Upgrading"
+below):
+
+```toml
+[build]
+bioconductor = true
+```
+
+- **Which packages.** The software tree (`bioc`) only. The packages of the
+  other trees (`data/annotation`, `data/experiment`, `workflows`, `books`)
+  are installed from source where a build needs them and get no binary.
+- **Which dependencies.** Every dependency, and theirs, other than R's base
+  and recommended packages must be published in the same release repository,
+  in any tree. A package that needs one from CRAN is not built, and is not a
+  failure: publish the dependency there, and the package is planned again.
+  Most software packages of a real release depend on CRAN packages, so
+  expect this often. `not_built` of the source's decision (`GET
+  /api/v1/decisions/{id}`) names what is missing, with the reason
+  `dependency_not_in_repository`. The coverage report counts these packages
+  per release repository and lists the packages they lack, the most needed
+  first. Story 6.6 lifts this limit.
+- **Which R.** The release's own R minor (the repository's `r_minor`
+  parameter), not the three minors CRAN packages get. A target without an
+  image for that minor builds nothing for the release.
+- **Hosted repositories** are built at the hosted tier. **Proxies** are built
+  on demand, while `on_demand` is in `[build] policy`: anyone who may read
+  the proxy and fetches a source causes its builds. They run in the backlog
+  (priority 63): after hosted publications and CRAN's on-demand requests,
+  before ranked builds. **Set `[build] daily_cpu_hours` to limit them.** Once
+  the day's hours are spent they wait for the next day, as ranked builds do.
+  With no `daily_cpu_hours`, only `max_concurrent` limits them: at the
+  defaults (4 builds of 2 CPUs) up to 192 CPU-hours a day, and ranked builds
+  wait behind them. Apart from that, a proxy makes at most about 10,000
+  requests a UTC day, one per package version and target, and plans the rest
+  after midnight. A package spends none while a dependency is missing.
+- **Where they are.** Under
+  `/<org>/<repo>/packages/<release>/bioc/bin/linux/<target>/<r-minor>/src/contrib/`,
+  as `PACKAGES`, `PACKAGES.gz` and the files; in virtual repositories and
+  dated views too. BiocManager and the repository's usual address keep
+  serving sources. To install binaries, name the directory above
+  `src/contrib` as one more entry of R's `repos`. Nothing chooses a
+  binary by the client's user agent.
+- **No sharing.** Each release, and CRAN, builds its own binary, even when
+  two repositories hold the same source file: the dependencies differ. Two
+  repositories of the same release and R minor share a build when both hold
+  the package and every dependency it was built with.
+- **No uploads.** An uploaded binary is refused (`cran.binary_as_source`),
+  and binary import does not read Bioconductor.
+
+Switching it on plans every package that the Bioconductor repositories
+already hold, in the backlog (priority 63).
+
+Switching it off again leaves CRAN's builds alone. Waiting builds are
+cancelled, a running one finishes and is published, and every binary stays
+listed and served, as for a target.
+
+**Coverage report.** Its shares count CRAN packages only, so these binaries
+are never covered or missing there. Releases have a section of their own
+(`bioconductor`). While the switch is off it says `built: false`, and the
+failure counts leave out the failed builds of releases; the list of failures
+(`GET /api/v1/builds/failures`) still shows them. While it is on, the counts
+include them.
+
+**Upgrading.** Switch it on only when every node runs this version, and none
+of an older version is paused. An older node cannot read these jobs, so it
+takes no result of them and does not end them. But:
+
+- it can publish a release's binary into a CRAN repository. This needs a
+  node that stopped in the middle of publishing the binary, an older node
+  that is the scheduler five minutes later, and a CRAN repository that holds
+  the same source file and all the dependencies and has no binary of the
+  package yet;
+- it writes a release's listing without the binaries;
+- if it is the scheduler, a package published then is not planned;
+- a build that a runner leases from it fails, and is retried later;
+- if it takes the comparison of a failed build with its system
+  requirements, it ends it without comparing. The build is compared a day
+  later.
+
+To find a release's binary in a CRAN repository, look at the packages that
+both hold. `GET /api/v1/decisions/{id}` of the CRAN repository's binary shows
+`provenance.cache_key`: the key of a release's build ends in
+`:bioc-<release>`. (An older scheduler that published such a file logged
+`built binaries left staged were taken up again`.) It was built from the
+same source and dependencies, but under the release's build. To remove it,
+quarantine that decision (`POST /api/v1/decisions/{id}/quarantine`): it is
+no longer listed or served, and the release's own file stays. The CRAN
+repository does not build that version again for the target and R minor (a
+file name keeps its first binary), so clients install it from source.
+
+If an older node ran, also after a rollback to an older version, upgrade every
+node, switch Bioconductor off, restart, and on again: the live listings
+have the binaries again and what is missing is built. A dated view is
+written once, when its day closes: one that an older node wrote keeps
+lacking the binaries, and nothing repairs it.
+
 ## Binary import (E06 story 6.4)
 
 Binaries can come from upstream sources as well as from the runners: other
