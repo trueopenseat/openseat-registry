@@ -54,6 +54,10 @@
   `404` for every version of a proxy that a new node synced first, and for
   versions listed since, until it is upgraded; Pkg then fails that install.
   Versions fetched before are not affected.
+- **Every node needs a data directory it can write,** also with Postgres
+  and S3. Renders keep temporary files in its `tmp`. A start with a data
+  directory that cannot be written is refused and names it. The system's
+  `/tmp` is not used for this; the OCI image has none.
 - **The fleet floor: some features wait until older replicas are gone.**
   `openseat-registry fleet status` shows the replicas and what waits. SQLite
   and stores created by this version need no step. A Postgres store created

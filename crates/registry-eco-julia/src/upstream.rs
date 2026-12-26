@@ -45,8 +45,8 @@ pub struct Limits {
     /// and what they say, the same said of several ranges once. 190
     /// and 510 MB.
     pub held: usize,
-    /// The text of the registry this server renders of it, which its first
-    /// sync holds [`RENDERS`] times: 187 MB of both.
+    /// The text of the registry this server renders of it, which counts
+    /// [`RENDERS`] times: 187 MB of both.
     pub written: usize,
     /// Members of the tarball, and what their data unpacks to: 80,000 of
     /// both, 30 and 155 MB.
@@ -140,9 +140,9 @@ const HELD_ENTRY: usize = 128;
 /// What a version's own lines are in a rendered file, besides its text: its
 /// tree hash, and a header in each of five files.
 const VERSION_TEXT: usize = 128;
-/// How many times the text of a registry the root's render holds at once:
-/// its parts, those joined, parsed, the files and the tarball; and what a
-/// sync takes besides.
+/// How many times the text of a registry counts against `max_index`. The
+/// root's render held it that often, before it wrote a registry package by
+/// package; less is for a measurement to allow.
 const RENDERS: usize = 5;
 
 /// The codec of the `julia` type.

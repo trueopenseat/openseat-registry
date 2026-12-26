@@ -20,7 +20,7 @@ pub mod conformance;
 pub mod signed;
 
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt, TryStreamExt};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
 use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, WriteMultipart};
@@ -127,6 +127,9 @@ impl std::fmt::Debug for BlobBody {
 pub fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
+
+/// Up to this size a streamed document is put whole.
+const SMALL_DOC: u64 = 8 << 20;
 
 /// The sha256 of some bytes.
 pub fn digest_of(bytes: &[u8]) -> Digest {
@@ -454,6 +457,38 @@ impl BlobStore {
         let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.docs.micros.fetch_add(took, Relaxed);
         Ok(PromotedBlob { digest, size })
+    }
+
+    /// [`Self::put_doc`] of a document of `digest` and `size` that is not
+    /// held whole: `body` streams it. A small one is put at once.
+    pub async fn put_doc_stream(&self, digest: Digest, size: u64, body: ByteStream) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if size <= SMALL_DOC {
+            let parts: Vec<Bytes> = body.try_collect().await.map_err(unavailable)?;
+            self.put_doc(parts.concat().into()).await?;
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        self.docs.checks.fetch_add(1, Relaxed);
+        match self.inner.head(&content_key(&digest)).await {
+            Ok(_) => {}
+            Err(object_store::Error::NotFound { .. }) => {
+                self.docs.writes.fetch_add(1, Relaxed);
+                self.docs.bytes.fetch_add(size, Relaxed);
+                let staged = self.stage(body, size).await.map_err(|e| {
+                    // No caller's upload: whoever streams it failed.
+                    if e.code == RegistryCode::RequestInvalid {
+                        return unavailable(e.detail.unwrap_or_default()["problem"].clone());
+                    }
+                    e
+                })?;
+                self.promote(staged, Some(digest)).await?;
+            }
+            Err(e) => return Err(store_error(e)),
+        }
+        let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.docs.micros.fetch_add(took, Relaxed);
+        Ok(())
     }
 
     /// Reads a just-promoted blob whole, for its repository type's
@@ -1244,5 +1279,40 @@ mod tests {
             "{:?}",
             files_under(dir.path())
         );
+    }
+
+    /// A document that is not held whole is stored as one that is: small,
+    /// large, once, and only as the digest says.
+    #[tokio::test]
+    async fn a_streamed_document_is_stored_as_a_whole_one() {
+        let (dir, s) = store();
+        let streamed = |body: &[u8]| -> ByteStream {
+            let chunks: Vec<_> = body.chunks(1 << 20).map(Bytes::copy_from_slice).collect();
+            futures_util::stream::iter(chunks.into_iter().map(Ok)).boxed()
+        };
+        let small = vec![1; 3 << 20];
+        let large: Vec<u8> = (0u32..3 << 20).flat_map(u32::to_le_bytes).collect();
+        assert!(large.len() as u64 > SMALL_DOC);
+        for body in [&small, &large] {
+            let (digest, size) = (digest_of(body), body.len() as u64);
+            for _ in 0..2 {
+                s.put_doc_stream(digest, size, streamed(body))
+                    .await
+                    .unwrap();
+            }
+            let at = dir.path().join(content_key(&digest).to_string());
+            assert!(std::fs::read(at).unwrap() == *body);
+        }
+        assert_eq!((s.doc_writes().checks, s.doc_writes().writes), (4, 2));
+        let other = digest_of(b"other");
+        let done = s.put_doc_stream(other, large.len() as u64, streamed(&large));
+        assert!(done.await.is_err());
+        let cut = futures_util::stream::iter([Err(std::io::Error::other("gone"))]).boxed();
+        let e = s
+            .put_doc_stream(other, SMALL_DOC + 1, cut)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, RegistryCode::BlobUnavailable, "no bad request");
+        assert_eq!(files_under(dir.path()).len(), 2);
     }
 }
