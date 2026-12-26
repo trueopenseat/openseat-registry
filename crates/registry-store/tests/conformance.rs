@@ -84,7 +84,8 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 31
+            binary: 31,
+            missing: None,
         })
     );
 }
@@ -108,7 +109,8 @@ async fn postgres_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 31
+            binary: 31,
+            missing: None,
         })
     );
 }

@@ -35,6 +35,7 @@ pub use registry_blob::ByteStream;
 use registry_blob::signed::Signer;
 use registry_blob::{BlobBody, BlobStore, ByteRange, PromotedBlob, ReadGrant};
 use registry_lifecycle::{Download, Lifecycle, NewArtifact, Source, Staged};
+pub use registry_lifecycle::{SupersedeCause, Supersession};
 use registry_store::{
     Blob, Decision, IndexDoc, Job, Outbox, Render, Repository, Store, StoreError,
 };

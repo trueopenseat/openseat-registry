@@ -276,10 +276,12 @@ impl SqlStore {
         if self.backend == Backend::Postgres {
             // What is written below is locked before the fleet, however long
             // that takes: a migration may hold `events`.
-            sqlx::raw_sql("LOCK TABLE events, event_seq, schema_migrations IN ROW EXCLUSIVE MODE")
-                .execute(&mut **tx)
-                .await
-                .map_err(map_error)?;
+            sqlx::raw_sql(
+                "LOCK TABLE events, event_seq, schema_migrations, jobs IN ROW EXCLUSIVE MODE",
+            )
+            .execute(&mut **tx)
+            .await
+            .map_err(map_error)?;
             let isolation: String =
                 sqlx::query_scalar("SELECT current_setting('transaction_isolation')")
                     .fetch_one(&mut **tx)
@@ -320,6 +322,12 @@ impl SqlStore {
                 "instance": self.node.opening.instance,
             }),
         ));
+        // Ruling F784: the rebuilds the planner skipped until now are planned
+        // by the pass over every published source.
+        let held_back = crate::level::SUPERSESSION.level;
+        if floor < held_back && held_back <= level {
+            ob.build(crate::model::BuildWrite::RestartScope { needs: None });
+        }
         write_outbox(self, tx, &ob, now).await?;
         Ok(level)
     }

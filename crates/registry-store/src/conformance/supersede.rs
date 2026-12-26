@@ -14,15 +14,16 @@ use serde_json::json;
 
 const FILE: &str = "ubuntu-24.04-x86_64/4.5/appr_1.0.tar.gz";
 
-/// A decision published as `filename` of appr 1.0, derived from `source`.
-async fn publish_built<S: Store>(
+/// A decision published as `filename` of 1.0 of the package of `source`,
+/// derived from it.
+pub(super) async fn publish_built<S: Store>(
     s: &S,
     repo: &Repository,
     source: &Decision,
     filename: &str,
     d: Digest,
 ) -> Decision {
-    let mut w = stage_write(repo, "appr", "1.0", d);
+    let mut w = stage_write(repo, &source.package, "1.0", d);
     w.artifact.filename = filename.to_owned();
     w.decision.filename = filename.to_owned();
     w.decision.derived_from = Some(source.id);
@@ -58,6 +59,13 @@ async fn source_and_binary<S: Store>(s: &S, repo: &Repository, n: u8) -> (Decisi
     let source = publish_file(s, repo, "appr", "1.0", Some("appr_1.0.tar.gz"), digest(n)).await;
     let built = publish_built(s, repo, &source, FILE, digest(n + 1)).await;
     (source, built)
+}
+
+/// The digest of a binary in `repo` that another replaced (of three from `n`).
+pub(super) async fn replaced<S: Store>(s: &S, repo: &Repository, n: u8) -> u8 {
+    let (_, old) = source_and_binary(s, repo, n).await;
+    supersede(s, &by_new(repo, &old, digest(n + 2)), T0 + 5).await;
+    n + 1
 }
 
 /// A rebuild of bytes `d` over `old` as the caller read it.
@@ -620,7 +628,9 @@ pub async fn a_hold_follows_the_bytes<S: Store>(s: &S) {
             created_at: T0,
             updated_at: T0,
         };
-        s.record_build_key(&key, job.fencing, T0 + 1).await.unwrap();
+        s.record_build_key(&key, job.fencing, Outbox::new(), T0 + 1)
+            .await
+            .unwrap();
     }
     let b2 = supersede(s, &by_new(&r, &b1, digest(63)), T0 + 2).await;
     let held = async |d: &Decision| s.derived_dependency_quarantined(d.id).await.unwrap();

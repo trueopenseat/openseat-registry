@@ -1384,19 +1384,23 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// `version` for `target` and `minor` (the planner builds none there:
     /// story 6.4): a member whose source of that package and version is
     /// published or yanked (ruling F452: while it is not, the planner
-    /// builds again).
+    /// builds again), and not behind a built binary, which alone is served
+    /// then, also while it is held (ruling F451).
     pub(crate) async fn serves_imported(
         &self,
         repo: &Repository,
         (package, version, target, minor): (&str, &str, &str, &str),
     ) -> Result<bool> {
         let file = imported_filename(package, version, target, minor);
-        if self
-            .store
-            .open_member_file(repo.id, package, version, &file)
-            .await?
-            .is_none()
-        {
+        let member = async |file: &str| {
+            let open = self.store.open_member_file(repo.id, package, version, file);
+            open.await.map(|m| m.map(|m| m.membership.key_seq))
+        };
+        let Some(place) = member(&file).await? else {
+            return Ok(false);
+        };
+        let built = format!("{target}/{minor}/{}", source_filename(package, version));
+        if member(&built).await?.is_some_and(|b| b < place) {
             return Ok(false);
         }
         Ok(matches!(

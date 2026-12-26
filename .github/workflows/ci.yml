@@ -40,7 +40,9 @@ jobs:
         run: cargo xtask check-deps
       # Story 6.7: a node's level is its migrations' highest number. The
       # first parent is the branch a pull request merges into as it was when
-      # this ran, and main before the merge on main itself.
+      # this ran, and main before the merge on main itself. That holds for
+      # merge commits, which this repository uses: of several commits put on
+      # main by a rebase merge, only the last would be compared.
       - name: Migration numbers only grow
         run: cargo xtask migrations --base HEAD^1
       # Story 5.3 review F44: the vendored r-hub rules' commands (run as
@@ -330,6 +332,11 @@ jobs:
       # feed entry on the bytes it replaced.
       - name: R rebuilds supersede binaries (story 6.7) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test build_supersede --locked
+      # Story 6.7 (E06 R2, R3; rulings F779-F788): the planner builds again
+      # what an input, an image or a quarantine changed, inside the budget,
+      # and replaces the binary.
+      - name: R rebuilds are planned (story 6.7) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test build_rebuild --locked
       # Story 6.5 crit 2, control plane (E06 R10): binaries of Bioconductor
       # releases with the fake engine; one real build is in runner-podman.
       - name: R builds of Bioconductor releases (story 6.5) on Postgres ${{ matrix.postgres }}

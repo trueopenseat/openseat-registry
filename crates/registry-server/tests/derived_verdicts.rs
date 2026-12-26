@@ -14,6 +14,7 @@ use bytes::Bytes;
 use common::build::TARGET;
 use common::cran_upstream::CranUpstream;
 use common::sched::{self, BIN_MT, SRC, binary_path};
+use common::supersede::{Hook, HookClock};
 use common::{Backend, Reg, backends};
 use registry_blob::{BlobStore, bytes_stream};
 use registry_eco_r::fixture::{binary_package, source_package};
@@ -24,7 +25,7 @@ use registry_lifecycle::{Lifecycle, NewArtifact, NewVerdict, ScannerReg, Source,
 use registry_runner::fake::FakeEngine;
 use registry_store::{Decision, LifecycleRepo, OrgRepo, Outbox, RepositoryRepo, SqlStore};
 use registry_types::time::{Clock, OffsetClock};
-use registry_types::{DecisionState, Digest, Millis, Principal, Transition};
+use registry_types::{DecisionState, Digest, Principal, Transition};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -33,26 +34,6 @@ const DENY_CRITICAL: &str =
     "api = 1\nrequired_adapters = [\"osv\"]\n[vulnerabilities]\ndeny_at = \"critical\"\n";
 /// Longer than the pause between two passes of the scheduler's sweep.
 const PASS_MS: i64 = 2 * 3_600_000;
-
-/// Runs between what a writer read and its commit; `None`: no more.
-type Hook = Box<dyn FnMut() -> Option<BoxFuture<'static, ()>> + Send>;
-
-/// A clock that runs `hook` inside each reading: a writer reads it between
-/// what it judges by and its commit.
-struct HookClock {
-    inner: Arc<OffsetClock>,
-    hook: Mutex<Hook>,
-}
-
-impl Clock for HookClock {
-    fn now(&self) -> Millis {
-        let hook = (self.hook.lock().unwrap())();
-        if let Some(f) = hook {
-            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f));
-        }
-        self.inner.now()
-    }
-}
 
 /// One hosted repository `one` with the published source `appr` 1.0, and a
 /// binary of it that is not staged yet.
