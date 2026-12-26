@@ -608,6 +608,10 @@ pub struct BuildCfg {
     /// send no byte of a file before the file is given up for the run
     /// (1 s to 1 h; default 60 s).
     pub import_stall: Dur,
+    /// E06 story 6.5 (R10, R11): whether the software trees of
+    /// Bioconductor release repositories are built (default off). Off,
+    /// nothing is planned for them; what is built stays listed and served.
+    pub bioconductor: bool,
     /// At most this many builds run at once, installation-wide.
     pub max_concurrent: u32,
     /// CPU-hours a UTC day may spend on builds (each attempt's wall time
@@ -659,6 +663,7 @@ impl Default for BuildCfg {
             ranked_source: "auto".into(),
             import_max: registry_build::import::IMPORT_MAX,
             import_stall: Dur::secs(60),
+            bioconductor: false,
             max_concurrent: 4,
             daily_cpu_hours: None,
             cpus: 2,
@@ -857,6 +862,8 @@ impl BuildCfg {
             cpus: self.cpus,
             import_max: self.import_max,
             import_stall: self.import_stall.0,
+            bioconductor: self.bioconductor,
+            proxy_requests_per_day: registry_repo::MAX_DEMAND_KEYS_PER_DAY,
         })
     }
 }
@@ -2634,6 +2641,14 @@ mod tests {
             read(&entry("debian-12-x86_64", "", &[("4.5", 1)])).unwrap_err(),
             "build.targets[0]"
         );
+
+        // Story 6.5 crit 2: Bioconductor releases are built when switched
+        // on, which leaves the rest as it is.
+        assert!(!cfg.bioconductor);
+        let mut bioc = read(&format!("[build]\nbioconductor = true\n{all}")).unwrap();
+        assert!(bioc.bioconductor);
+        bioc.bioconductor = false;
+        assert_eq!(bioc, cfg);
 
         // Switched off: as absent, but still checked.
         let (a, b) = ("ubuntu-24.04-x86_64", "rhel-8-arm64");

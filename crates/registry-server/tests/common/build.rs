@@ -279,6 +279,21 @@ pub fn spawn(
     (tx, h)
 }
 
+/// The builds, and every other job that is not done, for a wait that failed:
+/// kind, key, state, attempts, lease end, last error.
+async fn unfinished(reg: &Reg) -> String {
+    type Row = (String, String, String, i64, Option<i64>, Option<String>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT kind, idempotency_key, state, attempts, lease_expires_at, last_error FROM jobs
+         WHERE kind = 'build' OR state <> 'done' ORDER BY kind, id",
+    )
+    .fetch_all(reg.state().store.writer_pool())
+    .await
+    .unwrap_or_default();
+    let now = reg.state().clock.now();
+    format!("jobs at {now}: {rows:?}")
+}
+
 /// Waits (up to `secs`) until `check` holds for the text an admin reads
 /// at `path`; real builds take minutes.
 pub async fn wait_text(reg: &Reg, path: &str, secs: u64, check: impl Fn(&str) -> bool) -> String {
@@ -290,7 +305,8 @@ pub async fn wait_text(reg: &Reg, path: &str, secs: u64, check: impl Fn(&str) ->
             return text;
         }
         if std::time::Instant::now() > until {
-            panic!("{path} never held: {} {text}", r.status);
+            let jobs = unfinished(reg).await;
+            panic!("{path} never held: {} {text}\n{jobs}", r.status);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

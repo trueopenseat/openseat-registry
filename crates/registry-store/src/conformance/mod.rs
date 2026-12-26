@@ -122,6 +122,8 @@ where
     build::plans_follow_the_recorded_scope(&open().await).await;
     build::a_cancelled_build_loses_its_band(&open().await).await;
     build::a_scope_and_a_publication_never_miss_each_other(&open().await).await;
+    build::the_bioconductor_switch_is_part_of_the_scope(&open().await).await;
+    build::release_sources_are_planned_and_found(&open().await).await;
     imports::import_sources_and_binary_imports(&open().await).await;
     supersede::a_rebuild_takes_the_name_over(&open().await).await;
     supersede::a_lost_race_writes_nothing(&open().await).await;

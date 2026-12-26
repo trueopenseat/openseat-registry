@@ -14,12 +14,19 @@
 //! `release`, `r_minor`): a path naming another release is no route of the
 //! repository, and a virtual's members hold the same release. A stored
 //! file's name carries its tree (`data/annotation/<package>_<version>.tar.gz`).
-//! Bioconductor binaries are E06's (story 5); nothing here lists them.
+//!
+//! E06's derived Linux binaries of the software tree (story 6.5) are at
+//! `packages/<release>/bioc/bin/linux/<target>/<r-minor>/src/contrib/…`,
+//! listed and served as the `cran` type's are; a stored binary's name
+//! carries its tree too (`bioc/<target>+<r-minor>+<package>_<version>.tar.gz`).
+//! Only the derived path creates one: no route takes an upload of one, and
+//! an uploaded one is refused.
 
 use crate::codec::CranCodec;
 use crate::{
-    CranType, PACKAGES_MEDIA_TYPE, SOURCE_MEDIA_TYPE, STANZA_FIELDS, compare_r_versions, current,
-    dcf, description, html_escape, is_version, refuse, source_filename, stanza,
+    BINARY_MEDIA_TYPE, BINARY_STANZA_FIELDS, CranType, FileKind, PACKAGES_MEDIA_TYPE,
+    SOURCE_MEDIA_TYPE, STANZA_FIELDS, built_for, compare_r_versions, current, dcf, description,
+    file_kind, html_escape, is_version, refuse, source_filename, stanza,
 };
 use registry_repo::types::*;
 use registry_types::Error;
@@ -36,6 +43,9 @@ pub const TREES: &[&str] = &[
     "books",
 ];
 
+/// The software tree: the only one binaries are built of (story 6.5).
+pub const SOFTWARE: &str = TREES[0];
+
 /// The repository parameter naming the release (`3.22`).
 pub const RELEASE: &str = "release";
 /// The repository parameter naming the release's R minor (`4.5`).
@@ -47,6 +57,47 @@ pub fn tree_of(package: &str, version: &str, filename: &str) -> Option<&'static 
     let file = source_filename(package, version);
     let tree = filename.strip_suffix(&file)?.strip_suffix('/')?;
     TREES.iter().copied().find(|t| *t == tree)
+}
+
+/// The stored name of the built binary of `package` `version`, of the
+/// software tree, for `target` and `r_minor`: one part after the tree. A
+/// node of a version before 6.5 takes all but the last part of a name for
+/// its tree, and would refuse the package's next source beside
+/// `bioc/<target>/<r-minor>/…` as in another tree.
+pub fn binary_filename(package: &str, version: &str, target: &str, r_minor: &str) -> String {
+    format!(
+        "{}{}",
+        binary_prefix(target, r_minor),
+        source_filename(package, version)
+    )
+}
+
+/// What the name of every binary for `target` and `r_minor` begins with,
+/// before `<package>_<version>.tar.gz`.
+pub fn binary_prefix(target: &str, r_minor: &str) -> String {
+    format!("{SOFTWARE}/{target}+{r_minor}+")
+}
+
+/// The target and R minor of a stored binary of the software tree.
+pub fn binary_of(package: &str, version: &str, filename: &str) -> Option<(String, String)> {
+    let rest = filename.strip_prefix(SOFTWARE)?.strip_prefix('/')?;
+    let [target, r_minor, file] = rest.split('+').collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    match file_kind(package, version, &format!("{target}/{r_minor}/{file}"))? {
+        FileKind::Binary {
+            target,
+            r_minor,
+            imported: false,
+        } => Some((target, r_minor)),
+        _ => None,
+    }
+}
+
+/// The key of the software tree's binary `PACKAGES` of a target and R
+/// minor (placeholders in the manifest).
+fn binary_packages_key(target: &str, r_minor: &str) -> String {
+    format!("{SOFTWARE}/bin/linux/{target}/{r_minor}/src/contrib/PACKAGES")
 }
 
 /// The `bioconductor` type.
@@ -125,6 +176,34 @@ impl BioconductorType {
                 ),
             ]);
         }
+        // Story 6.5: the software tree's binaries, per target and R minor.
+        let bin_key = binary_packages_key("{target}", "{rminor}");
+        aggregates.push(Aggregate {
+            key: bin_key.clone(),
+            gzip_key: Some(format!("{bin_key}.gz")),
+            media_type: PACKAGES_MEDIA_TYPE.to_owned(),
+            separator: "\n".to_owned(),
+            ..Aggregate::default()
+        });
+        let bin_at = format!("packages/{{{RELEASE}}}/{bin_key}");
+        routes.extend([
+            route(Method::Get, bin_at.clone(), doc(bin_key.clone())),
+            route(
+                Method::Get,
+                format!("{bin_at}.gz"),
+                doc(format!("{bin_key}.gz")),
+            ),
+            route(
+                Method::Get,
+                format!(
+                    "{}/{src}",
+                    bin_at.strip_suffix("/PACKAGES").unwrap_or(&bin_at)
+                ),
+                RouteKind::BlobAt {
+                    filename: format!("{SOFTWARE}/{{target}}+{{rminor}}+{src}"),
+                },
+            ),
+        ]);
         routes.push(route(
             Method::Get,
             "config.yaml".to_owned(),
@@ -138,7 +217,7 @@ impl BioconductorType {
                 api: 1,
                 // The `cran` media type: the same artifact, under the same
                 // scanner and policy coverage.
-                media_types: vec![SOURCE_MEDIA_TYPE.to_owned()],
+                media_types: vec![SOURCE_MEDIA_TYPE.to_owned(), BINARY_MEDIA_TYPE.to_owned()],
                 default_hold: default_hold("bioconductor"),
                 purl_type: "bioconductor".to_owned(),
                 aggregates,
@@ -232,6 +311,32 @@ impl RepoType for BioconductorType {
                 ),
             ));
         }
+        if let Some((target, r_minor)) = binary_of(&up.package, &up.version, &up.filename) {
+            // Story 6.5: the derived path only (never a client's upload; no
+            // route names one, and no upstream index does).
+            if up.source == UploadSource::Client {
+                return Err(refuse(
+                    "cran.binary_as_source",
+                    "a Bioconductor binary is built by this registry, never uploaded",
+                ));
+            }
+            let d = description(&up.package, &up.version, archive, true)?;
+            built_for(
+                d.get("Built").map(|b| dcf::one_line(b)).as_deref(),
+                &r_minor,
+            )?;
+            return Ok(ValidatedArtifact {
+                package: up.package.clone(),
+                version: up.version.clone(),
+                filename: up.filename.clone(),
+                media_type: BINARY_MEDIA_TYPE.to_owned(),
+                purl: format!(
+                    "pkg:bioconductor/{}@{}?distro={target}&r={r_minor}",
+                    up.package, up.version
+                ),
+                sidecars: Vec::new(),
+            });
+        }
         if tree_of(&up.package, &up.version, &up.filename).is_none() {
             return Err(refuse(
                 "cran.invalid_filename",
@@ -266,6 +371,10 @@ impl RepoType for BioconductorType {
         if let Some(tree) = tree_of(&a.package, &a.version, &a.filename) {
             facts["extra"]["tree"] = json!(tree);
         }
+        if let Some((target, r_minor)) = binary_of(&a.package, &a.version, &a.filename) {
+            facts["extra"]["tree"] = json!(SOFTWARE);
+            facts["extra"]["binary"] = json!({ "target": target, "r_minor": r_minor });
+        }
         Ok(facts)
     }
 
@@ -280,12 +389,25 @@ impl RepoType for BioconductorType {
         // each of [`RepoType::package_doc_keys`] is stored.
         let mut by_tree: BTreeMap<&str, Vec<&MemberFileView>> =
             TREES.iter().map(|t| (*t, Vec::new())).collect();
+        let mut binaries: BTreeMap<(String, String), Vec<&MemberFileView>> = BTreeMap::new();
         for f in files {
             if let Some(tree) = tree_of(package, &f.version, &f.filename) {
                 by_tree.entry(tree).or_default().push(f);
+            } else if let Some(key) = binary_of(package, &f.version, &f.filename) {
+                binaries.entry(key).or_default().push(f);
             }
         }
         let mut docs = Vec::new();
+        for ((target, r_minor), fs) in &binaries {
+            if let Some(f) = current(fs) {
+                docs.push(Doc {
+                    key: binary_packages_key(target, r_minor),
+                    variant: PART_VARIANT.to_owned(),
+                    media_type: PACKAGES_MEDIA_TYPE.to_owned(),
+                    bytes: dcf::write(&stanza(package, f), BINARY_STANZA_FIELDS).into_bytes(),
+                });
+            }
+        }
         for (tree, fs) in by_tree {
             let listed = current(&fs);
             if let Some(f) = listed {
@@ -564,15 +686,9 @@ mod tests {
                 "{tree}"
             );
         }
-        // No CRAN root, no binaries (E06 story 5).
+        // No CRAN root, and none of its binary paths.
         assert!(m(Method::Get, "src/contrib/PACKAGES").is_err());
-        assert!(
-            m(
-                Method::Get,
-                "packages/3.22/bioc/bin/linux/x/4.5/src/contrib/PACKAGES"
-            )
-            .is_err()
-        );
+        assert!(m(Method::Get, "bin/linux/x/4.5/src/contrib/PACKAGES").is_err());
         // The root a dated view probes is the software tree's PACKAGES.
         let root = t.routes().iter().find_map(|r| match &r.kind {
             RouteKind::IndexDoc { key } if !key.contains('{') => Some(key.clone()),
@@ -585,6 +701,43 @@ mod tests {
         assert!(!params_bound(&t.manifest().params, &values, &other.params));
         let own = m(Method::Get, "packages/3.22/bioc/src/contrib/PACKAGES").unwrap();
         assert!(params_bound(&t.manifest().params, &values, &own.params));
+    }
+
+    /// Story 6.5 crit 2: the software tree's binaries, read only, at the
+    /// release's path and per target and R minor.
+    #[test]
+    fn binaries_have_routes_of_the_software_tree() {
+        let t = BioconductorType::new();
+        let dir =
+            |tree: &str| format!("packages/3.22/{tree}/bin/linux/rhel-9-arm64/4.5/src/contrib");
+        let m = |method, p: &str| match_route(t.routes(), method, p);
+        let list = binary_packages_key("rhel-9-arm64", "4.5");
+        for gz in ["", ".gz"] {
+            let got = m(Method::Get, &format!("{}/PACKAGES{gz}", dir("bioc"))).unwrap();
+            assert_eq!(got.doc_key(), Some(format!("{list}{gz}")));
+            assert_eq!(got.param(RELEASE), "3.22");
+        }
+        let file = format!("{}/acmeBio_1.0.0.tar.gz", dir("bioc"));
+        let name = binary_filename("acmeBio", "1.0.0", "rhel-9-arm64", "4.5");
+        assert_eq!(m(Method::Get, &file).unwrap().filename(), name);
+        assert!(m(Method::Put, &file).is_err(), "no upload");
+        for tree in &TREES[1..] {
+            assert!(m(Method::Get, &format!("{}/PACKAGES", dir(tree))).is_err());
+        }
+
+        let of = |f: &str| binary_of("acmeBio", "1.0.0", f);
+        assert_eq!(of(&name), Some(("rhel-9-arm64".into(), "4.5".into())));
+        assert_eq!(tree_of("acmeBio", "1.0.0", &name), None, "not a source");
+        for bad in [
+            "bioc/acmeBio_1.0.0.tar.gz",
+            "rhel-9-arm64/4.5/acmeBio_1.0.0.tar.gz",
+            "bioc/rhel-9-arm64/4.5/acmeBio_1.0.0.tar.gz",
+            "workflows/rhel-9-arm64+4.5+acmeBio_1.0.0.tar.gz",
+            "bioc/rhel-9-arm64+4.5+acmeBio_1.0.1.tar.gz",
+            "bioc/rhel-9-arm64+acmeBio_1.0.0.tar.gz",
+        ] {
+            assert_eq!(of(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -634,6 +787,21 @@ mod tests {
             .unwrap();
         assert_eq!(e.code, "bioconductor.tree_conflict");
         assert!(e.message.contains("`bioc` tree"), "{}", e.message);
+
+        // A binary is in the tree of its source (story 6.5), either way
+        // round.
+        let binary = binary_filename("acmeBio", "1.0.0", "ubuntu-24.04-x86_64", "4.5");
+        // As a version before 6.5 reads the tree of a name.
+        assert_eq!(binary.rsplit_once('/').unwrap().0, "bioc");
+        let both = [claimed[0].clone(), binary.clone()];
+        for (new, of) in [
+            (binary.as_str(), &claimed[..]),
+            ("bioc/acmeBio_1.1.0.tar.gz", &both),
+        ] {
+            assert!(t.placement_conflict("acmeBio", new, of).is_none(), "{new}");
+        }
+        let e = t.placement_conflict("acmeBio", "workflows/acmeBio_1.0.0.tar.gz", &[binary]);
+        assert_eq!(e.unwrap().code, "bioconductor.tree_conflict");
     }
 
     #[test]
@@ -801,6 +969,38 @@ mod tests {
         assert!(html.contains("href=\"acmeBio_1.0.0.tar.gz\""), "{html}");
         assert!(html.contains("/o/bioc-3-22/packages/3.22/bioc/src/contrib/Archive/acmeBio/"));
         assert!(!html.contains("1.1.0"));
+
+        // Binaries: a part per target and R minor, the newest of each; the
+        // source listing and the archives are as without them.
+        let binary = |version: &str, target: &str| {
+            let mut f = file(version, &binary_filename("acmeBio", version, target, "4.5"));
+            f.facts = json!({ "extra": { "description": { "Built": "R 4.5.1; ; ; unix" } } });
+            f
+        };
+        let (noble, rhel) = ("ubuntu-24.04-x86_64", "rhel-8-x86_64");
+        let mut files = vec![
+            file("1.0.0", "bioc/acmeBio_1.0.0.tar.gz"),
+            file("1.1.0", "bioc/acmeBio_1.1.0.tar.gz"),
+        ];
+        files.extend([
+            binary("1.0.0", noble),
+            binary("1.0.0", rhel),
+            binary("1.1.0", noble),
+        ]);
+        let with = t.render_package(&ctx, "acmeBio", &files).unwrap();
+        let (bin, rest): (Vec<Doc>, Vec<Doc>) = with
+            .into_iter()
+            .partition(|d| d.key.contains("/bin/linux/"));
+        assert_eq!(rest, docs);
+        let bin: BTreeMap<String, String> = bin
+            .into_iter()
+            .map(|d| (d.key, String::from_utf8(d.bytes).unwrap()))
+            .collect();
+        assert_eq!(bin.len(), 2);
+        for (target, version) in [(noble, "1.1.0"), (rhel, "1.0.0")] {
+            let text = &bin[&binary_packages_key(target, "4.5")];
+            assert!(text.contains(&format!("Version: {version}\n")), "{text}");
+        }
         let config = t.render_root(&ctx, &[]);
         assert!(config.is_err(), "no r_minor: no version map");
     }
@@ -830,5 +1030,27 @@ mod tests {
             .validate(&up("bioc/acmeBio_1.0.0.tar.gz"), &bin)
             .unwrap_err();
         assert_eq!(e.code, "cran.binary_as_source");
+
+        // Under a binary's name (story 6.5): refused from a client, taken
+        // from the derived path when it was built for the name's R minor.
+        let mut input = up(&binary_filename("acmeBio", "1.0.0", "rhel-9-x86_64", "4.5"));
+        let e = t.validate(&input, &bin).unwrap_err();
+        assert_eq!(e.code, "cran.binary_as_source");
+        input.source = UploadSource::Upstream;
+        let v = t.validate(&input, &bin).unwrap();
+        assert_eq!(v.media_type, BINARY_MEDIA_TYPE);
+        assert_eq!(
+            v.purl,
+            "pkg:bioconductor/acmeBio@1.0.0?distro=rhel-9-x86_64&r=4.5"
+        );
+        let facts = t.facts(&v, &bin).unwrap();
+        assert_eq!(facts["extra"]["tree"], SOFTWARE);
+        assert_eq!(facts["extra"]["binary"]["target"], "rhel-9-x86_64");
+        assert!(t.validate(&input, &src).is_err(), "a source is no binary");
+        input.filename = binary_filename("acmeBio", "1.0.0", "rhel-9-x86_64", "4.4");
+        assert!(
+            t.validate(&input, &bin).is_err(),
+            "built for another R minor"
+        );
     }
 }
