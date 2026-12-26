@@ -1,5 +1,5 @@
 //! One upstream index in memory at a time (PR #54): an index of a type
-//! that bounds its memory may take as much as `[proxy] max_index` allows,
+//! that bounds what it may say may take several times `[proxy] max_index`,
 //! and several syncs run at once. A sync takes the turn when it parses and
 //! gives it up when it has let go of the index. The others are served in
 //! the order they asked.
