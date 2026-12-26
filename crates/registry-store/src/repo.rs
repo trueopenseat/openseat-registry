@@ -898,6 +898,28 @@ pub trait BuildRepo: Send + Sync {
         &self,
         target: &str,
     ) -> impl Future<Output = StoreResult<Vec<crate::model::PublishedBinary>>> + Send;
+    /// E06 story 6.7, for the coverage report: the binary of each key of
+    /// `target` as [`Self::published_binaries`] finds it, also where it is
+    /// not served, and those of Bioconductor releases; with the key each was
+    /// built under. As many statements as that one.
+    fn binary_names(
+        &self,
+        target: &str,
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::BinaryName>>> + Send;
+    /// E06 story 6.7: the rebuilds refused the name of a binary that has it
+    /// still, oldest first. Read by the type of the events, one written once
+    /// for each refusal.
+    fn refused_rebuilds(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::RefusedRebuild>>> + Send;
+    /// E06 story 6.7: those of the build keys `keys` whose binary `repo` may
+    /// not publish, because it does not publish a dependency they were built
+    /// with ([`Self::build_missing`] of each is not empty).
+    fn unpublishable(
+        &self,
+        repo: RepoId,
+        keys: &[String],
+    ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
     /// CPU-milliseconds spent since `since` by build attempts (story 6.2;
     /// review F228, F229): each attempt from its start, or `since` when it
     /// began earlier, to its end, never past `start + timeout` nor `now`,

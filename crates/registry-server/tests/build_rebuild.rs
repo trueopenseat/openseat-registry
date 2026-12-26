@@ -1984,3 +1984,304 @@ async fn an_image_put_back_walks_its_own_chain() {
         }
     }
 }
+
+/// The coverage report over a snapshot that ranks `packages`, its one target.
+async fn report(reg: &Reg, packages: &[&str]) -> Value {
+    use registry_build::coverage::{Coverage, Snapshot};
+    let ranking = format!("# source: s\n# date: 2026-12-01\n{}\n", packages.join("\n"));
+    let index: Vec<String> = packages
+        .iter()
+        .map(|p| format!("Package: {p}\nVersion: 1.0\n"))
+        .collect();
+    let st = reg.state();
+    let mut cfg = st.builds.config().clone();
+    cfg.coverage = Some(Arc::new(Coverage {
+        snapshot: Snapshot::parse(&ranking, &index.join("\n")).unwrap(),
+        top: packages.len(),
+        ranking_file: "r".into(),
+        packages_file: "p".into(),
+    }));
+    let b: Builds<SqlStore> =
+        Builds::new(st.store.clone(), st.repos.clone(), cfg, st.clock.clone());
+    let whole = b.coverage().await.unwrap().unwrap();
+    // The export says the same.
+    let md = whole.evidence_markdown();
+    let t = whole.to_json()["targets"][0].clone();
+    for (what, line) in [
+        ("refused", "refused, the binary there stays"),
+        (
+            "not_publishable",
+            "does not publish, the older binary stays",
+        ),
+        (
+            "failed",
+            "failed while a quarantined dependency holds the binary",
+        ),
+    ] {
+        let line = format!("{line}: {}", t["rebuilds"][what]["names"]);
+        assert!(md.contains(&line), "{line}: {md}");
+    }
+    assert_eq!(t["rebuilds"]["complete"], true);
+    // The metrics count the same, and do without.
+    let m = b.metrics().await.unwrap().remove(0);
+    let share = t["r_minors"][0]["share"].as_f64().unwrap();
+    assert_eq!(m.minor_coverage, [("4.5".to_owned(), share)]);
+    t
+}
+
+/// The counts of the rebuilds: (refused, not publishable, failed).
+fn counts(t: &Value) -> (u64, u64, u64) {
+    let n = |k: &str| t["rebuilds"][k]["names"].as_u64().unwrap();
+    (n("refused"), n("not_publishable"), n("failed"))
+}
+
+/// Why `package` has no binary; `null`: it has one.
+fn reason_of(t: &Value, package: &str) -> Value {
+    let all = t["r_minors"][0]["missing"].as_array().unwrap();
+    let m = all.iter().find(|m| m["package"] == package);
+    m.map_or(Value::Null, |m| m["reason"].clone())
+}
+
+/// Ruling F786, point 5: the report shows a refused rebuild while the binary it
+/// was to replace is there and the rebuild is wanted. A held package reads
+/// `held`, and `rebuild_refused` once its rebuild was refused, not that it was
+/// built with other dependencies.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_report_shows_refused_rebuilds() {
+    for b in backends() {
+        let (reg, _clock, text) = sched::start_text(b, &["4.5"], POLICY, "", None).await;
+        let [dep, app] = app_in(&reg, "cran").await;
+        quiet(&reg).await;
+        build_on(&reg, image("4.5"), "4.5.1").await;
+        let t = report(&reg, &["appr"]).await;
+        assert_eq!(
+            (counts(&t), reason_of(&t, "appr")),
+            ((0, 0, 0), Value::Null)
+        );
+        moved(&reg, &dep, "quarantine", "quarantined").await;
+        let t = report(&reg, &["appr"]).await;
+        assert_eq!(counts(&t), (0, 0, 0), "{b:?}: nothing to build it with");
+        assert_eq!(reason_of(&t, "appr"), "held", "{b:?}: {t}");
+        assert_eq!(t["r_minors"][0]["covered"], 0, "{b:?}");
+
+        publish(&reg, "cran", "depq", "1.1", "").await;
+        wait_builds(&reg, 30, |j| of(j, "appr").len() == 2).await;
+        quiet(&reg).await;
+        let (runner, _fake, _work) = runner(&reg, image("4.5"), "4.5.2").await;
+        assert_eq!(run_one(&reg, &runner).await.as_deref(), Some("depq"));
+        quiet(&reg).await;
+        assert_eq!(
+            reason_of(&report(&reg, &["appr"]).await, "appr"),
+            "not_yet_built"
+        );
+        sched::stand_down(&reg).await;
+        assert_eq!(run_one(&reg, &runner).await.as_deref(), Some("appr"));
+        let jobs = reg.jobs("build").await;
+        let key = of(&jobs, "appr")[1]["idempotency_key"].as_str().unwrap();
+        let k = reg.state().store.build_key(key).await.unwrap().unwrap();
+        let blobs = BlobStore::local(&reg.blob_dir()).unwrap();
+        let blob = blobs.promoted(k.binary.unwrap().0).await.unwrap().unwrap();
+        let bytes = blobs.read_promoted(&blob, 1 << 24).await.unwrap();
+        word(&reg, &bytes, "findings", json!([])).await;
+        sched::resume(&reg).await;
+        reg.state().jobs.notify_enqueued();
+        quiet(&reg).await;
+        assert_eq!(refused(&reg, "appr").await.len(), 1, "{b:?}");
+
+        let t = report(&reg, &["appr"]).await;
+        assert_eq!(counts(&t), (1, 0, 0), "{b:?}: {t}");
+        assert_eq!(reason_of(&t, "appr"), "rebuild_refused", "{b:?}");
+        assert_eq!(t["r_minors"][0]["by_reason"]["rebuild_refused"], 1);
+        let r = &t["rebuilds"]["refused"];
+        assert_eq!(r["by_code"], json!({ "artifact.awaiting_review": 1 }));
+        let one = &r["listed"][0];
+        assert_eq!(one["repository"], "default/cran");
+        assert_eq!(
+            (&one["package"], &one["held"]),
+            (&json!("appr"), &json!(true))
+        );
+        assert_eq!(one["cache_key"], key);
+
+        // Another image is configured: that rebuild is wanted no more.
+        let refreshed = text.replace(image("4.5"), &new_image());
+        let reg = reg.restart(&refreshed).await;
+        wait_builds(&reg, 60, |j| of(j, "appr").len() == 3).await;
+        quiet(&reg).await;
+        assert_eq!(counts(&report(&reg, &["appr"]).await), (0, 0, 0), "{b:?}");
+        let reg = reg.restart(&text).await;
+        quiet(&reg).await;
+        assert_eq!(counts(&report(&reg, &["appr"]).await), (1, 0, 0), "{b:?}");
+        // The hold is over: it is served, and nobody wants a rebuild.
+        moved(&reg, &dep, "clear", "published").await;
+        planned_again(&reg, &app).await;
+        let t = report(&reg, &["appr"]).await;
+        assert_eq!(
+            (counts(&t), reason_of(&t, "appr")),
+            ((0, 0, 0), Value::Null)
+        );
+        reg.stop().await;
+    }
+}
+
+/// Ruling 7B-F794: the report counts the names whose wanted rebuild was built
+/// with a version that the repository does not publish, apart from those not
+/// covered: they serve the older binary. A rebuild that only another
+/// repository wants is none. A failed key that another one replaced is in no
+/// failure share (requirement 9).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_report_counts_rebuilds_not_publishable_here() {
+    for b in backends() {
+        let (reg, clock, text) = sched::start_text(b, &["4.5"], POLICY, "", None).await;
+        for r in ["other", "cran"] {
+            sched::hosted(&reg, r).await;
+            for p in ["depq", "rcpplike"] {
+                publish(&reg, r, p, "1.0", "").await;
+            }
+        }
+        let extra = "Imports: depq\nLinkingTo: rcpplike\n";
+        let mut app = String::new();
+        for r in ["other", "cran"] {
+            app = publish(&reg, r, "appr", "1.0", extra).await;
+        }
+        let bad = publish(&reg, "cran", "badpkg", "1.0", "").await;
+        quiet(&reg).await;
+        let fake = FakeEngine::new().r_version("4.5", "4.5.1");
+        let (first, _w) = runner_of(&reg, image("4.5"), &fake.failing(&["badpkg"])).await;
+        while run_one(&reg, &first).await.is_some() {}
+        quiet(&reg).await;
+        let names = ["appr", "badpkg"];
+        let t = report(&reg, &names).await;
+        assert_eq!(
+            (&t["failures"]["failed"], counts(&t)),
+            (&json!(1), (0, 0, 0))
+        );
+
+        // `other` alone wants the build with its `rcpplike`.
+        publish(&reg, "other", "depq", "1.2", "").await;
+        publish(&reg, "other", "rcpplike", "1.1", "").await;
+        quiet(&reg).await;
+        build_on(&reg, image("4.5"), "4.5.2").await;
+        assert_eq!(causes(&reg, "other").await.len(), 1);
+        assert_eq!(counts(&report(&reg, &names).await), (0, 0, 0), "{b:?}");
+        // `cran` wants it too, and may not publish it.
+        publish(&reg, "cran", "rcpplike", "1.1", "").await;
+        quiet(&reg).await;
+        let t = report(&reg, &names).await;
+        assert_eq!(counts(&t), (0, 1, 0), "{b:?}: {t}");
+        let one = &t["rebuilds"]["not_publishable"]["listed"][0];
+        assert_eq!(one["repository"], "default/cran", "{b:?}");
+        assert_eq!(
+            (&one["package"], &one["held"]),
+            (&json!("appr"), &json!(false))
+        );
+        assert_eq!(reason_of(&t, "appr"), Value::Null, "covered all the same");
+        assert_eq!(
+            t["r_minors"][0]["by_reason"]["built_with_other_dependencies"],
+            0
+        );
+
+        // Another image, on which the failed one builds.
+        let refreshed = text.replace(image("4.5"), &new_image());
+        let reg = reg.restart_clocked(&refreshed, clock.clone()).await;
+        wait_builds(&reg, 60, |j| of(j, "badpkg").len() == 2).await;
+        quiet(&reg).await;
+        let t = report(&reg, &names).await;
+        assert_eq!(t["failures"]["superseded"], 1, "{b:?}: wanted now");
+        assert_eq!(t["failures"]["untriaged"], 0, "{b:?}");
+        assert_eq!(counts(&t), (0, 0, 0), "{b:?}: not built yet");
+        build_on(&reg, &new_image(), "4.5.3").await;
+        let t = report(&reg, &names).await;
+        assert_eq!(counts(&t), (0, 1, 0), "{b:?}: {t}");
+        let f = reg
+            .admin_get("/api/v1/builds/failures?superseded=true")
+            .await;
+        assert_eq!(f.json()["items"].as_array().unwrap().len(), 1);
+        assert_eq!(reason_of(&t, "badpkg"), Value::Null, "{b:?}: {bad}");
+
+        // The version comes: it may be published now, so it is no longer told
+        // of, also while no plan has put it there.
+        sched::stand_down(&reg).await;
+        publish(&reg, "cran", "depq", "1.2", "").await;
+        assert_eq!(counts(&report(&reg, &names).await), (0, 0, 0), "{b:?}");
+        assert_eq!(causes(&reg, "cran").await.len(), 0, "{b:?}");
+        sched::resume(&reg).await;
+        planned_again(&reg, &app).await;
+        reg.settle().await;
+        assert_eq!(causes(&reg, "cran").await.len(), 1, "{b:?}");
+        assert_eq!(counts(&report(&reg, &names).await), (0, 0, 0), "{b:?}");
+        reg.stop().await;
+    }
+}
+
+/// Deferred work `failed-shared-rebuild`: a held binary whose rebuild failed,
+/// whoever started it, is in the report with the failure, for each repository
+/// that it holds up.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_report_shows_a_failed_rebuild_of_a_held_binary() {
+    for b in backends() {
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        let [cran, other] = two_views(&reg).await;
+        moved(&reg, &other[0], "quarantine", "quarantined").await;
+        let fake = FakeEngine::new().r_version("4.5", "4.5.2");
+        let (runner, _w) = runner_of(&reg, image("4.5"), &fake.failing(&["appr"])).await;
+        assert_eq!(run_one(&reg, &runner).await.as_deref(), Some("appr"));
+        quiet(&reg).await;
+        let t = report(&reg, &["appr"]).await;
+        assert_eq!(counts(&t), (0, 0, 1), "{b:?}: {t}");
+        assert_eq!(reason_of(&t, "appr"), Value::Null, "`cran` serves it");
+        moved(&reg, &cran[0], "quarantine", "quarantined").await;
+        let t = report(&reg, &["appr"]).await;
+        assert_eq!(counts(&t), (0, 0, 2), "{b:?}: {t}");
+        assert_eq!(reason_of(&t, "appr"), "failed", "{b:?}");
+        let listed = &t["rebuilds"]["failed"]["listed"];
+        assert_eq!(listed[0]["repository"], "default/cran");
+        assert_eq!(listed[1]["repository"], "default/other");
+        let id = listed[0]["failure_id"].as_str().unwrap();
+        let f = reg
+            .admin_get(&format!("/api/v1/builds/failures/{id}"))
+            .await;
+        assert_eq!(f.json()["cache_key"], listed[0]["cache_key"], "{b:?}");
+        assert_eq!(f.json()["superseded"], false, "an older binary hides none");
+        // Over for one.
+        moved(&reg, &cran[0], "clear", "published").await;
+        assert_eq!(counts(&report(&reg, &["appr"]).await), (0, 0, 1), "{b:?}");
+        reg.stop().await;
+    }
+}
+
+/// A failed build of the same source is told of a held binary only while it is
+/// the one wanted in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_report_tells_of_the_failure_that_is_wanted_now() {
+    for b in backends() {
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        sched::hosted(&reg, "cran").await;
+        let dep = publish(&reg, "cran", "depq", "1.0", "").await;
+        publish(&reg, "cran", "rcpplike", "1.0", "").await;
+        let extra = "Imports: depq\nLinkingTo: rcpplike\n";
+        let app = publish(&reg, "cran", "appr", "1.0", extra).await;
+        quiet(&reg).await;
+        build_on(&reg, image("4.5"), "4.5.1").await;
+        // The rebuild for new headers fails; then the binary is held.
+        let headers = publish(&reg, "cran", "rcpplike", "1.1", "").await;
+        quiet(&reg).await;
+        let fake = FakeEngine::new().r_version("4.5", "4.5.2");
+        let (runner, _w) = runner_of(&reg, image("4.5"), &fake.failing(&["appr"])).await;
+        while run_one(&reg, &runner).await.is_some() {}
+        quiet(&reg).await;
+        assert_eq!(counts(&report(&reg, &["appr"]).await), (0, 0, 0), "{b:?}");
+        publish(&reg, "cran", "depq", "1.1", "").await;
+        moved(&reg, &dep, "quarantine", "quarantined").await;
+        let t = report(&reg, &["appr"]).await;
+        assert_eq!(counts(&t), (0, 0, 1), "{b:?}: {t}");
+        // With the old headers again, a rebuild without the quarantined
+        // dependency is wanted, and that one did not fail.
+        moved(&reg, &headers, "yank", "yanked").await;
+        planned_again(&reg, &app).await;
+        quiet(&reg).await;
+        let t = report(&reg, &["appr"]).await;
+        assert_eq!(counts(&t), (0, 0, 0), "{b:?}: {t}");
+        assert_eq!(reason_of(&t, "appr"), "not_yet_built", "{b:?}");
+        reg.stop().await;
+    }
+}

@@ -1687,6 +1687,9 @@ pub struct BuildSubject {
     pub version: String,
     pub target: String,
     pub r_minor: String,
+    /// When it was first planned: of two keys of one version the later one
+    /// replaces the other (E06 story 6.7).
+    pub created_at: Millis,
     /// The key's state, when recorded.
     pub key_state: Option<BuildState>,
     /// A failed key's failure (build-job.yaml `Failure`, plus its log).
@@ -1731,6 +1734,39 @@ pub struct PublishedBinary {
     /// Where the binary came from (E06 story 6.4): `None` built here (a
     /// derived binary), else the import source's name.
     pub imported_from: Option<String>,
+}
+
+/// The binary that a repository's key (package, version, R minor) has on a
+/// target, served or not (E06 story 6.7: the coverage report).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BinaryName {
+    pub repo: RepoId,
+    /// The current decision of the binary.
+    pub decision: DecisionId,
+    /// What it is, as [`PublishedBinary`] gives it.
+    pub binary: PublishedBinary,
+    /// Published, and the gate serves it.
+    pub serves: bool,
+    /// A dependency it was built with is quarantined there.
+    pub held: bool,
+    /// It is a Bioconductor release's.
+    pub release: bool,
+    /// Of a built one: its source's decision, if that is published now.
+    pub source: Option<DecisionId>,
+    /// Of a built one: the key of its build.
+    pub cache_key: Option<String>,
+}
+
+/// A rebuild that was refused the name of a binary which is that name's
+/// still (`binary.supersede_refused`; E06 story 6.7, ruling F786).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefusedRebuild {
+    pub repo: RepoId,
+    /// The current decision of the binary there.
+    pub decision: DecisionId,
+    pub reason: String,
+    pub payload: Value,
+    pub at: Millis,
 }
 
 /// An upstream binary import source (E06 story 6.4, R9; OQ-6; migration

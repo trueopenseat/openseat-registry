@@ -138,6 +138,7 @@ where
     rebuild::a_built_key_commits_its_plans(&open().await).await;
     rebuild::what_holds_a_binary(&open().await).await;
     rebuild::a_refusal_is_told_once(&open().await).await;
+    rebuild::refusals_are_read_while_they_stand(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
     concurrency::concurrent_leases_grant_each_job_once(&open().await).await;

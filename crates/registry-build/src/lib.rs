@@ -36,6 +36,7 @@ pub mod home;
 pub mod import;
 pub mod key;
 mod rebuild;
+pub mod rebuilds;
 pub mod releases;
 mod requirements;
 pub mod scope;
@@ -2296,7 +2297,9 @@ impl<S: Store + Send + Sync> Builds<S> {
     pub async fn failures(&self, target: Option<&str>) -> Result<Vec<failure::Failure>> {
         let subjects = self.store.build_subjects(target).await?;
         let triages = self.store.build_triages(target).await?;
-        Ok(failure::failures(&subjects, &triages))
+        Ok(failure::failures(&subjects, &triages, &|s| {
+            self.on_current_image(s)
+        }))
     }
 
     /// The failure of build job `id` as it is now, if it is one.
@@ -2309,7 +2312,8 @@ impl<S: Store + Send + Sync> Builds<S> {
         let mut subjects = self.store.build_subjects(Some(&s.target)).await?;
         subjects.retain(|x| x.package == s.package && x.r_minor == s.r_minor);
         let triages = self.store.build_triages(Some(&s.target)).await?;
-        Ok(failure::failures(&subjects, &triages)
+        let current = |x: &registry_store::BuildSubject| self.on_current_image(x);
+        Ok(failure::failures(&subjects, &triages, &current)
             .into_iter()
             .find(|f| f.id == id))
     }
@@ -2488,21 +2492,37 @@ impl<S: Store + Send + Sync> Builds<S> {
         };
         let current = self.current_minor();
         let closure = c.snapshot.closure(c.top);
+        let refusals = if ranks {
+            self.store.refused_rebuilds().await?
+        } else {
+            Vec::new()
+        };
         let mut targets = Vec::new();
         for t in &self.cfg.targets {
             let subjects = self.counted_subjects(&t.name).await?;
             let triages = self.store.build_triages(Some(&t.name)).await?;
-            let binaries = self.store.published_binaries(&t.name).await?;
+            // The metrics need the binaries that are served, no more.
+            let (binaries, rebuilds) = if ranks {
+                let names = self.store.binary_names(&t.name).await?;
+                let r = self.rebuilds(&t.name, &names, &subjects, &refusals).await?;
+                // A release's binaries are in no share.
+                let cran = names.into_iter().filter(|n| n.serves && !n.release);
+                (cran.map(|n| n.binary).collect(), Some(r))
+            } else {
+                (self.store.published_binaries(&t.name).await?, None)
+            };
             targets.push(coverage::target_report(
                 &c,
                 &closure,
-                &coverage::TargetState {
+                coverage::TargetState {
                     target: &t.name,
                     minors: self.minors_of(t),
                     current: current.as_ref().map(|m| m.r_minor.clone()),
                     subjects: &subjects,
                     triages: &triages,
                     binaries: &binaries,
+                    rebuilds,
+                    on_current_image: &|s| self.on_current_image(s),
                 },
             ));
         }
@@ -2612,12 +2632,13 @@ impl<S: Store + Send + Sync> Builds<S> {
         for t in &self.cfg.targets {
             let subjects = self.counted_subjects(&t.name).await?;
             let triages = self.store.build_triages(Some(&t.name)).await?;
-            let f = failure::failures(&subjects, &triages);
+            let current = |s: &registry_store::BuildSubject| self.on_current_image(s);
+            let f = failure::failures(&subjects, &triages, &current);
             out.push(TargetMetrics {
                 target: t.name.clone(),
                 coverage: None,
                 minor_coverage: Vec::new(),
-                failures: failure::Stats::of(&subjects, &f),
+                failures: failure::Stats::of(&subjects, &f, &current),
             });
         }
         Ok(out)
@@ -3120,6 +3141,11 @@ impl<S: Store + Send + Sync> Builds<S> {
         out
     }
 
+    /// Whether the build `s` was planned on the image configured now.
+    fn on_current_image(&self, s: &registry_store::BuildSubject) -> bool {
+        self.has_image(&s.target, &s.r_minor, &s.cache_key)
+    }
+
     /// The build subjects of `target` that are counted: not those of
     /// Bioconductor releases while they are switched off (story 6.5, scope
     /// section 6.3).
@@ -3389,6 +3415,7 @@ mod tests {
             version: "1.0".into(),
             target: "rhel-8-arm64".into(),
             r_minor: "4.5".into(),
+            created_at: 1,
             key_state: None,
             key_failure: None,
             key_updated_at: None,

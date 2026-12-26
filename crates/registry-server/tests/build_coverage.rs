@@ -656,7 +656,7 @@ async fn superseded_failures_are_counted_apart_and_filtered() {
                 .await,
         );
         assert!(
-            md.contains("; 1 failures of superseded versions not counted."),
+            md.contains("; 1 failures of superseded builds not counted."),
             "{md}"
         );
         reg.stop().await;
