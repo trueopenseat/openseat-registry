@@ -21,6 +21,7 @@
 //! The type is pure (ADR-003): it reads tarballs, never extracts or runs
 //! them, and renders documents from what the host hands it.
 
+pub mod artifacts;
 mod bounds;
 pub mod compat;
 #[cfg(feature = "fixtures")]
@@ -34,11 +35,15 @@ pub mod upstream;
 
 use registry_repo::types::*;
 use registry_types::{Error, RegistryCode};
+use serde::Deserialize as _;
 use serde_json::{Map, Value, json};
 
 /// The type's name.
 pub const TYPE_NAME: &str = "julia";
 pub const TARBALL_MEDIA_TYPE: &str = "application/vnd.openseat.julia.package+gzip";
+/// The kind of a link from a package file to an artifact it names (E09
+/// story 4); the target is the artifact's tree hash.
+pub const ARTIFACT_LINK: &str = "julia_artifact";
 
 /// The `julia` repository type.
 pub struct JuliaType {
@@ -295,7 +300,7 @@ impl RepoType for JuliaType {
                 format!("the tarball is stored as `{want}`, not `{}`", up.filename),
             ));
         }
-        let (_, p) = read(archive)?;
+        let (w, p) = read(archive)?;
         if p.name != package {
             return Err(refuse(
                 "julia.metadata_mismatch",
@@ -320,6 +325,11 @@ impl RepoType for JuliaType {
                 ),
             ));
         }
+        // E09 story 4: who uploads can correct it; what the registry
+        // could not read would leave its artifacts unknown for good.
+        if let Some(m) = artifacts::read(&w.artifacts).and_then(|a| a.refused) {
+            return Err(refuse("julia.bad_artifacts", m));
+        }
         Ok(ValidatedArtifact {
             purl: name::purl(&package, &up.version, &p.uuid),
             package,
@@ -332,6 +342,18 @@ impl RepoType for JuliaType {
 
     fn facts(&self, a: &ValidatedArtifact, archive: &ArchiveReader) -> Result<Value, TypeError> {
         let w = walk(archive)?;
+        // E09 story 4: absent when the package has no artifact file. An
+        // artifact's own files name nothing.
+        let named = name::artifact_hash(&a.package)
+            .is_none()
+            .then(|| artifacts::read(&w.artifacts))
+            .flatten();
+        let with_artifacts = |mut extra: Value| {
+            if let Some(n) = &named {
+                extra["artifacts"] = json!(n);
+            }
+            extra
+        };
         // A proxied artifact, or an old upstream package without a
         // project Pkg reads (story 9.2): its tree, and nothing else; a
         // render reads the rest from what the upstream said.
@@ -358,7 +380,7 @@ impl RepoType for JuliaType {
                     "name": a.package,
                     "version": a.version,
                     "dependencies": [],
-                    "extra": extra,
+                    "extra": with_artifacts(extra),
                 }));
             }
         };
@@ -386,7 +408,7 @@ impl RepoType for JuliaType {
             "name": a.package,
             "version": a.version,
             "dependencies": deps,
-            "extra": {
+            "extra": with_artifacts(json!({
                 "uuid": p.uuid,
                 "git_tree_sha1": w.tree_hash,
                 "deps": p.deps,
@@ -395,8 +417,48 @@ impl RepoType for JuliaType {
                 "weakcompat": weak,
                 "file_count": w.files,
                 "unpacked_size": w.unpacked,
-            },
+            })),
         }))
+    }
+
+    fn links_reader(&self) -> Option<i64> {
+        Some(artifacts::READER)
+    }
+
+    fn names_links(&self, package: &str) -> bool {
+        name::artifact_hash(package).is_none()
+    }
+
+    /// The artifacts a package names (E09 story 4).
+    fn links(&self, facts: &Value) -> FileLinks {
+        let read = &facts["extra"]["artifacts"];
+        if read.is_null() {
+            return FileLinks::default();
+        }
+        let a = match artifacts::Artifacts::deserialize(read) {
+            Ok(a) => a,
+            Err(e) => {
+                return FileLinks {
+                    links: Vec::new(),
+                    gap: Some(LinkGap {
+                        kind: GapKind::Unreadable,
+                        reason: format!("the facts were not read: {e}"),
+                    }),
+                };
+            }
+        };
+        let link = |l: artifacts::Named| FileLink {
+            kind: ARTIFACT_LINK.to_owned(),
+            target: l.hash,
+            meta: json!(l.entries),
+        };
+        FileLinks {
+            links: a.links.into_iter().map(link).collect(),
+            gap: a.gap.map(|g| LinkGap {
+                kind: g.kind,
+                reason: g.reason,
+            }),
+        }
     }
 
     fn render_package(
@@ -520,8 +582,8 @@ impl RepoType for JuliaType {
         None
     }
 
-    fn derive_root(&self, ctx: &RenderCtx, assembled: &[Doc]) -> Result<Vec<Doc>, TypeError> {
-        render::derive(ctx, assembled).map_err(|m| refuse("julia.render", m))
+    fn derive_root(&self, ctx: &RenderCtx, parts: &PartTexts) -> Result<Vec<Doc>, TypeError> {
+        render::derive(ctx, parts).map_err(|m| refuse("julia.render", m))
     }
 
     fn derive_virtual_root(

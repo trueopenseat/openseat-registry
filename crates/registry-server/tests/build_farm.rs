@@ -27,6 +27,12 @@ use std::time::Duration;
 const SRC: &str = "application/vnd.openseat.cran.source";
 const HOUR: i64 = 3_600_000;
 
+/// Held by a test whose packages need libxml2's image: a real engine keeps
+/// one image store for the whole process, and two runners that find none
+/// both make it, the second under the first one's tag. Then the builds of
+/// one test did not all run in the same image.
+static LIBXML2_IMAGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A lease no run of a test outlives, whatever the host does: a job is lost
 /// only where a test moves the registry's clock past it ([`run_out`]). A
 /// runner that lost its lease posts nothing, and no other runner is there
@@ -142,6 +148,13 @@ async fn publish(reg: &Reg, repo: &str, name: &str, version: &str, extra: &str) 
 
 fn minor_of(job: &Value) -> &str {
     job["payload"]["r_minor"].as_str().unwrap_or("")
+}
+
+/// The plans that publications queued; each built binary brings one more
+/// (story 6.7).
+fn of_publications(plans: &[Value]) -> usize {
+    let own = plans.iter().filter(|j| j["payload"]["built"].is_null());
+    own.count()
 }
 
 fn of_package<'a>(jobs: &'a [Value], package: &str, version: &str) -> Vec<&'a Value> {
@@ -520,7 +533,7 @@ async fn crit3_the_cache_key_prevents_rebuilds() {
         );
         // Both plans ran: nothing new was enqueued or built.
         reg.wait_jobs("build.plan", |j| {
-            j.len() == 4 && j.iter().all(|j| j["state"] == "done")
+            of_publications(j) == 4 && j.iter().all(|j| j["state"] == "done")
         })
         .await;
         assert_eq!(reg.jobs("build").await.len(), 2, "no new build job");
@@ -682,6 +695,7 @@ async fn crit4_a_binary_is_a_derived_artifact_with_provenance() {
 /// rules version and the packages installed.
 #[tokio::test(flavor = "multi_thread")]
 async fn crit5_system_requirements_are_resolved_and_recorded() {
+    let _alone = LIBXML2_IMAGE.lock().await;
     let engine = TestEngine::from_env();
     let m = build::single_minor();
     // With a real engine the package's install-time code needs
@@ -830,6 +844,7 @@ fn compiled(name: &str, extra: &str, makevars: &str, include: &str, body: &str) 
 /// source, so all three build only when each is sent libxml2's package.
 #[tokio::test(flavor = "multi_thread")]
 async fn crit5_a_dependant_of_a_system_library_package_builds() {
+    let _alone = LIBXML2_IMAGE.lock().await;
     let engine = TestEngine::from_env();
     let m = build::single_minor();
     let at = parse_utc_date("2025-06-01").unwrap() + 10 * HOUR;
@@ -1368,7 +1383,7 @@ async fn a_binary_no_repository_takes_fails_its_key() {
         assert!(binaries(&reg, "one", "bigpkg").await.is_empty());
         publish_bytes(&reg, "two", "bigpkg", "1.0.0", src).await;
         reg.wait_jobs("build.plan", |j| {
-            j.len() == 2 && j.iter().all(|j| j["state"] == "done")
+            of_publications(j) == 2 && j.iter().all(|j| j["state"] == "done")
         })
         .await;
         assert_eq!(

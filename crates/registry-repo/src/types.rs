@@ -5,6 +5,8 @@
 //! (INV-7) and no type can run package code in the server (INV-2). E04
 //! puts a Starlark type behind the same trait.
 
+pub use crate::texts::PartTexts;
+pub use registry_store::{FileLink, FileLinks, GapKind, LinkGap};
 use registry_types::{Error, RegistryCode};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -256,7 +258,7 @@ pub trait UpstreamCodec: Send + Sync {
         Ok((held.collect(), None))
     }
     /// Whether a process holds one index of this type at a time, from its
-    /// parse until its sync ends: one can take several times the memory
+    /// parse until its sync ends: one can take twice the memory
     /// of what the operator lets it say (`[proxy] max_index`; Julia).
     fn one_index_at_a_time(&self) -> bool {
         false
@@ -1618,6 +1620,27 @@ pub struct MemberFileView {
     pub deprecated: Option<String>,
 }
 
+impl MemberFileView {
+    /// A version a proxy observed upstream and did not fetch, as its live
+    /// view shows it (tests of a type's render).
+    pub fn of_upstream(e: &UpstreamEntry) -> Self {
+        Self {
+            version: e.version.clone(),
+            filename: e.filename.clone(),
+            digest: None,
+            size: 0,
+            yanked: e.yanked.is_some(),
+            facts: serde_json::json!({ "upstream": e.meta }),
+            uploaded_at: e.upload_time,
+            yank_reason: e.yanked.clone().filter(|r| !r.is_empty()),
+            yanked_at: None,
+            provenance: false,
+            tags: Vec::new(),
+            deprecated: None,
+        }
+    }
+}
+
 /// What a client's package document asks (E08 story 8.2;
 /// [`RepoType::package_write`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -1685,16 +1708,15 @@ pub struct DerivedKeys {
 
 /// A member of a virtual as its derived root documents see it
 /// ([`RepoType::derive_virtual_root`]; story 9.2).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct MemberRoot {
     /// The member's own live render context (its base path, id and
     /// parameters), whichever view of the virtual renders.
     pub ctx: RenderCtx,
-    /// The member's assembled aggregate documents for the view rendered
-    /// (live: as its last root render stored them; dated: as of the day),
-    /// each holding only the parts of packages the virtual's and the
-    /// member's allowlists let through.
-    pub assembled: Vec<Doc>,
+    /// The parts of the member's packages for the view rendered (live: as
+    /// its last root render stored them; dated: as of the day), only those
+    /// the virtual's and the member's allowlists let through.
+    pub parts: PartTexts,
     /// The `(package, purl)` of every file the member claims (a current
     /// decision that is not `rejected`; dated: of the names claimed by
     /// the day), allowlists applied: a quarantined package still holds its
@@ -1793,6 +1815,24 @@ pub trait RepoType: Send + Sync + 'static {
     ) -> Result<Vec<Sidecar>, TypeError> {
         Ok(Vec::new())
     }
+    /// Native only (E09 story 4): the version of the type's reader of what
+    /// its files name ([`RepoType::links`]), which the host records; `None`:
+    /// they name nothing it records. The scheduler also reads the files
+    /// taken in before that, and again those an earlier version read.
+    fn links_reader(&self) -> Option<i64> {
+        None
+    }
+    /// Whether a file of `package` can name any: one that cannot is
+    /// recorded as naming nothing without its archive being read.
+    fn names_links(&self, _package: &str) -> bool {
+        true
+    }
+    /// What a file names, from the facts this build's [`RepoType::facts`]
+    /// gave of it (never stored ones, which an older build may have
+    /// written).
+    fn links(&self, _facts: &Value) -> FileLinks {
+        FileLinks::default()
+    }
     /// Whether uploads are checked against the identities the repository's
     /// claimed files carry ([`RepoType::identity_conflict`]; story 9.1
     /// code review F150; native types only). Only then does an upload
@@ -1828,11 +1868,12 @@ pub trait RepoType: Send + Sync + 'static {
     fn files_under_alias(&self, _key: &str, _files: &[MemberFileView]) -> Vec<(String, String)> {
         Vec::new()
     }
-    /// Root documents derived from the assembled aggregate documents of a
-    /// live root render (story 9.1: Julia's registry tarball, named by its
-    /// own tree hash, and `registries`, which names it). Native types
-    /// only; none by default.
-    fn derive_root(&self, _ctx: &RenderCtx, _assembled: &[Doc]) -> Result<Vec<Doc>, TypeError> {
+    /// Root documents derived from the parts of the type's aggregate (story
+    /// 9.1: Julia's registry tarball, named by its own tree hash, and
+    /// `registries`, which names it). Native types only, with one
+    /// aggregate of plain joined parts; none by default. The parts are
+    /// never all in memory: read them one after another.
+    fn derive_root(&self, _ctx: &RenderCtx, _parts: &PartTexts) -> Result<Vec<Doc>, TypeError> {
         Ok(Vec::new())
     }
     /// The keys [`RepoType::derive_root`] writes: a stored document whose

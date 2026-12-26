@@ -949,7 +949,10 @@ async fn examinations_are_bounded_and_dead_ones_come_back() {
                 created_at: now,
                 updated_at: now,
             };
-            store.record_build_key(&k, j.fencing, now).await.unwrap();
+            store
+                .record_build_key(&k, j.fencing, Outbox::new(), now)
+                .await
+                .unwrap();
         }
         let other = node(&reg);
         let (_, ob) = other.retry_dead().await.unwrap();

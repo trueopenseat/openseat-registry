@@ -9,6 +9,7 @@ pub mod aliases;
 pub mod ext_pool;
 pub mod git;
 mod index_turn;
+pub mod links;
 pub mod mcp;
 mod phases;
 pub mod proxy;
@@ -17,10 +18,12 @@ pub mod sbom;
 pub mod search;
 pub mod settings;
 pub mod sysreqs;
+pub mod texts;
 mod turn;
 pub mod types;
 pub mod upstream;
 pub mod views;
+pub mod weight;
 
 use bytes::Bytes;
 use openseat_telemetry::Metrics;
@@ -31,6 +34,7 @@ pub use registry_blob::ByteStream;
 use registry_blob::signed::Signer;
 use registry_blob::{BlobBody, BlobStore, ByteRange, PromotedBlob, ReadGrant};
 use registry_lifecycle::{Download, Lifecycle, NewArtifact, Source, Staged};
+pub use registry_lifecycle::{SupersedeCause, Supersession};
 use registry_store::{
     Blob, Decision, IndexDoc, Job, Outbox, Render, Repository, Store, StoreError,
 };
@@ -331,6 +335,7 @@ pub struct Repos<S> {
     parts_spliced: Arc<std::sync::atomic::AtomicU64>,
     /// Which sync holds a whole upstream index in memory now.
     index_turns: index_turn::IndexTurns,
+    elsewhere: proxy::Elsewhere,
     /// One permit per package that root renders render now for having no
     /// documents ([`Repos::render_never_rendered`]).
     fills: Arc<Semaphore>,
@@ -345,6 +350,8 @@ pub struct Repos<S> {
     /// E06 story 6.2: the jobs written with a binary demand record (the
     /// on-demand build tier's `build.demand`).
     demand_jobs: DemandJobs,
+    /// Where a render keeps its temporary files ([`texts`]).
+    scratch: Arc<std::path::Path>,
     /// `limits.max_package_doc` (code review 8.1 F52): the largest a
     /// package's documents may grow by an upload.
     max_package_doc: u64,
@@ -420,6 +427,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         max_upload: u64,
         max_concurrent_uploads: usize,
         public_url: String,
+        scratch: &std::path::Path,
     ) -> Self {
         let max_concurrent_uploads = max_concurrent_uploads.max(1);
         let upstream = upstream::Upstream::new().with_metrics(metrics.clone());
@@ -449,12 +457,14 @@ impl<S: Store + Send + Sync> Repos<S> {
             parts_read: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             parts_spliced: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             index_turns: index_turn::IndexTurns::default(),
+            elsewhere: proxy::Elsewhere::default(),
             fills: Arc::new(Semaphore::new(1)),
             max_fills: 1,
             last_sync: Arc::default(),
             provenance: true,
             demand_jobs: Arc::new(|_, _, _, _| Vec::new()),
             max_package_doc: DEFAULT_MAX_PACKAGE_DOC,
+            scratch: scratch.into(),
         }
     }
 
@@ -1341,6 +1351,14 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             _ => Outbox::new(),
         };
+        // E09 story 4: what the file names, written with its staging.
+        let mut extra = extra;
+        if let Ok((v, facts)) = &judged
+            && let Some(reader) = t.links_reader()
+        {
+            let links = links::of(t.as_ref(), &v.package, &v.filename, facts);
+            extra.links = Some((reader, links));
+        }
         let (decision, art, created) = match self
             .lifecycle
             .stage_with(p, repo, artifact, blob, facts, source, hold, extra)
@@ -1940,7 +1958,12 @@ impl<S: Store + Send + Sync> Repos<S> {
             root.not_before = Some(self.clock.now() + ROOT_RENDER_DEBOUNCE_MS);
             ob.job(root);
         }
-        if repo.kind != RepoKind::Virtual {
+        // A virtual that lists its members' roots has no document of a
+        // package: it follows this repository's root, whose render comes
+        // after its packages'.
+        if repo.kind != RepoKind::Virtual
+            && (package.is_none() || self.repo_type(&repo)?.derived_doc_keys().is_empty())
+        {
             for v in self.store.virtuals_with_member(repo.id).await? {
                 ob.job(registry_store::kinds::render_job(v, package));
             }
@@ -2056,6 +2079,8 @@ impl<S: Store + Send + Sync> Repos<S> {
         let t = self.repo_type(repo)?;
         // A virtual's: the members it is read without a first sync of.
         let mut without = None;
+        // The aggregate document of a type deriving its root from it.
+        let mut on_disk = None;
         let (mut docs, derived) = match package {
             Some(pkg) => return self.render_package_docs(repo, &t, &ctx, pkg, render).await,
             None => {
@@ -2070,35 +2095,58 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .await
                     .map_err(types::TypeError::into_render_error)?;
                 phases.end("list", &self.blobs);
-                let assembled = self
-                    .assemble_live(repo, &t, &ctx, &names, render, phases)
-                    .await?;
-                phases.end("assemble", &self.blobs);
                 // Story 9.1: documents a native type derives from its
-                // assembled aggregates (Julia's registry tarball).
+                // packages' parts (Julia's registry tarball).
                 // A virtual's come from its members' own, each listed,
                 // never a merge of them (E09 Notes; story 9.2).
-                let derived = if t.derived_doc_keys().is_empty() {
-                    Vec::new()
-                } else if repo.kind == RepoKind::Virtual {
+                let derived = if from_members_roots(repo, t.as_ref()) {
+                    self.note_not_rendered(repo, &t, &BTreeMap::new(), render)
+                        .await?;
+                    // What an earlier build stored of its own.
+                    if let Some(a) = derived_from(t.as_ref()) {
+                        for variant in [DEFAULT_VARIANT, LAYOUT_VARIANT] {
+                            self.store
+                                .delete_index_doc(repo.id, &a.key, variant, render)
+                                .await?;
+                        }
+                    }
                     let members = self.live_member_roots(repo, &t).await?;
+                    phases.end("assemble", &self.blobs);
                     let call_ctx = ctx.clone();
-                    self.with_type(&t, move |t| t.derive_virtual_root(&call_ctx, &members))
-                        .await
-                        .map_err(types::TypeError::into_render_error)?
+                    self.derive_from(&t, texts_of(&members), move |t| {
+                        t.derive_virtual_root(&call_ctx, &members)
+                    })
+                    .await?
                 } else {
-                    let (call_ctx, call_docs) = (ctx.clone(), assembled.clone());
-                    self.with_type(&t, move |t| t.derive_root(&call_ctx, &call_docs))
-                        .await
-                        .map_err(types::TypeError::into_render_error)?
+                    self.render_missing(repo, &t, &names, render, phases)
+                        .await?;
+                    if let Some(a) = derived_from(t.as_ref()) {
+                        let assembled = self.assemble_on_disk(repo, a, &names).await?;
+                        phases.end("assemble", &self.blobs);
+                        let (call_ctx, parts) = (ctx.clone(), assembled.parts.clone());
+                        on_disk = Some(assembled);
+                        self.derive_from(&t, vec![parts.texts.clone()], move |t| {
+                            t.derive_root(&call_ctx, &parts)
+                        })
+                        .await?
+                    } else {
+                        let assembled = self.assemble_live(repo, &t, &ctx, &names, render).await?;
+                        docs.extend(assembled);
+                        phases.end("assemble", &self.blobs);
+                        Vec::new()
+                    }
                 };
                 phases.end("derive", &self.blobs);
-                docs.extend(assembled);
                 let keys: Vec<String> = derived.iter().map(|d| d.key.clone()).collect();
                 docs.extend(derived);
                 (docs, keys)
             }
         };
+        if let Some(assembled) = on_disk {
+            docs.push(assembled.layout());
+            let (doc, blob) = self.put_on_disk(repo, &t, assembled, render).await?;
+            self.store.put_index_doc(&doc, &blob).await?;
+        }
         if repo.kind == RepoKind::Virtual {
             self.view_renders
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2495,7 +2543,12 @@ impl<S: Store + Send + Sync> Repos<S> {
         pkg: &str,
         render: Render,
     ) -> Result<()> {
-        let files = self.package_files(repo, pkg).await?;
+        // What a build before this stored of a package goes with its render.
+        let files = if from_members_roots(repo, t.as_ref()) {
+            Vec::new()
+        } else {
+            self.package_files(repo, pkg).await?
+        };
         let part_variant = format!("part:{pkg}");
         // Story 9.1: the package's alias docs, kept only while its render
         // returns them.
@@ -2631,25 +2684,79 @@ impl<S: Store + Send + Sync> Repos<S> {
         render: Render,
     ) -> Result<(IndexDoc, Blob)> {
         let blob = self.blobs.put_doc(Bytes::from(doc.bytes)).await?;
+        let of = (doc.key, doc.variant, doc.media_type);
+        Ok(self.doc_rows(repo, t, of, (blob.digest(), blob.size()), render))
+    }
+
+    /// A type's derived root documents, from parts in `texts`: a file that
+    /// cannot be read is no failure of the type.
+    pub(crate) async fn derive_from(
+        &self,
+        t: &Arc<dyn RepoType>,
+        texts: Vec<Arc<texts::Texts>>,
+        f: impl FnOnce(&dyn RepoType) -> std::result::Result<Vec<types::Doc>, TypeError>
+        + Send
+        + 'static,
+    ) -> Result<Vec<types::Doc>> {
+        let derived = self.with_archive(t, f).await;
+        match texts.iter().find_map(|t| t.failed()) {
+            Some(e) => Err(on_disk(e)),
+            None => derived.map_err(TypeError::into_render_error),
+        }
+    }
+
+    /// The blob of an aggregate document on disk.
+    pub(crate) async fn put_joined(&self, doc: &OnDisk) -> Result<()> {
+        let body = doc.parts.clone().stream(doc.aggregate.separator.clone());
+        let put = self.blobs.put_doc_stream(doc.digest, doc.size, body).await;
+        match doc.parts.texts.failed() {
+            Some(e) => Err(on_disk(e)),
+            None => put,
+        }
+    }
+
+    /// [`Self::put_doc_blob`] of an aggregate document on disk.
+    async fn put_on_disk(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        doc: OnDisk,
+        render: Render,
+    ) -> Result<(IndexDoc, Blob)> {
+        self.put_joined(&doc).await?;
+        let a = doc.aggregate;
+        let of = (a.key, DEFAULT_VARIANT.to_owned(), a.media_type);
+        Ok(self.doc_rows(repo, t, of, (doc.digest, doc.size), render))
+    }
+
+    /// The rows of the document `of` (key, variant, media type).
+    fn doc_rows(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        of: (String, String, String),
+        (digest, size): (Digest, u64),
+        render: Render,
+    ) -> (IndexDoc, Blob) {
         let now = self.clock.now();
-        Ok((
+        (
             IndexDoc {
                 id: render.doc_id(),
                 repo_id: repo.id,
-                doc_key: doc.key,
-                variant: doc.variant,
-                digest: blob.digest(),
-                media_type: doc.media_type,
+                doc_key: of.0,
+                variant: of.1,
+                digest,
+                media_type: of.2,
                 rendered_seq: render.seq,
                 script_digest: t.script_digest().map(str::to_owned),
                 updated_at: now,
             },
             Blob {
-                digest: blob.digest(),
-                size: i64::try_from(blob.size()).unwrap_or(i64::MAX),
+                digest,
+                size: i64::try_from(size).unwrap_or(i64::MAX),
                 created_at: now,
             },
-        ))
+        )
     }
 
     /// How many aggregate parts root renders read from the blob store,
@@ -2666,9 +2773,25 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// layout describes that doc (else `parts` is `None`: every part is
     /// read), and the packages its layout records as not listed (code
     /// review 10.3 F392; read from any stored layout).
-    pub(crate) async fn previous_layout(&self, repo: &Repository, key: &str) -> Result<Previous> {
+    async fn previous_layout(&self, repo: &Repository, key: &str) -> Result<Previous> {
+        let (rows, not_listed) = self.previous_rows(repo, key).await?;
+        let parts = match rows {
+            Some((rows, doc)) => Some((rows, self.doc_bytes(doc).await?)),
+            None => None,
+        };
+        Ok(Previous { parts, not_listed })
+    }
+
+    /// The rows of the previous doc's layout and the doc's digest, as
+    /// [`Self::previous_layout`], and the packages not listed.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn previous_rows(
+        &self,
+        repo: &Repository,
+        key: &str,
+    ) -> Result<(Option<(BTreeMap<String, PartAt>, Digest)>, Vec<String>)> {
         let Some(layout) = self.store.index_doc(repo.id, key, LAYOUT_VARIANT).await? else {
-            return Ok(Previous::default());
+            return Ok((None, Vec::new()));
         };
         let layout: serde_json::Value =
             serde_json::from_slice(&self.doc_bytes(layout.digest).await?).unwrap_or_default();
@@ -2678,15 +2801,11 @@ impl<S: Store + Send + Sync> Repos<S> {
             .flatten()
             .filter_map(|n| n.as_str().map(str::to_owned))
             .collect();
-        let mut out = Previous {
-            parts: None,
-            not_listed,
-        };
         let Some(doc) = self.store.index_doc(repo.id, key, DEFAULT_VARIANT).await? else {
-            return Ok(out);
+            return Ok((None, not_listed));
         };
         if layout["doc"].as_str() != Some(doc.digest.hex().as_str()) {
-            return Ok(out);
+            return Ok((None, not_listed));
         }
         let mut parts = BTreeMap::new();
         for row in layout["parts"].as_array().into_iter().flatten() {
@@ -2696,7 +2815,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 row[2].as_u64().and_then(|n| usize::try_from(n).ok()),
                 row[3].as_u64().and_then(|n| usize::try_from(n).ok()),
             ) else {
-                return Ok(out);
+                return Ok((None, not_listed));
             };
             parts.insert(
                 pkg.to_owned(),
@@ -2707,8 +2826,67 @@ impl<S: Store + Send + Sync> Repos<S> {
                 },
             );
         }
-        out.parts = Some((parts, self.doc_bytes(doc.digest).await?));
-        Ok(out)
+        Ok((Some((parts, doc.digest)), not_listed))
+    }
+
+    /// A stored document put in `texts`; its place.
+    pub(crate) async fn doc_on_disk(
+        &self,
+        digest: Digest,
+        texts: &Arc<texts::Texts>,
+    ) -> Result<texts::Place> {
+        let body = self.blobs.open(&ReadGrant::index_doc(digest), None).await?;
+        let size = usize::try_from(body.total).unwrap_or(usize::MAX);
+        texts.take_in(size, body.stream).await.map_err(|e| match e {
+            texts::NotTaken::Unread(e) => unread(e),
+            texts::NotTaken::Disk(e) => on_disk(e),
+        })
+    }
+
+    /// The parts of the aggregate `a` that `repo` stores of the packages
+    /// `names`, on disk: those in the previous document, else read one by
+    /// one (story 5.3).
+    async fn assemble_on_disk(
+        &self,
+        repo: &Repository,
+        a: &types::Aggregate,
+        names: &[String],
+    ) -> Result<OnDisk> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let names: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        let mut stored: BTreeMap<String, Digest> = BTreeMap::new();
+        for d in self.store.index_doc_parts(repo.id).await? {
+            if let Some(pkg) = d.variant.strip_prefix("part:")
+                && d.doc_key == a.key
+                && names.contains(pkg)
+            {
+                stored.insert(pkg.to_owned(), d.digest);
+            }
+        }
+        let mut parts = texts::PartTexts::new(&self.scratch);
+        let mut previous = BTreeMap::new();
+        if let (Some((rows, doc)), _) = self.previous_rows(repo, &a.key).await? {
+            let whole = self.doc_on_disk(doc, &parts.texts).await?;
+            for (pkg, at) in rows {
+                if let Some(place) = texts::within(whole, at.offset, at.len) {
+                    previous.insert(pkg, (at.digest, place));
+                }
+            }
+        }
+        for (pkg, digest) in &stored {
+            let place = match previous.get(pkg) {
+                Some((was, place)) if was == digest => {
+                    self.parts_spliced.fetch_add(1, Relaxed);
+                    *place
+                }
+                _ => {
+                    self.parts_read.fetch_add(1, Relaxed);
+                    self.doc_on_disk(*digest, &parts.texts).await?
+                }
+            };
+            parts.push(pkg.clone(), place);
+        }
+        OnDisk::new(a, parts, stored.into_values().collect()).await
     }
 
     /// A stored document's bytes.
@@ -2717,13 +2895,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let mut body = self.blobs.open(&ReadGrant::index_doc(digest), None).await?;
         let mut out = Vec::new();
         while let Some(chunk) = body.stream.next().await {
-            let chunk = chunk.map_err(|e| {
-                Error::new(
-                    RegistryCode::BlobUnavailable,
-                    format!("reading an index document: {e}"),
-                )
-            })?;
-            out.extend_from_slice(&chunk);
+            out.extend_from_slice(&chunk.map_err(unread)?);
         }
         Ok(out)
     }
@@ -2740,12 +2912,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let mut body = self.blobs.open(&ReadGrant::index_doc(digest), None).await?;
         let mut out = Vec::new();
         while let Some(chunk) = body.stream.next().await {
-            let chunk = chunk.map_err(|e| {
-                Error::new(
-                    RegistryCode::BlobUnavailable,
-                    format!("reading an index document: {e}"),
-                )
-            })?;
+            let chunk = chunk.map_err(unread)?;
             if out.len().saturating_add(chunk.len()) > limit {
                 return Ok(None);
             }
@@ -2754,9 +2921,33 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(Some(out))
     }
 
-    /// A live root render's aggregate docs (story 5.1): the listed
-    /// packages' stored parts, a package with none rendered first; and the
-    /// removal of a placeholder aggregate's docs no part names any more.
+    /// Renders those of `names` that never were, for a type whose root
+    /// lists its packages' parts.
+    async fn render_missing(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        names: &[String],
+        render: Render,
+        phases: &mut phases::Phases,
+    ) -> Result<()> {
+        if t.manifest().aggregates.is_empty() {
+            return Ok(());
+        }
+        if self.never_rendered(repo, t, names).await?.is_empty() {
+            return self
+                .note_not_rendered(repo, t, &BTreeMap::new(), render)
+                .await;
+        }
+        self.render_never_rendered(repo, names).await?;
+        // With each package's own reads and writes of the stores.
+        phases.end("package_render", &self.blobs);
+        Ok(())
+    }
+
+    /// A live root render's aggregate docs (story 5.1) from the listed
+    /// packages' stored parts; and the removal of a placeholder
+    /// aggregate's docs no part names any more.
     async fn assemble_live(
         &self,
         repo: &Repository,
@@ -2764,21 +2955,12 @@ impl<S: Store + Send + Sync> Repos<S> {
         ctx: &RenderCtx,
         names: &[String],
         render: Render,
-        phases: &mut phases::Phases,
     ) -> Result<Vec<types::Doc>> {
         let aggregates = &framed(&t.manifest().aggregates, ctx, repo);
         if aggregates.is_empty() {
             return Ok(Vec::new());
         }
         let listed: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
-        if !self.never_rendered(repo, t, names).await?.is_empty() {
-            self.render_never_rendered(repo, names).await?;
-            // With each package's own reads and writes of the stores.
-            phases.end("package_render", &self.blobs);
-        } else {
-            self.note_not_rendered(repo, t, &BTreeMap::new(), render)
-                .await?;
-        }
         let stored = self.store.index_doc_parts(repo.id).await?;
         // Story 5.3 (story 5.1 review F17): splice. Each aggregate doc is
         // stored with its layout (every part's package, digest and place);
@@ -3318,6 +3500,91 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
         Ok(out.into_values().collect())
     }
+}
+
+/// Whether `repo` is a virtual whose root is made of its members' roots
+/// (Julia: each member's registry). It has no package documents then: its
+/// root reads none, and its aliases are found in its members.
+pub(crate) fn from_members_roots(repo: &Repository, t: &dyn RepoType) -> bool {
+    repo.kind == RepoKind::Virtual && !t.derived_doc_keys().is_empty()
+}
+
+/// The aggregate whose parts `t` derives its root from, if it does: they
+/// are kept on disk ([`texts`]).
+pub(crate) fn derived_from(t: &dyn RepoType) -> Option<&types::Aggregate> {
+    if t.derived_doc_keys().is_empty() {
+        return None;
+    }
+    t.manifest().aggregates.first()
+}
+
+/// An aggregate document as its parts, not held in memory.
+pub(crate) struct OnDisk {
+    pub(crate) aggregate: types::Aggregate,
+    pub(crate) parts: texts::PartTexts,
+    /// The parts' digests, in their order.
+    digests: Vec<Digest>,
+    pub(crate) digest: Digest,
+    pub(crate) size: u64,
+}
+
+impl OnDisk {
+    pub(crate) async fn new(
+        aggregate: &types::Aggregate,
+        parts: texts::PartTexts,
+        digests: Vec<Digest>,
+    ) -> Result<Self> {
+        let (all, separator) = (parts.clone(), aggregate.separator.clone());
+        let (digest, size) = tokio::task::spawn_blocking(move || all.joined(&separator))
+            .await
+            .map_err(|e| StoreError::Unavailable(e.to_string()))?
+            .map_err(on_disk)?;
+        Ok(Self {
+            aggregate: aggregate.clone(),
+            parts,
+            digests,
+            digest,
+            size,
+        })
+    }
+
+    /// Its layout doc, as [`layouts`] writes one.
+    fn layout(&self) -> types::Doc {
+        let rows: Vec<_> = self
+            .parts
+            .places(&self.aggregate.separator)
+            .zip(&self.digests)
+            .map(|((pkg, at, len), d)| serde_json::json!([pkg, d.hex(), at, len]))
+            .collect();
+        let doc = serde_json::json!({ "doc": self.digest.hex(), "parts": rows });
+        types::Doc {
+            key: self.aggregate.key.clone(),
+            variant: LAYOUT_VARIANT.to_owned(),
+            media_type: "application/json".to_owned(),
+            bytes: doc.to_string().into_bytes(),
+        }
+    }
+}
+
+/// The directory a root's parts are kept in cannot be used now. `e` names
+/// it, which is for the log: a client can be anyone.
+pub(crate) fn on_disk(e: std::io::Error) -> Error {
+    tracing::error!(error = %e, "a render cannot write below the data directory");
+    Error::new(
+        RegistryCode::DataUnavailable,
+        "the data directory cannot take a temporary file",
+    )
+}
+
+pub(crate) fn texts_of(members: &[types::MemberRoot]) -> Vec<Arc<texts::Texts>> {
+    members.iter().map(|m| m.parts.texts.clone()).collect()
+}
+
+fn unread(e: std::io::Error) -> Error {
+    Error::new(
+        RegistryCode::BlobUnavailable,
+        format!("reading an index document: {e}"),
+    )
 }
 
 /// A fetched proxied file in a live view (code review 9.2 F344, amended):

@@ -563,6 +563,7 @@ impl SqlStore {
                 trust: vec![],
                 builds: vec![],
                 result: None,
+                links: None,
             };
             write_outbox(self, tx, &outbox, now).await?;
             if job.kind == registry_types::event::kind::BUILD {

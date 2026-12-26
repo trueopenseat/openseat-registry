@@ -20,6 +20,7 @@ mod identity;
 mod imports;
 mod jobs;
 mod lifecycle;
+mod links;
 mod meta;
 mod orgs;
 mod policies;
@@ -137,6 +138,11 @@ const SQLITE_MIGRATIONS: &[(i64, &str)] = &[
         30,
         include_str!("../../migrations/sqlite/0030_fleet_nodes.sql"),
     ),
+    // 0031 is E09 story 4's.
+    (
+        31,
+        include_str!("../../migrations/sqlite/0031_file_links.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/postgres/0001_core.sql")),
@@ -233,6 +239,11 @@ const POSTGRES_MIGRATIONS: &[(i64, &str)] = &[
         30,
         include_str!("../../migrations/postgres/0030_fleet_nodes.sql"),
     ),
+    // 0031 is E09 story 4's.
+    (
+        31,
+        include_str!("../../migrations/postgres/0031_file_links.sql"),
+    ),
 ];
 
 /// Serialises migrations between Postgres replicas (`pg_advisory_xact_lock`).
@@ -303,6 +314,9 @@ pub(crate) struct Node {
     pub(crate) newest: i64,
     /// [`SqlStore::node_level`].
     level: std::sync::atomic::AtomicI64,
+    /// The lowest migration below `newest` that the store has and this build
+    /// does not; 0: none.
+    missing: std::sync::atomic::AtomicI64,
 }
 
 impl Node {
@@ -327,6 +341,10 @@ impl Node {
     pub(crate) fn see(&self, backend: Backend, applied: &[i64]) -> i64 {
         let missing = applied.iter().filter(|n| !self.knows(backend, **n)).min();
         if let Some(missing) = missing {
+            if *missing < self.newest {
+                self.missing
+                    .store(*missing, std::sync::atomic::Ordering::SeqCst);
+            }
             let below = applied.iter().filter(|n| *n < missing).max();
             let level = below.copied().unwrap_or(0).min(self.newest);
             self.level
@@ -343,6 +361,7 @@ impl Node {
             id: RowId::new(),
             newest,
             level: newest.into(),
+            missing: 0.into(),
             opening: opening.clone(),
         }
     }
@@ -389,11 +408,9 @@ impl SqlStore {
         // served in between.
         let floor = store.beat(now).await?;
         if floor > store.node_level() {
+            let e = store.too_new(floor);
             store.close().await;
-            return Err(StoreError::SchemaTooNew {
-                db: floor,
-                binary: store.node_level(),
-            });
+            return Err(e);
         }
         Ok(store)
     }
@@ -483,6 +500,17 @@ impl SqlStore {
     /// the one before the first that the store has and it does not.
     pub fn node_level(&self) -> i64 {
         self.node.level()
+    }
+
+    /// Why a process of this build may not have this store open, whose floor
+    /// is `floor`.
+    pub fn too_new(&self, floor: i64) -> StoreError {
+        let missing = self.node.missing.load(std::sync::atomic::Ordering::SeqCst);
+        StoreError::SchemaTooNew {
+            db: floor,
+            binary: self.node_level(),
+            missing: (missing > 0 && floor <= self.node.newest).then_some(missing),
+        }
     }
 
     /// The newest migration this binary knows.
@@ -722,6 +750,7 @@ async fn migrate(pool: &AnyPool, backend: Backend, level: i64, now: Millis) -> S
         return Err(StoreError::SchemaTooNew {
             db: floor,
             binary: level,
+            missing: None,
         });
     }
     let done: Vec<i64> = applied.iter().map(|m| m.number).collect();
@@ -857,9 +886,12 @@ pub(crate) async fn write_outbox(
     now: Millis,
 ) -> StoreResult<Vec<i64>> {
     trust::apply(tx, &outbox.trust).await?;
-    let mut seqs = Vec::with_capacity(outbox.events.len());
-    if !outbox.events.is_empty() {
-        let n = i64::try_from(outbox.events.len()).unwrap_or(i64::MAX);
+    // After the caller's own, whose places in the list it knows.
+    let refusals = build::untold_refusals(tx, &outbox.builds).await?;
+    let events: Vec<&NewEvent> = outbox.events.iter().chain(&refusals).collect();
+    let mut seqs = Vec::with_capacity(events.len());
+    if !events.is_empty() {
+        let n = i64::try_from(events.len()).unwrap_or(i64::MAX);
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE event_seq SET value = value + $1, last_at = {}(last_at, $2)
              WHERE id = 1 RETURNING value, last_at",
@@ -872,7 +904,7 @@ pub(crate) async fn write_outbox(
         .map_err(map_error)?;
         let last: i64 = get(&row, "value")?;
         let at: i64 = get(&row, "last_at")?;
-        for (i, e) in outbox.events.iter().enumerate() {
+        for (i, e) in events.into_iter().enumerate() {
             let seq = last - n + 1 + i64::try_from(i).unwrap_or(0);
             insert_event(tx, seq, at, e).await?;
             seqs.push(seq);
@@ -953,6 +985,9 @@ pub(crate) fn dead_event(job: &crate::model::Job, error: &str) -> NewEvent {
 
 pub(crate) use rows::*;
 
+#[doc(hidden)]
+pub use lifecycle::digest_statements;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1006,7 +1041,7 @@ mod tests {
             }
         }
         let chosen = [
-            ("build.rs", 11),
+            ("build.rs", 14),
             ("imports.rs", 1),
             ("jobs.rs", 1),
             ("lifecycle.rs", 14),
@@ -1063,6 +1098,42 @@ mod tests {
             .collect();
             let used = |i: &str| plan.iter().any(|l| l.contains("SEARCH") && l.contains(i));
             assert!(indexes.iter().all(|i| used(i)), "{plan:#?}");
+        }
+    }
+
+    /// Story 6.7: what the planner asks for each binary that a quarantine
+    /// holds, and for each page of them, reads no table whole whatever the
+    /// store holds. (On Postgres, whose plans depend on the data, the walk was
+    /// measured: see the plan of the story.)
+    #[tokio::test]
+    async fn what_a_quarantine_asks_has_its_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.db");
+        let target = StoreTarget::Sqlite { path, readers: 1 };
+        let s = SqlStore::open(&target, 1).await.unwrap();
+        for sql in [
+            build::HOLDERS.to_owned(),
+            build::MISSING.to_owned(),
+            build::built_with_sql(false),
+            build::built_with_sql(true),
+        ] {
+            let sql = (1..4).fold(sql, |q, n| q.replace(&format!("${n}"), "'1'"));
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                .fetch_all(&s.readers)
+                .await
+                .unwrap();
+            let plan: Vec<String> = rows.iter().map(|r| get(r, "detail").unwrap()).collect();
+            assert!(plan.iter().any(|l| l.contains("SEARCH")), "{plan:#?}");
+            // The window itself (`w`) is read whole.
+            let scans = plan
+                .iter()
+                .filter(|l| l.starts_with("SCAN") && *l != "SCAN w");
+            assert_eq!(scans.count(), 0, "{plan:#?}");
+            // Of many builds, in the order of the keys, with nothing to sort.
+            if sql.contains("|| ''") {
+                let by = plan.iter().find(|l| l.contains("build_deps")).unwrap();
+                assert!(by.contains("(cache_key>?)"), "{plan:#?}");
+            }
         }
     }
 }

@@ -218,7 +218,25 @@ pub struct Lifecycle<S> {
     /// What is queued in the transaction that makes a decision available
     /// (E06: the build plan of an R source); nothing by default.
     publish_jobs: PublishJobs,
+    /// What dated reads of superseded binaries were answered.
+    dated: Arc<std::sync::Mutex<HashMap<(RepoId, Digest), DatedAnswer>>>,
 }
+
+/// Whether a superseded binary is served from dated views, and what that was
+/// judged by ([`Lifecycle::dated_denial`]).
+#[derive(Clone)]
+struct DatedAnswer {
+    judged: Judged,
+    /// The first of its exemptions ends then, or it was kept long enough.
+    until: Option<Millis>,
+    denied: Option<Error>,
+}
+
+/// How long an answer that serves the bytes is kept at most.
+const DATED_FOR_MS: Millis = 300_000;
+
+/// The most answers kept; all are dropped when there are more.
+const MAX_DATED: usize = 10_000;
 
 /// What to write with a decision's publication, its unyank (story 6.5,
 /// ruling F481) or its quarantine (E06 story 6.2: the binaries built with
@@ -358,6 +376,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             rescan: RescanCfg::default(),
             scripts: Arc::new(policy::NoScripts),
             publish_jobs: Arc::new(|_, _| Outbox::new()),
+            dated: Arc::default(),
         }
     }
 
@@ -851,7 +870,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// staged file, such as its verified attestations: story 7.2 code
     /// review F3) written in the same transaction as the new decision: a
     /// stage that does not commit (the file is claimed, the decision
-    /// exists) writes none of it.
+    /// exists) writes none of it. What the file names ([`Outbox::links`],
+    /// E09 story 4) is written when the decision exists, too.
     #[allow(clippy::too_many_arguments)]
     pub async fn stage_with(
         &self,
@@ -993,6 +1013,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             ob.events.extend(extra.events.iter().cloned());
             ob.jobs.extend(extra.jobs.iter().cloned());
             ob.trust.extend(extra.trust.iter().cloned());
+            ob.links.clone_from(&extra.links);
             let write = StageWrite {
                 blob: Blob {
                     digest: blob.digest(),
@@ -3238,7 +3259,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// installation knows of them ([`Self::known_bytes`]), rebuilt or
     /// returning: denied, they are `policy.malicious` or
     /// `policy.denied_finding`; to be reviewed, `artifact.awaiting_review`;
-    /// under a policy that cannot judge them, `policy.evaluation_failed`.
+    /// under a policy that cannot judge them, `policy.evaluation_failed`
+    /// (`transient` in its detail says whether it may at another time).
     /// `old` stays then.
     ///
     /// [`LifecycleRepo::supersede_derived`]: registry_store::LifecycleRepo::supersede_derived
@@ -3286,18 +3308,54 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// goes on serving. The rules for a new file, which
     /// [`Self::known_bytes`] adds, are not asked: a finding to review holds
     /// what enters membership, not what was let in.
+    ///
+    /// Judged once for what it is judged by: the answer is kept in this
+    /// process until a verdict, an exemption, the policy or the scanners'
+    /// data changes, which one statement reads, or an exemption ends.
     async fn dated_denial(&self, repo: &Repository, a: &Artifact) -> Result<Option<Error>> {
+        let key = (repo.id, a.digest);
+        let state = self.store.judged_state(repo.id, a.digest).await?;
+        let at = self.clock.now();
+        let kept = {
+            let dated = self.dated.lock().unwrap_or_else(|e| e.into_inner());
+            dated.get(&key).cloned()
+        };
+        if let Some(k) = kept
+            && k.judged == state
+            && k.until.is_none_or(|t| at < t)
+        {
+            return Ok(k.denied);
+        }
         let Known {
             verdicts,
+            judged,
             set,
             exemptions,
             now,
-            ..
         } = self.known(repo, a.digest).await?;
+        let answer = |denied: Option<Error>| DatedAnswer {
+            judged: judged.clone(),
+            // A rule may read the clock (a `[decide]` script does), so one that
+            // allows is asked again (ruling F788).
+            until: exemptions
+                .iter()
+                .map(|x| x.expires_at)
+                .chain(denied.is_none().then_some(now + DATED_FOR_MS))
+                .min(),
+            denied,
+        };
+        let keep = |answer: DatedAnswer| {
+            let mut dated = self.dated.lock().unwrap_or_else(|e| e.into_inner());
+            if dated.len() >= MAX_DATED && !dated.contains_key(&key) {
+                dated.clear();
+            }
+            dated.insert(key, answer);
+        };
         // An unreadable policy still refuses what every policy refuses.
         let set = set.unwrap_or_else(|_| PolicySet::builtin()).for_derived();
         let known = self.known_to(&set, &a.media_type, &verdicts);
         if known.is_empty() {
+            keep(answer(None));
             return Ok(None);
         }
         let glob = |g: &str| self.glob_for(&a.repo_type, g);
@@ -3311,10 +3369,15 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             exemptions: &exemptions,
         };
         let outcome = self.decide(&set, &input, true, a).await;
-        Ok(match outcome {
+        let denied = match outcome {
             Outcome::Quarantine { .. } | Outcome::Deny { .. } => refusal(a.digest, &outcome),
             _ => None,
-        })
+        };
+        // A policy that could not judge now may at the next read.
+        if !matches!(outcome, Outcome::Failed { .. }) {
+            keep(answer(denied.clone()));
+        }
+        Ok(denied)
     }
 
     /// One try of [`Self::supersede_derived`]; `None` when what the new
@@ -4616,6 +4679,14 @@ pub struct KnownBytes {
 
 /// Why known bytes with this outcome are not let in; `None`: they are.
 fn refusal(digest: Digest, outcome: &Outcome) -> Option<Error> {
+    // Whether the same question may be answered another way later on.
+    let transient = matches!(
+        outcome,
+        Outcome::Failed {
+            transient: true,
+            ..
+        }
+    );
     let (code, message, findings) = match outcome {
         Outcome::Allow { .. } => return None,
         Outcome::Quarantine { findings, .. } => (
@@ -4642,6 +4713,7 @@ fn refusal(digest: Digest, outcome: &Outcome) -> Option<Error> {
     Some(Error::new(code, message).with_detail(json!({
         "digest": digest.to_string(),
         "findings": findings,
+        "transient": transient,
     })))
 }
 

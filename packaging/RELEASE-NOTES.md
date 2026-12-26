@@ -25,6 +25,12 @@
   messages and dist-tags count too. See README.md, "Limits: package
   documents".
 
+- **`limits.max_parsed_doc` (new, default 64 MiB) bounds what a document
+  from outside takes in memory.** An npm packument or publish document, a
+  Python simple page, a listing of CRAN's archive, an SBOM or an R index
+  that holds far more than its size suggests is refused before it is parsed, and so is a tarball
+  with a sparse member or a name of more than 256 KiB. See README.md,
+  "Limits: package documents".
 - **`npm audit` reports versions without an OSV verdict.** The bulk
   advisory API answers every audited version the registry has no OSV
   verdict for (not scanned, scanned only by another adapter, an unfetched
@@ -63,6 +69,10 @@
   `404` for every version of a proxy that a new node synced first, and for
   versions listed since, until it is upgraded; Pkg then fails that install.
   Versions fetched before are not affected.
+- **Every node needs a data directory it can write,** also with Postgres
+  and S3. Renders keep temporary files in its `tmp`. A start with a data
+  directory that cannot be written is refused and names it. The system's
+  `/tmp` is not used for this; the OCI image has none.
 - **The fleet floor: some features wait until older replicas are gone.**
   `openseat-registry fleet status` shows the replicas and what waits. SQLite
   and stores created by this version need no step. A Postgres store created
@@ -221,6 +231,11 @@
   one: this is logged and recorded, and the stored script is not tried
   again. See README.md, before "Workspace".
 
+- **Julia: the artifacts a package names are recorded.** Nothing served
+  changes. A hosted upload whose `Artifacts.toml` cannot be read is now
+  refused (`julia.bad_artifacts`). Packages stored before the upgrade are
+  read in the background. See README.md, "Julia proxies".
+
 ### Known limitations
 
 - **Enable one R build target. More than one is not supported yet.**
@@ -255,16 +270,29 @@
   its dependencies. A dependency fixed in its code alone, with the same
   requirements, does not retry its failed dependants.
 
-- **A rebuilt R binary does not replace a published one.** A binary's file
-  name keeps its first binary (INV-3). When a `LinkingTo` dependency gets a
-  new version, its dependants get new cache keys, which are built only for
-  repositories that do not hold a binary under that file name yet (a
-  repository that holds one is not rebuilt: `build.rebuild_skipped`). A binary
-  built with a dependency quarantined since is refused (`403
-  artifact.quarantined`) until that dependency is cleared: a rebuild of a
-  package that only `Depends` on or `Imports` the dependency has the same
-  cache key, so it does not end the hold. The hold applies in the binary's
-  own repository only.
+- **A built R binary is replaced when what it was built from changes.** A new
+  version of a `LinkingTo` dependency, another image digest for the target
+  and R minor, or the quarantine of a dependency it was built with has the
+  registry build it again and serve the new binary under the same file name,
+  with a new checksum in `PACKAGES` and an audited `binary.superseded` event.
+  A view dated before keeps the old one. Uploaded, proxied and imported files
+  never change under their name. A rebuild of a binary that is served runs
+  after every other build and inside `build.daily_cpu_hours`; one that a
+  quarantine starts runs in the backlog's band, inside it too. Until the rebuild is there, or where no other version
+  of the quarantined dependency exists, the held binary is refused (`403
+  artifact.quarantined`), in the repository of the quarantine only. A rebuild that the policy
+  refuses replaces nothing and is reported by one `binary.supersede_refused`
+  event: nobody can approve it, an exemption or a change of the policy lets it
+  in. A build is shared by all repositories that hold the source. Where another
+  repository built one with a version of a dependency that yours does not
+  publish, yours keeps the binary it has; for a held binary it builds its own.
+  Once eight such rebuilds are of no use, the same event says so (reason
+  `build.rebuilds_exhausted`). The exception is a rebuild that another
+  repository, of any organisation, started and that fails: it is not built
+  again for yours, whose binary stays held although your version might have
+  worked. No event names your binary then; the failure is in the failures
+  report. Clearing the quarantine, a new version of the package or another
+  image digest ends it.
 
 - **R build cost caps** (`[build]`): `policy` (`hosted`, `on_demand`,
   `ranked`; default all three), `ranked_top` (5000), `max_concurrent` (4),
@@ -422,8 +450,12 @@
   fresh depot's first `/registries` read fails. Limit the egress of
   machines that run Pkg to the registry host, and include `artifact-*` in
   any Julia allowlist. See README.md, "Julia proxies".
-- **Julia: a General proxy's first sync is measured at fixture scale
-  only.** Sync a new General proxy before clients use it.
+- **Julia: a General proxy's first read can wait past its hold (30 s).**
+  On a registry generated at General's size (GitHub's `ubuntu-24.04` runner,
+  release build, one run each, December 2026) the first sync took 28.8 s on
+  SQLite, 29.3 to 31.4 s on Postgres and 48.9 s on Postgres with S3, and the
+  first answer through a virtual 55 to 92 s. Sync a new General proxy, and
+  read a virtual over it once, before clients use them.
 - **Julia: shadowing in a virtual is a listing rule.** The virtual's
   registry leaves out a public package that stands in for a private one,
   but its bytes stay reachable by path to a client that has its tree hash.

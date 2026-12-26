@@ -286,6 +286,11 @@ async fn crit5_invalid_archives_and_off_diagram_edges_are_refused() {
             .admin_get("/api/v1/orgs/default/repos/stubs/files?package=demo")
             .await
             .json();
+        // An empty name is no filter.
+        let all = reg
+            .admin_get("/api/v1/orgs/default/repos/stubs/files?package=")
+            .await;
+        assert_eq!(all.json()["items"], files["items"]);
         let d = &files["items"][0];
         assert_eq!(d["state"], "rejected");
         assert_eq!(d["reason"], "artifact.invalid");

@@ -3,10 +3,17 @@
 
 use super::Reg;
 use super::build::TARGET;
+use registry_lifecycle::policy::{
+    BoxFuture, CheckError, DecideRunner, DecideScript, ScriptAnswer, ScriptFault,
+};
 use registry_lifecycle::{SupersedeCause, Supersession};
 use registry_store::{Decision, LifecycleRepo};
-use registry_types::{Digest, Result};
+use registry_types::time::{Clock, OffsetClock};
+use registry_types::{Digest, Millis, Result};
+use serde_json::Value;
 use sqlx::Connection;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub fn why(cause: SupersedeCause) -> Supersession {
     Supersession {
@@ -55,7 +62,21 @@ pub async fn rebuilt(
     let body = registry_blob::bytes_stream(bytes::Bytes::from(bytes.clone()));
     let blob = reg.state().repos.put_output(body, 1 << 24).await.unwrap();
     let mut db = super::writable_db(reg).await;
-    let key = format!("build:{package}:{r_version}");
+    // A rebuild of the key a build made here, as the planner names one: its
+    // own plans then leave the binary where the test puts it.
+    let made: Option<String> = sqlx::query_scalar(
+        "SELECT cache_key FROM build_keys WHERE source_digest = $1 AND package = $2
+            AND image_digest <> 'sha256:bb' ORDER BY cache_key LIMIT 1",
+    )
+    .bind(source.to_string())
+    .bind(package.to_owned())
+    .fetch_optional(&mut db)
+    .await
+    .unwrap();
+    let key = made.map_or_else(
+        || format!("build:{package}:{r_version}"),
+        |k| format!("{k}:r{}", &super::sha256_hex(r_version.as_bytes())[..32]),
+    );
     let size = i64::try_from(bytes.len()).unwrap();
     sqlx::query(
         "INSERT INTO build_keys (cache_key, source_digest, package, version, target, r_minor,
@@ -100,4 +121,78 @@ pub async fn supersede(
     st.repos
         .supersede_derived(&r, old, digest(bytes), &why(cause))
         .await
+}
+
+/// A `[decide]` runner that answers what it was last told, counting.
+pub struct Told {
+    pub answer: Mutex<std::result::Result<ScriptAnswer, ScriptFault>>,
+    pub asked: AtomicUsize,
+    /// The first so many are told to come back.
+    pub busy: AtomicUsize,
+}
+
+impl DecideRunner for Told {
+    fn check<'a>(&'a self, _: &'a str) -> BoxFuture<'a, std::result::Result<i64, CheckError>> {
+        Box::pin(async { Ok(1) })
+    }
+    fn decide<'a>(
+        &'a self,
+        _: &'a DecideScript,
+        _: Value,
+    ) -> BoxFuture<'a, std::result::Result<ScriptAnswer, ScriptFault>> {
+        let n = self.asked.fetch_add(1, Ordering::SeqCst);
+        if n < self.busy.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(Self::fault()) });
+        }
+        Box::pin(async { self.answer.lock().unwrap().clone() })
+    }
+}
+
+impl Told {
+    pub fn fault() -> ScriptFault {
+        ScriptFault {
+            code: "request.busy".into(),
+            message: "told to".into(),
+            transient: true,
+        }
+    }
+
+    pub fn that(answer: std::result::Result<ScriptAnswer, ScriptFault>) -> Arc<Self> {
+        Arc::new(Self {
+            answer: Mutex::new(answer),
+            asked: AtomicUsize::new(0),
+            busy: AtomicUsize::new(0),
+        })
+    }
+}
+
+/// The policy of `repo` has a `[decide]` script, which allows everything.
+pub async fn asks_a_script(reg: &Reg, repo: &str) {
+    let toml = "api = 1\n[decide]\nscript = '''\npolicy(api = 1)\n\ndef decide(ctx):\n    return allow\n'''\n";
+    let url = format!("{}/api/v1/orgs/default/repos/{repo}/policy", reg.base);
+    let put = reg.http.put(url).bearer_auth(&reg.token);
+    let r = reg
+        .send(put.header("content-type", "application/toml").body(toml))
+        .await;
+    assert!(r.status.is_success(), "{}", r.json());
+}
+
+/// Runs between what a writer read and its commit; `None`: no more.
+pub type Hook = Box<dyn FnMut() -> Option<BoxFuture<'static, ()>> + Send>;
+
+/// A clock that runs `hook` inside each reading: a writer reads it between
+/// what it judges by and its commit.
+pub struct HookClock {
+    pub inner: Arc<OffsetClock>,
+    pub hook: Mutex<Hook>,
+}
+
+impl Clock for HookClock {
+    fn now(&self) -> Millis {
+        let hook = (self.hook.lock().unwrap())();
+        if let Some(f) = hook {
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f));
+        }
+        self.inner.now()
+    }
 }

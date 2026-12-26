@@ -45,7 +45,7 @@ async fn fail<S: Store>(s: &S, key: &str, at: i64) -> Job {
     q.ttl = 1_000_000;
     let job = s.lease_jobs(&q, at).await.unwrap().remove(0);
     assert_eq!(job.idempotency_key, key);
-    s.record_build_key(&failed(key, &job, at), job.fencing, at)
+    s.record_build_key(&failed(key, &job, at), job.fencing, Outbox::new(), at)
         .await
         .unwrap();
     job
@@ -135,7 +135,7 @@ pub async fn failed_keys_are_reopened_once<S: Store>(s: &S) {
     let mut q = lease_query(&["build"], &["build:t:4.5:x"], 1);
     q.ttl = 1_000_000;
     let j = s.lease_jobs(&q, T0 + 5).await.unwrap().remove(0);
-    s.record_build_key(&failed("k1", &j, T0 + 5), j.fencing, T0 + 5)
+    s.record_build_key(&failed("k1", &j, T0 + 5), j.fencing, Outbox::new(), T0 + 5)
         .await
         .unwrap();
     done(s, &j, T0 + 6).await;
@@ -215,7 +215,9 @@ pub async fn running_and_built_keys_are_not_reopened<S: Store>(s: &S) {
     k.failure = None;
     k.binary = Some((digest(2), 10));
     k.provenance = Some(json!({ "deps": [{ "digest": digest(3).to_string() }] }));
-    s.record_build_key(&k, j.fencing, T0 + 9).await.unwrap();
+    s.record_build_key(&k, j.fencing, Outbox::new(), T0 + 9)
+        .await
+        .unwrap();
     done(s, &j, T0 + 9).await;
     for refused in [false, true] {
         let mut at = T0 + 9;

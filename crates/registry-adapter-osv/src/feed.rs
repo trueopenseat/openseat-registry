@@ -12,6 +12,7 @@
 //! all are refused; only `*.json` entries are kept, flattened into one
 //! directory per feed.
 
+use openseat_archive::Go;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -125,27 +126,27 @@ fn bounded(mut r: impl Read, max: u64) -> Result<Vec<u8>, String> {
 
 /// The JSON entries of a `.tar.gz` archive.
 fn untar(file: std::fs::File, dest: &Path, budget: &mut Budget) -> Result<usize, String> {
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
     let mut n = 0;
-    for entry in archive.entries().map_err(|e| format!("tar: {e}"))? {
-        let mut entry = entry.map_err(|e| format!("tar: {e}"))?;
+    openseat_archive::members(file, usize::MAX, MAX_ARCHIVE, |entry| {
         if !entry.header().entry_type().is_file() {
-            continue;
+            return Ok(Go::On);
         }
         let path = entry
             .path()
-            .map_err(|e| format!("tar: {e}"))?
+            .map_err(|e| e.to_string())?
             .to_string_lossy()
             .into_owned();
         if !path.ends_with(".json") {
-            continue;
+            return Ok(Go::On);
         }
-        let bytes = bounded(&mut entry, MAX_ENTRY)?;
+        let bytes = bounded(&mut *entry, MAX_ENTRY)?;
         budget.take(bytes.len())?;
         std::fs::write(dest.join(entry_name(n, &path)), bytes)
             .map_err(|e| format!("writing: {e}"))?;
         n += 1;
-    }
+        Ok(Go::On)
+    })
+    .map_err(|e| format!("tar: {}", e.why))?;
     Ok(n)
 }
 
@@ -456,6 +457,17 @@ mod tests {
             .collect();
         assert_eq!(names, ["000000-MAL-1.json"]);
         assert!(fetch("ftp://x/y.bin", &out).is_err());
+    }
+
+    /// A name is taken into memory whole before its member is seen: one
+    /// longer than any path ends the reading.
+    #[test]
+    fn an_archive_with_a_very_long_name_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("long.tar.gz");
+        std::fs::write(&t, tar_gz(&[(&"x".repeat(300_000), b"")])).unwrap();
+        let e = fetch(t.to_str().unwrap(), &dir.path().join("t")).unwrap_err();
+        assert!(e.contains("headers"), "{e}");
     }
 
     /// Review F12: a refresh's entries and bytes are bounded across every

@@ -183,6 +183,19 @@ impl InternalHandler for BuildImportHandler {
     }
 }
 
+/// `links.scan` (E09 story 4): what one stored file names, for a file an
+/// older build took in.
+struct LinkScanHandler(Repos<SqlStore>);
+
+impl InternalHandler for LinkScanHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.scan_links(job))
+    }
+}
+
 /// `rescan.fanout` (AD-62): one page of a rescan run; rearmed until the
 /// run is done or superseded.
 struct FanoutHandler(Arc<AppState>);
@@ -1061,6 +1074,7 @@ impl Lane {
                 queue_build_imports(state).await;
                 pass.held(state).await?;
                 queue_full_sweeps(state).await;
+                queue_link_scans(state).await;
             }
             Lane::Expired => {
                 pass.held(state).await?;
@@ -1450,6 +1464,80 @@ async fn queue_build_imports(state: &AppState) {
     }
 }
 
+/// How far the backfill of what stored files name has come (E09 story 4).
+#[derive(Default)]
+pub struct LinkBackfill {
+    /// What was unknown when the last pass found nothing to read, and
+    /// whether that was logged.
+    last: Option<(registry_store::LinkCoverage, bool)>,
+    /// When to look again after such a pass.
+    next_at: i64,
+}
+
+/// How long the backfill rests once nothing is left to read: only a file an
+/// older process takes in meanwhile (a rolling upgrade, a rollback), or one
+/// whose reading failed, makes work again, and looking reads every file's
+/// row.
+const LINK_BACKFILL_REST_MS: i64 = 600_000;
+
+/// Queues the reading of stored files whose links are not recorded, a
+/// bounded number at once, and says when that has come to an end: once, and
+/// again only when it ends otherwise.
+async fn queue_link_scans(state: &AppState) {
+    use registry_repo::links::LinkSweep;
+    let mut b = state.link_backfill.lock().await;
+    let now = state.clock.now();
+    if now < b.next_at {
+        return;
+    }
+    match state.repos.queue_link_scans().await {
+        Ok(LinkSweep::Busy) => {}
+        Ok(LinkSweep::Queued(files)) => {
+            tracing::debug!(
+                files,
+                event = "links.backfill",
+                "reading what files taken in earlier name"
+            );
+            state.jobs.notify_enqueued();
+        }
+        Ok(LinkSweep::Idle(c)) => {
+            let (seen, logged) = match b.last {
+                Some((last, logged)) if last == c => (true, logged),
+                _ => (false, false),
+            };
+            // The last file may be being read just now: a look later says.
+            let sure = c.unread == 0 || seen;
+            b.last = Some((c, sure));
+            if sure {
+                b.next_at = now.saturating_add(LINK_BACKFILL_REST_MS);
+            }
+            if logged || !sure {
+                return;
+            }
+            let (unread, unreadable, dynamic) = (c.unread, c.unreadable, c.dynamic);
+            if unread == 0 {
+                tracing::info!(
+                    unreadable,
+                    dynamic,
+                    event = "links.backfill_done",
+                    "every stored file was read for what it names"
+                );
+            } else {
+                tracing::warn!(
+                    unread,
+                    unreadable,
+                    dynamic,
+                    event = "links.backfill_stuck",
+                    "stored files could not be read for what they name; see the dead links.scan jobs"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "queueing link scans failed")
+        }
+    }
+}
+
 /// Queues a `proxy.sync` for each proxy whose sync came due (story 5.1;
 /// E07 R4).
 async fn queue_proxy_syncs(state: &AppState) {
@@ -1799,6 +1887,7 @@ fn start_workers(
     let build_scope: Arc<dyn InternalHandler> = Arc::new(BuildScopeHandler(state.builds.clone()));
     let build_full_sweep: Arc<dyn InternalHandler> =
         Arc::new(BuildFullSweepHandler(state.builds.clone()));
+    let link_scan: Arc<dyn InternalHandler> = Arc::new(LinkScanHandler(state.repos.clone()));
     let build_import: Arc<dyn InternalHandler> =
         Arc::new(BuildImportHandler(state.builds.clone(), rx.clone()));
     let mut handles = Vec::new();
@@ -1816,9 +1905,13 @@ fn start_workers(
         (kind::BUILD_RANK, "build-rank", build_rank),
         (kind::BUILD_EXAMINE, "build-examine", build_examine),
         (kind::BUILD_IMPORT, "build-import", build_import),
+        (kind::LINKS_SCAN, "link-scan", link_scan),
         (kind::BUILD_SCOPE, "build-scope", build_scope),
         (kind::BUILD_FULL_SWEEP, "build-full-sweep", build_full_sweep),
     ] {
+        // E09 story 4: a backfill reads whole archives and nobody waits
+        // for it: one at a time.
+        let n = if k == kind::LINKS_SCAN { 1 } else { n };
         for i in 0..n.max(1) {
             let jobs = state.jobs.clone();
             let handler = handler.clone();

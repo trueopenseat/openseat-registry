@@ -150,6 +150,8 @@ pub(crate) async fn apply(
                 failed_at,
                 stamp: examined,
             } => stamp(tx, cache_key, *failed_at, Some(examined)).await?,
+            // Events: written by `write_outbox`, with their seqs.
+            BuildWrite::Refused(_) => {}
             BuildWrite::Replanned {
                 cache_key,
                 finished_at,
@@ -454,6 +456,48 @@ pub(crate) fn plannable_sql(of: &[PlannedSources]) -> String {
     )
 }
 
+/// The dependencies of the build key `$2` that are quarantined in `$1`.
+pub(super) const HOLDERS: &str = "SELECT DISTINCT bd.digest FROM build_deps bd
+             JOIN artifacts da ON da.digest = bd.digest
+             JOIN decisions dd ON dd.artifact_id = da.id AND dd.repo_id = $1
+                AND dd.current = 1 AND dd.state = 'quarantined'
+             WHERE bd.cache_key = $2 ORDER BY bd.digest";
+
+/// The dependencies of the build key `$1` that `$2` does not publish.
+pub(super) const MISSING: &str = "SELECT bd.digest FROM build_deps bd
+     WHERE bd.cache_key = $1 AND NOT EXISTS (
+        SELECT 1 FROM artifacts a JOIN decisions d ON d.artifact_id = a.id
+            AND d.repo_id = $2 AND d.current = 1 AND d.state = 'published'
+         WHERE a.digest = bd.digest)
+     ORDER BY bd.digest";
+
+/// How many build keys [`built_with_sql`] looks at.
+const BUILT_WITH: i64 = 500;
+
+/// From how many build keys on a dependency is read as one of many builds.
+const MANY: i64 = 20_000;
+
+/// The [`BUILT_WITH`] build keys after `$2` whose builds installed `$1`, each
+/// with the source decision of its binary in the repository `$3`, if it holds
+/// the binary now. In a window: asked for the next sources at once, Postgres
+/// read every decision of the installation for each page.
+///
+/// The keys of a dependency of `many` builds are read in the order of the
+/// primary key from `$2` on, and `|| ''` keeps the index of the digests out:
+/// by it each window would sort all of them, which a database may choose.
+pub(super) fn built_with_sql(many: bool) -> String {
+    let of = if many { "digest || ''" } else { "digest" };
+    format!(
+        "WITH w AS (SELECT cache_key FROM build_deps WHERE {of} = $1 AND cache_key > $2
+                ORDER BY cache_key LIMIT {BUILT_WITH})
+         SELECT w.cache_key AS cache_key, d.derived_from_decision_id AS source
+         FROM w LEFT JOIN build_keys k ON k.cache_key = w.cache_key
+            LEFT JOIN artifacts a ON a.digest = k.binary_digest
+            LEFT JOIN decisions d ON d.artifact_id = a.id AND d.repo_id = $3 AND d.current = 1
+         ORDER BY w.cache_key"
+    )
+}
+
 /// Whether anything is built in `scope`, of what `needs` says (`None`: the
 /// `cran` repositories').
 fn wants(scope: &BuildScope, needs: Option<&str>) -> bool {
@@ -492,6 +536,45 @@ async fn subject(
     .await
     .map_err(map_error)?;
     Ok(())
+}
+
+/// The refusals among `builds` not told yet ([`BuildWrite::Refused`]). In a
+/// transaction that holds the event counter, so of two plans that refuse one
+/// rebuild the second sees the first's.
+pub(super) async fn untold_refusals(
+    tx: &mut Transaction<'static, Any>,
+    builds: &[BuildWrite],
+) -> StoreResult<Vec<crate::model::NewEvent>> {
+    use registry_types::event::{BINARY_SUPERSEDE_REFUSED, BINARY_SUPERSEDED};
+    let mut out: Vec<crate::model::NewEvent> = Vec::new();
+    for b in builds {
+        let BuildWrite::Refused(e) = b else { continue };
+        let last = sqlx::query(
+            "SELECT type, reason, payload FROM events
+             WHERE digest = $1 AND repo_id = $2 AND type IN ($3, $4)
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(e.digest.map(|d| d.to_string()))
+        .bind(e.repo_id.map(|r| r.to_string()))
+        .bind(BINARY_SUPERSEDED)
+        .bind(BINARY_SUPERSEDE_REFUSED)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_error)?;
+        let told = match last {
+            None => false,
+            Some(r) => {
+                let (ty, reason): (String, Option<String>) = (get(&r, "type")?, get(&r, "reason")?);
+                ty == BINARY_SUPERSEDE_REFUSED
+                    && reason == e.reason
+                    && super::json(&r, "payload")?["served_digest"] == e.payload["served_digest"]
+            }
+        };
+        if !told && !out.contains(e) {
+            out.push((**e).clone());
+        }
+    }
+    Ok(out)
 }
 
 async fn watch(
@@ -1308,6 +1391,7 @@ impl BuildRepo for SqlStore {
         &self,
         key: &BuildKey,
         fencing: i64,
+        outbox: Outbox,
         now: Millis,
     ) -> StoreResult<BuildKey> {
         let job = key.job_id.ok_or(StoreError::NotFound)?;
@@ -1350,6 +1434,7 @@ impl BuildRepo for SqlStore {
             record_deps(&mut tx, &stored).await?;
         }
         resolve(&mut tx, &stored, now).await?;
+        super::write_outbox(self, &mut tx, &outbox, now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(stored)
     }
@@ -1443,6 +1528,18 @@ impl BuildRepo for SqlStore {
     async fn builds_by_binary(&self, digest: Digest) -> StoreResult<Vec<BuildKey>> {
         self.keys_where("binary_digest = $1 AND state = 'built'", digest.to_string())
             .await
+    }
+
+    async fn build_holders(&self, repo: RepoId, cache_key: &str) -> StoreResult<Vec<Digest>> {
+        let rows: Vec<String> = sqlx::query_scalar(HOLDERS)
+            .bind(repo.to_string())
+            .bind(cache_key.to_owned())
+            .fetch_all(&self.readers)
+            .await
+            .map_err(map_error)?;
+        rows.iter()
+            .map(|d| d.parse().map_err(|_| super::corrupt("digest", d)))
+            .collect()
     }
 
     async fn builds_of_source(&self, source: Digest) -> StoreResult<Vec<BuildKey>> {
@@ -2522,6 +2619,66 @@ impl BuildRepo for SqlStore {
         digest
             .map(|d| d.parse().map_err(|_| super::corrupt("digest", &d)))
             .transpose()
+    }
+
+    async fn build_missing(&self, repo: RepoId, cache_key: &str) -> StoreResult<Vec<Digest>> {
+        let rows: Vec<String> = sqlx::query_scalar(MISSING)
+            .bind(cache_key.to_owned())
+            .bind(repo.to_string())
+            .fetch_all(&self.readers)
+            .await
+            .map_err(map_error)?;
+        rows.iter()
+            .map(|d| d.parse().map_err(|_| super::corrupt("digest", d)))
+            .collect()
+    }
+
+    async fn sources_built_with(
+        &self,
+        repo: RepoId,
+        digest: Digest,
+        after: &str,
+        limit: usize,
+    ) -> StoreResult<(Vec<DecisionId>, Option<String>)> {
+        let mut out: Vec<DecisionId> = Vec::new();
+        let mut after = after.to_owned();
+        let some: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM build_deps WHERE digest = $1 LIMIT {MANY}) AS n"
+        )))
+        .bind(digest.to_string())
+        .fetch_one(&self.readers)
+        .await
+        .map_err(map_error)?;
+        let sql = built_with_sql(some >= MANY);
+        loop {
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                .bind(digest.to_string())
+                .bind(after.clone())
+                .bind(repo.to_string())
+                .fetch_all(&self.readers)
+                .await
+                .map_err(map_error)?;
+            let Some(last) = rows.last() else {
+                return Ok((out, None));
+            };
+            let last: String = get(last, "cache_key")?;
+            for r in &rows {
+                let source: Option<String> = get(r, "source")?;
+                if let Some(id) = source {
+                    let id = id.parse().map_err(|_| super::corrupt("decision", &id))?;
+                    if !out.contains(&id) {
+                        if out.len() >= limit {
+                            // The first key of a source left for the next
+                            // page.
+                            return Ok((out, Some(after)));
+                        }
+                        out.push(id);
+                    }
+                }
+                after = get(r, "cache_key")?;
+            }
+            after = last;
+        }
     }
 
     async fn derived_packages_built_with(

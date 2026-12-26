@@ -112,7 +112,9 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: load-build-scope-${{ matrix.backend }}
+          # A smaller run is no evidence for the release gate, and its report
+          # is not to be taken for one that is.
+          name: load-build-scope-${{ matrix.backend }}${{ env.REGISTRY_LOAD_PACKAGES != '20000' && '-small-no-evidence' || '' }}
           path: |
             target/tmp/conformance/load-build-scope-${{ matrix.backend }}.json
             target/tmp/conformance/load-build-scope-${{ matrix.backend }}.md

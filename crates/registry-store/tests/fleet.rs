@@ -16,6 +16,11 @@ const T0: i64 = 1_800_000_000_000;
 /// A level no build has yet.
 const NEXT: i64 = 99;
 
+/// This build's own level: the newest migration it knows.
+fn newest() -> i64 {
+    SqlStore::newest_migration(registry_store::Backend::Sqlite)
+}
+
 /// An empty database, and what keeps it.
 struct Db {
     target: StoreTarget,
@@ -263,7 +268,8 @@ async fn postgres_waits_for_older_nodes() {
         refused.err(),
         Some(StoreError::SchemaTooNew {
             db: NEXT,
-            binary: FLEET
+            binary: newest(),
+            missing: None,
         })
     );
     old.close().await;
@@ -804,7 +810,27 @@ type Gate = fn();
 
 /// The gate of each feature of [`FEATURES`], by name. Who adds a feature adds
 /// its test here, in the change that brings the gate.
-const GATES: &[(&str, Gate)] = &[];
+const GATES: &[(&str, Gate)] = &[("supersession", superseded_bytes_keep_their_own_gate)];
+
+/// What an older process lacks: a superseded decision is found by its digest,
+/// and held for its own dependency, whatever holds its file name now.
+fn superseded_bytes_keep_their_own_gate() {
+    let run = async {
+        let db = sqlite();
+        let s = open(&db, &node("a")).await;
+        registry_store::conformance::supersede::a_hold_follows_the_bytes(&s).await;
+        registry_store::conformance::supersede::a_superseded_binary_comes_back(
+            &open(&sqlite(), &node("b")).await,
+        )
+        .await;
+        s.close().await;
+    };
+    std::thread::spawn(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(run);
+    })
+    .join()
+    .unwrap();
+}
 
 /// What is wrong with the levels of `features`.
 fn level_faults(features: &[Feature], gates: &[(&str, Gate)]) -> Vec<String> {
@@ -842,21 +868,21 @@ fn every_feature_brings_its_gate() {
     }
     // What the test is for: a level for a gate that is on another branch.
     let elsewhere = Feature {
-        name: "supersession",
+        name: "elsewhere",
         level: FLEET,
         migration: "fleet_nodes",
     };
     assert_eq!(
         level_faults(&[elsewhere], GATES),
-        ["supersession: no gate in this build"]
+        ["elsewhere: no gate in this build"]
     );
     let renumbered = Feature {
         level: FLEET + 1,
         ..elsewhere
     };
     assert_eq!(
-        level_faults(&[renumbered], &[("supersession", || {})]),
-        [format!("supersession: {} is not fleet_nodes", FLEET + 1)]
+        level_faults(&[renumbered], &[("elsewhere", || {})]),
+        [format!("elsewhere: {} is not fleet_nodes", FLEET + 1)]
     );
     let early = Feature {
         level: 26,
@@ -864,8 +890,8 @@ fn every_feature_brings_its_gate() {
         ..elsewhere
     };
     assert_eq!(
-        level_faults(&[early], &[("supersession", || {})]),
-        ["supersession: older nodes record nothing"]
+        level_faults(&[early], &[("elsewhere", || {})]),
+        ["elsewhere: older nodes record nothing"]
     );
 }
 
@@ -903,8 +929,8 @@ async fn a_missing_lower_migration_lowers_the_level() {
         assert_eq!(a.node_level(), NEXT, "nothing is missing yet");
         a.record_fake_migration(NEXT - 1, 1, T0).await.unwrap();
         a.heartbeat(T0).await.unwrap();
-        assert_eq!(a.node_level(), FLEET, "the one before");
-        assert_eq!(a.fleet().await.unwrap().nodes[0].level, FLEET);
+        assert_eq!(a.node_level(), newest(), "the one before");
+        assert_eq!(a.fleet().await.unwrap().nodes[0].level, newest());
         assert_eq!(a.require_level(NEXT, T0).await, Err(StoreError::NotFound));
         if matches!(db.target, StoreTarget::Sqlite { .. }) {
             a.close().await;
@@ -923,11 +949,43 @@ async fn a_missing_lower_migration_lowers_the_level() {
         let again = SqlStore::open_as(&db.target, &lacks, T0).await.err();
         let refused = StoreError::SchemaTooNew {
             db: NEXT - 1,
-            binary: FLEET,
+            binary: newest(),
+            missing: Some(NEXT - 1),
         };
         assert_eq!(again, Some(refused));
         a.close().await;
         b.close().await;
+    }
+}
+
+/// README.md, "a migration of another branch": a store that ran one below the
+/// floor is refused by name, and starts once the row is gone.
+#[tokio::test]
+async fn the_readme_takes_a_branchs_migration_out() {
+    for db in both().await {
+        let s = open(&db, &node("a")).await;
+        s.record_fake_migration(18, 1, T0).await.unwrap();
+        s.close().await;
+        drop(s);
+        let e = SqlStore::open_as(&db.target, &node("a"), T0).await.err();
+        let e = e.expect("refused");
+        assert!(
+            matches!(
+                e,
+                StoreError::SchemaTooNew {
+                    missing: Some(18),
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("migration 18"), "{e}");
+        assert!(!e.to_string().contains("newer release"), "{e}");
+        let fix = readme("take out").replace("<missing>", "18");
+        assert_eq!(hand(&db, &fix).await, 1);
+        let s = open(&db, &node("a")).await;
+        assert_eq!(s.node_level(), newest());
+        s.close().await;
     }
 }
 
@@ -957,4 +1015,126 @@ async fn postgres_ends_a_transaction_that_stands_still() {
     s.heartbeat(T0).await.unwrap();
     assert_eq!(s.fleet().await.unwrap().nodes[0].instance, "s");
     s.close().await;
+}
+
+/// The recorded scope, once a pass over the sources stands in the middle;
+/// and what a raise did to it: (generation, back at the first source).
+async fn pass_of(s: &SqlStore) -> Option<(i64, bool)> {
+    use registry_store::JobRepo;
+    let j = s.job_by_key("build.scope", "build.scope").await.unwrap()?;
+    let p = registry_store::BuildScope::of(j.result.as_ref()).unwrap();
+    Some((p.generation, p.after.is_none() && !p.complete))
+}
+
+/// A scope is recorded, and a run of its pass left it after some sources.
+async fn in_mid_pass(s: &SqlStore) {
+    use registry_store::BuildRepo;
+    let scope = ["build:rhel-8-arm64:4.5:sha256:aa".to_owned()];
+    s.enter_build_scope(&scope, None, T0).await.unwrap();
+    let after = registry_types::id::DecisionId::new();
+    let p = registry_store::BuildScope {
+        generation: 1,
+        scope: scope.to_vec(),
+        after: Some(after),
+        at: None,
+        complete: false,
+    };
+    sqlx::query("UPDATE jobs SET result = $1 WHERE kind = 'build.scope'")
+        .bind(p.to_json().to_string())
+        .execute(s.writer_pool())
+        .await
+        .unwrap();
+    assert_eq!(pass_of(s).await, Some((1, false)));
+}
+
+/// Ruling F784: the raise that lets binaries be replaced starts the pass over
+/// the published sources again, once; with nothing built here it queues
+/// nothing, and a store born at the level is raised by nobody.
+#[tokio::test]
+async fn a_raise_plans_what_waited_for_it() {
+    for db in both().await {
+        let s = open(&db, &node("a")).await;
+        in_mid_pass(&s).await;
+        s.require_level(FLEET, T0).await.unwrap();
+        assert_eq!(pass_of(&s).await, Some((1, false)), "born at it");
+        made_before(&s).await;
+        steady_for(&s, "a", HOUR).await;
+        let admin = Principal::bootstrap_admin();
+        let up = async |all| s.finalize_fleet(FLEET, all, &admin, T0).await;
+        if matches!(db.target, StoreTarget::Postgres { .. }) {
+            assert_eq!(waits(up(false).await).0, FleetWait::Untracked);
+            assert_eq!(pass_of(&s).await, Some((1, false)), "refused: neither");
+        }
+        up(true).await.unwrap();
+        assert_eq!(pass_of(&s).await, Some((2, true)), "from the first source");
+        up(true).await.unwrap();
+        assert_eq!(pass_of(&s).await, Some((2, true)), "once");
+        s.close().await;
+        drop(s);
+
+        // Nor does a restart start another.
+        let s = open(&db, &node("a")).await;
+        assert_eq!(pass_of(&s).await, Some((2, true)));
+        s.close().await;
+    }
+    for db in both().await {
+        for scope in [None, Some(&[][..])] {
+            use registry_store::BuildRepo;
+            let s = open(&db, &node("a")).await;
+            if let Some(scope) = scope {
+                s.enter_build_scope(scope, None, T0).await.unwrap();
+            }
+            made_before(&s).await;
+            steady_for(&s, "a", HOUR).await;
+            let before = pass_of(&s).await;
+            let admin = Principal::bootstrap_admin();
+            s.finalize_fleet(FLEET, true, &admin, T0).await.unwrap();
+            assert_eq!(pass_of(&s).await, before, "nothing is built here");
+            s.close().await;
+        }
+    }
+}
+
+/// The same when two raises come at once: one is written, with one pass.
+#[tokio::test]
+async fn two_raises_at_once_start_one_pass() {
+    for db in both().await {
+        let s = open(&db, &node("a")).await;
+        in_mid_pass(&s).await;
+        made_before(&s).await;
+        steady_for(&s, "a", HOUR).await;
+        let admin = Principal::bootstrap_admin();
+        let (a, b) = tokio::join!(
+            s.finalize_fleet(FLEET, true, &admin, T0),
+            s.finalize_fleet(FLEET, true, &admin, T0)
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(pass_of(&s).await, Some((2, true)));
+        let raised = s.events_after(0, 10, None, Some("fleet.level_raised"));
+        assert_eq!(raised.await.unwrap().len(), 1);
+        s.close().await;
+    }
+}
+
+/// Ruling F784: replacing binaries never waits for a node to settle: a store
+/// that has the level answers at once, and one that has not waits for the
+/// operator, an older node or its first use. So no restart holds it back.
+#[tokio::test]
+async fn supersession_never_waits_for_a_node_to_settle() {
+    use registry_store::level::SUPERSESSION;
+    assert_eq!(SUPERSESSION.level, FLEET);
+    let why = async |s: &SqlStore| {
+        let w = s.level_waits(SUPERSESSION.level, T0).await.unwrap();
+        w.map(|w| w.why)
+    };
+    for db in both().await {
+        // Just started, on a new store.
+        let s = open(&db, &node("a")).await;
+        assert_eq!(why(&s).await, None);
+        made_before(&s).await;
+        let postgres = matches!(db.target, StoreTarget::Postgres { .. });
+        assert_eq!(why(&s).await, postgres.then_some(FleetWait::Untracked));
+        s.close().await;
+    }
 }

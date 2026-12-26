@@ -18,6 +18,7 @@ path = "src/main.rs"
 test-fixtures = []
 
 [dependencies]
+openseat-archive.workspace = true
 registry-worker-kit.workspace = true
 registry-types.workspace = true
 serde.workspace = true

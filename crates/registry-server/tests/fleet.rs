@@ -230,7 +230,12 @@ async fn the_operator_sees_the_fleet_and_finalizes_it() {
         assert_eq!((&n["live"], &n["this_node"]), (&json!(true), &json!(true)));
         assert_eq!(n["roles"], json!(["serve", "scheduler"]));
         assert_eq!(n["instance"], reg.state().instance);
-        assert_eq!(s["features"], json!([]), "none in this build: {s}");
+        assert_eq!(
+            s["features"],
+            json!([{ "name": "supersession", "level": FLEET,
+                     "active": true, "waits_for": null }]),
+            "{s}"
+        );
         assert!(s["next"].as_str().unwrap().starts_with("Nothing to do"));
 
         // Made by a build before.

@@ -768,6 +768,7 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
             "packages": shape.packages, "targets": shape.targets, "r_minors": shape.minors,
             "closure": closure_figures(shape.packages),
         },
+        "release_gate": release_gate(shape.packages),
         "gates": {},
     });
     let scope = shape.targets * shape.minors;
@@ -1066,6 +1067,22 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
     report
 }
 
+/// How many packages the release gate (ruling F483) is judged on.
+const FULL_SCALE: usize = 20_000;
+
+/// Whether a run of so many packages can close the release gate.
+fn release_gate(packages: usize) -> Value {
+    let evidence = packages >= FULL_SCALE;
+    let says = if evidence {
+        format!("{packages} packages, the size it is judged on")
+    } else {
+        format!(
+            "**No evidence for the release gate**: {packages} packages, and it is judged on {FULL_SCALE}"
+        )
+    };
+    json!({ "evidence": evidence, "says": says })
+}
+
 /// Whether every gate was measured, and something was measured by each: the
 /// largest of no runs is 0, which would meet them.
 fn complete(r: &Value) -> Result<(), String> {
@@ -1111,7 +1128,7 @@ fn closure_figures(packages: usize) -> Value {
 /// The report as Markdown: the gates, then every figure.
 fn markdown(r: &Value) -> String {
     let mut out = format!(
-        "## `build.scope` pass and build sweeps, {}\n\nRunner: {}. Profile: {}. {} packages, {} targets, {} R minors: {} builds in {:.0} s. Settings: {}.\n\n| Gate | Value | Limit | |\n|---|---|---|---|\n",
+        "## `build.scope` pass and build sweeps, {}\n\nRunner: {}. Profile: {}. {} packages, {} targets, {} R minors: {} builds in {:.0} s. Settings: {}.\n\n{}.\n\n| Gate | Value | Limit | |\n|---|---|---|---|\n",
         r["backend"].as_str().unwrap(),
         r["runner"]
             .as_str()
@@ -1123,6 +1140,7 @@ fn markdown(r: &Value) -> String {
         r["pass"]["builds"],
         r["pass"]["took_ms"].as_f64().unwrap_or(0.0) / 1_000.0,
         r["settings"],
+        r["release_gate"]["says"].as_str().unwrap(),
     );
     for (name, g) in r["gates"].as_object().unwrap() {
         writeln!(
@@ -1153,7 +1171,7 @@ async fn full_scale(b: Backend, name: &str) {
     };
     let shape = Shape {
         // For a try on another machine; the gate's shape is the default.
-        packages: of("REGISTRY_LOAD_PACKAGES", 20_000),
+        packages: of("REGISTRY_LOAD_PACKAGES", FULL_SCALE),
         targets: SUPPORTED.len(),
         minors: MINORS.len(),
         publications: 100,
@@ -1174,7 +1192,7 @@ async fn full_scale(b: Backend, name: &str) {
     complete(&r).unwrap();
     let count = &r["publication"]["during"]["published"]["count"];
     assert!(
-        count.as_u64().unwrap() >= 100 || shape.packages < 20_000,
+        count.as_u64().unwrap() >= 100 || shape.packages < FULL_SCALE,
         "at least 100 publications while the pass ran: {count}"
     );
     let missed: Vec<&String> = r["gates"]
@@ -1256,6 +1274,11 @@ async fn a_small_pass_is_measured_whole() {
         for (k, g) in r["gates"].as_object().unwrap() {
             assert!(g["value"].is_number() && g["limit"].is_number(), "{k}");
         }
+        assert_eq!(r["release_gate"]["evidence"], false);
+        assert!(markdown(&r).contains("**No evidence for the release gate**: 40 packages"));
+        let full = release_gate(FULL_SCALE);
+        assert_eq!(full["evidence"], true);
+        assert!(!full["says"].as_str().unwrap().contains("No evidence"));
         assert!(markdown(&r).contains("no evidence") || r["runner"].is_string());
     }
 }

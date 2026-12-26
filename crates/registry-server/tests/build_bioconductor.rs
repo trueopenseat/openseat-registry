@@ -63,7 +63,12 @@ fn targets(lines: &str) -> String {
 
 /// A runner of both targets with the fake engine.
 async fn runner(reg: &Reg, fake: &FakeEngine) -> (Runner, tempfile::TempDir) {
-    let token = build::worker_token(reg, "both").await;
+    runner_as(reg, fake, "both").await
+}
+
+/// As [`runner`], with a token named `name` (one test has several).
+async fn runner_as(reg: &Reg, fake: &FakeEngine, name: &str) -> (Runner, tempfile::TempDir) {
+    let token = build::worker_token(reg, name).await;
     let work = tempfile::tempdir().unwrap();
     let mut text = format!(
         "registry = \"{}\"\nworker = \"both\"\nwork_dir = \"{}\"\npoll_seconds = 1\n",
@@ -1074,5 +1079,186 @@ async fn a_release_package_is_built_and_served() {
             "{jobs:#?}"
         );
         reg.stop().await;
+    }
+}
+
+/// Story 6.7 in a release (ruling F790): the planner replaces its binaries as
+/// it does those of `cran` repositories, under keys of the release alone. A
+/// new version of a `LinkingTo` dependency, and the quarantine of one that a
+/// binary was built with, build again there and nowhere else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_releases_binaries_are_replaced_in_that_release() {
+    for b in backends() {
+        let (reg, _, _) = sched::start_config(b, &targets(ON), None).await;
+        hosted(&reg, "bioc-old", "3.21", "4.5").await;
+        hosted(&reg, "bioc-new", "3.22", "4.5").await;
+        let mut dep = String::new();
+        for (repo, release) in [("bioc-old", "3.21"), ("bioc-new", "3.22")] {
+            dep = soft(&reg, repo, release, "depBio", "1.0", "").await;
+            for (p, field) in [("linkBio", "LinkingTo"), ("impBio", "Imports")] {
+                soft(&reg, repo, release, p, "1.0", &format!("{field}: depBio\n")).await;
+            }
+        }
+        wait_builds(&reg, 60, |j| j.len() == 12).await;
+        let (r, _work) = runner(&reg, &FakeEngine::new().r_version("4.5", "4.5.1")).await;
+        run(&r, 12).await;
+        drop(r);
+        quiet(&reg).await;
+        reg.settle().await;
+        let path = |repo: &str, release: &str, target: &str, p: &str| {
+            format!("{}/{p}_1.0.tar.gz", bin(repo, release, target))
+        };
+        let bytes = async |repo: &str, release: &str, target: &str, p: &str| {
+            let r = reg.get(&path(repo, release, target, p)).await;
+            assert_eq!(r.status, StatusCode::OK, "{b:?} {repo} {target} {p}");
+            r.body
+        };
+        let first = bytes("bioc-new", "3.22", NOBLE, "linkBio").await;
+        let imports = bytes("bioc-new", "3.22", NOBLE, "impBio").await;
+
+        soft(&reg, "bioc-new", "3.22", "depBio", "1.1", "").await;
+        let jobs = wait_builds(&reg, 60, |j| of(j, "linkBio").len() == 6).await;
+        quiet(&reg).await;
+        let new: Vec<&Value> = of(&jobs, "linkBio")
+            .into_iter()
+            .filter(|j| j["state"] == "queued")
+            .collect();
+        assert_eq!(new.len(), 2, "one a target, of one release");
+        for j in &new {
+            assert!(key(j).ends_with(":bioc-3.22"), "{j}");
+            assert_eq!(j["priority"], priority::BUILD_REBUILD, "{j}");
+            assert_eq!(j["payload"]["linking_to"]["depBio"], "1.1");
+        }
+        let (r, _work) =
+            runner_as(&reg, &FakeEngine::new().r_version("4.5", "4.5.2"), "again").await;
+        run(&r, 4).await;
+        quiet(&reg).await;
+        reg.settle().await;
+        for t in [NOBLE, JAMMY] {
+            let now = bytes("bioc-new", "3.22", t, "linkBio").await;
+            assert!(now != first, "{b:?} {t}: replaced");
+            let list = format!("{}/PACKAGES", bin("bioc-new", "3.22", t));
+            let list = reg.get(&list).await;
+            let md5 = common::cran_upstream::md5_hex(&now);
+            assert!(build::text(&list).contains(&md5), "{b:?} {t}");
+            assert!(bytes("bioc-old", "3.21", t, "linkBio").await == first);
+            assert!(bytes("bioc-new", "3.22", t, "impBio").await == imports);
+        }
+
+        // Held in the release, for its own dependency.
+        let q = reg.transition(&dep, "quarantine").await;
+        assert_eq!(q.status, StatusCode::OK, "{}", q.json());
+        let jobs = wait_builds(&reg, 60, |j| of(j, "impBio").len() == 6).await;
+        quiet(&reg).await;
+        assert_eq!(of(&jobs, "linkBio").len(), 6, "held by nothing");
+        let new: Vec<&Value> = of(&jobs, "impBio")
+            .into_iter()
+            .filter(|j| j["state"] == "queued")
+            .collect();
+        assert_eq!(new.len(), 2);
+        for j in &new {
+            assert!(key(j).contains(":bioc-3.22:r"), "{j}");
+            assert_eq!(j["priority"], priority::BUILD_BACKLOG, "{j}");
+            assert_eq!(j["payload"]["deps"][0]["version"], "1.1");
+        }
+        for t in [NOBLE, JAMMY] {
+            let r = reg.get(&path("bioc-new", "3.22", t, "impBio")).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{b:?} {t}");
+        }
+        run(&r, 2).await;
+        quiet(&reg).await;
+        reg.settle().await;
+        for t in [NOBLE, JAMMY] {
+            assert!(bytes("bioc-new", "3.22", t, "impBio").await != imports);
+            assert!(bytes("bioc-old", "3.21", t, "impBio").await == imports);
+        }
+        reg.stop().await;
+    }
+}
+
+/// Ruling F790: another image is planned for releases too, by the pass, which
+/// asks for a rebuild in the last band and for one of a held binary in the
+/// backlog's, also in a proxied release, whose requests of the day it does not
+/// spend again. Switched off, no release is built again, and what waited is
+/// planned when they are switched on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_releases_rebuilds_follow_the_switch() {
+    for b in backends() {
+        let up = BiocUpstream::start().await;
+        up.add_package("3.22", "bioc", "depBio", "1.0", "");
+        up.add_package("3.22", "bioc", "appBio", "1.0", "Imports: depBio\n");
+        let (on, off) = (targets(ON), targets(""));
+        let (reg, clock, text) = sched::start_config(b, &on, None).await;
+        let config = json!({ "params": params("3.22", "4.5"),
+            "upstream": { "url": up.release_url("3.22") } });
+        create(&reg, "mirror", "proxy", "bioconductor", config).await;
+        let src = |p: &str, v: &str| {
+            format!("/default/mirror/packages/3.22/bioc/src/contrib/{p}_{v}.tar.gz")
+        };
+        reg.wait_text(&src("appBio", "1.0"), |_| true).await;
+        wait_builds(&reg, 60, |j| j.len() == 4).await;
+        quiet(&reg).await;
+        let (r, _work) = runner(&reg, &FakeEngine::new()).await;
+        run(&r, 4).await;
+        quiet(&reg).await;
+        let requests = async |reg: &Reg| {
+            let rows = common::text_rows(reg, "build_requests", &["package"]).await;
+            rows.len()
+        };
+        let asked = requests(&reg).await;
+
+        // Another image, on one target.
+        let new = format!("registry.invalid/fake-r@sha256:{:064}", 77);
+        let refreshed = |t: &str| t.replace(&image(NOBLE, "4.5"), &new);
+        let reg = reg.restart_clocked(&refreshed(&text), clock.clone()).await;
+        let waiting = |jobs: &[Value], p: &str| {
+            let of = of(jobs, p).into_iter().filter(|j| j["state"] == "queued");
+            of.map(|j| j["priority"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let last = [priority::BUILD_REBUILD];
+        let jobs = wait_builds(&reg, 60, |j| {
+            waiting(j, "appBio") == last && waiting(j, "depBio") == last
+        })
+        .await;
+        assert_eq!(jobs.len(), 6);
+        quiet(&reg).await;
+        assert_eq!(requests(&reg).await, asked, "{b:?}: wanted already");
+
+        // Off: they are cancelled, and a hold plans nothing.
+        let text_off = refreshed(&text.replace(&on, &off));
+        let reg = reg.restart_clocked(&text_off, clock.clone()).await;
+        wait_builds(&reg, 60, |j| j.iter().all(|j| j["state"] != "queued")).await;
+        up.add_package("3.22", "bioc", "depBio", "1.1", "");
+        clock.set(registry_types::time::Clock::now(&*clock) + 3_600_000);
+        reg.wait_text(&src("depBio", "1.1"), |_| true).await;
+        let files = reg.files("mirror", "depBio").await;
+        let dep = files.iter().find(|f| {
+            f["artifact"]["version"] == "1.0"
+                && f["artifact"]["filename"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with("bioc/depBio_1.0.tar.gz"))
+        });
+        let dep = dep.unwrap_or_else(|| panic!("{files:#?}"));
+        let q = reg.transition(dep["id"].as_str().unwrap(), "quarantine");
+        let q = q.await;
+        assert_eq!(q.status, StatusCode::OK, "{}", q.json());
+        quiet(&reg).await;
+        let jobs = reg.jobs("build").await;
+        assert_eq!(jobs.len(), 6, "{b:?}: {jobs:#?}");
+        assert!(waiting(&jobs, "appBio").is_empty(), "{b:?}");
+
+        // On: held on both targets, and nothing is served for them.
+        let reg = reg.restart_clocked(&refreshed(&text), clock.clone()).await;
+        let held = [priority::BUILD_BACKLOG; 2];
+        wait_builds(&reg, 60, |j| waiting(j, "appBio") == held).await;
+        quiet(&reg).await;
+        for j in of(&reg.jobs("build").await, "appBio") {
+            if j["state"] == "queued" {
+                assert_eq!(j["payload"]["deps"][0]["version"], "1.1", "{j}");
+            }
+        }
+        reg.stop().await;
+        up.stop();
     }
 }

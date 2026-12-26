@@ -157,6 +157,13 @@ pub const BINARY_IMPORT_RESET: &str = "binary.import_reset";
 /// `cause`: `image`, `linking_to`, `dependency_hold` or `returned`). Written
 /// with the two membership events, at their time.
 pub const BINARY_SUPERSEDED: &str = "binary.superseded";
+/// E06 story 6.7 (ruling F786): a rebuild was built and may not replace the
+/// binary there (`subject` = the decision served, `digest` the new bytes,
+/// `reason` the code; payload `package`, `version`, `filename`,
+/// `served_digest`, `served_key`, `new_digest`, `new_key`, `cause`, `code`,
+/// `findings`, `remedy`). Once for each repository, new bytes, binary served
+/// and code.
+pub const BINARY_SUPERSEDE_REFUSED: &str = "binary.supersede_refused";
 
 /// E06 story 6.7 (F536): the fleet floor rose, so no node below it can open
 /// the store any more (`subject` = `installation`; payload `from`, `to`,
@@ -241,6 +248,9 @@ pub mod kind {
     /// E06 story 6.4: a proxy's binary import from the enabled upstream
     /// sources (the binaries of its published sources that have none).
     pub const BUILD_IMPORT: &str = "build.import";
+    /// E09 story 4: reads what one stored file names, for a file taken in
+    /// by a build that did not record it.
+    pub const LINKS_SCAN: &str = "links.scan";
     /// E06 story 6.5: plans the published sources again after the
     /// configuration came to build more (a target, R minor or image added
     /// or switched on again), page by page.
@@ -270,6 +280,10 @@ pub mod priority {
     /// demand. Past `build.daily_cpu_hours` no band above
     /// [`BUILD_ON_DEMAND`] is leased: neither this one nor the backlog's.
     pub const BUILD_RANKED: i64 = 66;
+    /// E06 story 6.7: a rebuild whose file name serves a binary now, whatever
+    /// tier wants it: after every build that gives a package its first
+    /// binary, and stopped by `build.daily_cpu_hours`.
+    pub const BUILD_REBUILD: i64 = 67;
     /// E06 tier 4 (the opt-in full sweep), below every other build. It
     /// leaves room for them: past three quarters of
     /// `build.daily_cpu_hours`, or with one build slot left, none of this
@@ -299,9 +313,10 @@ pub mod priority {
                 BUILD_ON_DEMAND,
                 BUILD_BACKLOG,
                 BUILD_RANKED,
+                BUILD_REBUILD,
                 BUILD_SWEEP,
             ];
-            assert_eq!(bands, [60, 62, 63, 66, 68]);
+            assert_eq!(bands, [60, 62, 63, 66, 67, 68]);
             assert!(bands.is_sorted());
             assert!(bands.iter().all(|b| *b < BUILD_CANCELLED));
         }

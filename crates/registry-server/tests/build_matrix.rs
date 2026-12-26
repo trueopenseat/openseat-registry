@@ -928,31 +928,6 @@ async fn a_replaced_image_moves_its_queued_builds() {
     }
 }
 
-/// Takes the scheduler's lease for another process, which holds it for an
-/// hour, and waits until this one's internal workers are stopped.
-async fn stand_down(reg: &Reg) -> registry_store::Lease {
-    use registry_types::time::now_ms;
-    let state = reg.state();
-    // Taken over in one statement, as if the lease had run out a day from
-    // now: released first, this scheduler's next renewal could get it back
-    // each time.
-    let store = &state.store;
-    let newer = store
-        .acquire_lease("scheduler", "newer", 3_600_000, now_ms() + sched::DAY_MS)
-        .await
-        .unwrap()
-        .expect("the lease");
-    let until = std::time::Instant::now() + Duration::from_secs(60);
-    while state
-        .scheduler_active
-        .load(std::sync::atomic::Ordering::SeqCst)
-    {
-        assert!(std::time::Instant::now() < until, "never stood down");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    newer
-}
-
 /// Code review 6.5 V4: the scheduler applies its scope under its fence. One
 /// that lost the lease cancels nothing a newer one, with another
 /// configuration, planned.
@@ -965,7 +940,7 @@ async fn a_scheduler_that_lost_its_lease_cancels_nothing() {
         let (reg, _, _) = sched::start_config(b, &matrix("", &[(X86, "")]), None).await;
         let state = reg.state();
         // Another process takes the lease and holds it for an hour.
-        let newer = stand_down(&reg).await;
+        let newer = sched::stand_down(&reg).await;
         assert!(state.scheduler_fencing.load(Ordering::SeqCst) < newer.fencing);
         // It wants more, and planned it.
         let cap = registry_worker_kit::build::capability(ARM, "4.5", "sha256:newer");
@@ -1015,6 +990,22 @@ async fn a_scope_pass_keeps_to_its_scope_and_skips_no_source() {
             x86.run_once("5s").await.unwrap().unwrap();
         }
         quiet(&reg).await;
+        // badpkg failed. The next sweep has each new failure compared
+        // (`build.examine`), which writes its row again: were that to come
+        // after the damage below, the key could be read.
+        let failure = async || {
+            let rows = common::text_rows(&reg, "build_keys", &["package", "failure"]).await;
+            let bad = rows
+                .into_iter()
+                .find(|r| r["package"].as_deref() == Some("badpkg"));
+            bad.unwrap()["failure"].clone().unwrap()
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while !failure().await.contains(registry_store::SYSREQS_EXAMINED) {
+            assert!(std::time::Instant::now() < until, "never examined");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        quiet(&reg).await;
         let state = reg.state();
         let mut job = state
             .store
@@ -1035,6 +1026,7 @@ async fn a_scope_pass_keeps_to_its_scope_and_skips_no_source() {
 
         job.result = Some(pass.to_json());
         let ob = state.builds.scope_pass(&job).await.unwrap();
+        assert_eq!(failure().await, "{", "nothing wrote the key again");
         let replans: Vec<&Value> = ob
             .jobs
             .iter()
@@ -1208,7 +1200,7 @@ async fn an_unyank_plans_the_source_and_what_waits_for_it() {
         quiet(&reg).await;
 
         // No scheduler: a publication's plan waits until one is back.
-        let newer = stand_down(&reg).await;
+        let newer = sched::stand_down(&reg).await;
         let quick = publish(&reg, "internal-r", "quick", "1.0", "").await;
         transition(&reg, &quick, "yank").await;
         let state = reg.state();

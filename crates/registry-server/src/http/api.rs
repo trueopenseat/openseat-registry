@@ -1315,7 +1315,10 @@ async fn list_files(
         .store
         .list_decisions(
             r.id,
-            q.get("package").map(String::as_str),
+            // An empty one is no filter.
+            q.get("package")
+                .map(String::as_str)
+                .filter(|p| !p.is_empty()),
             st,
             after,
             lim + 1,

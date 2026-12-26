@@ -18,6 +18,7 @@ publish = false
 openseat-error = { path = "crates/openseat-error" }
 openseat-telemetry = { path = "crates/openseat-telemetry" }
 openseat-starlark-host = { path = "crates/openseat-starlark-host" }
+openseat-archive = { path = "crates/openseat-archive" }
 openseat-token = { path = "crates/openseat-token" }
 openseat-oidc = { path = "crates/openseat-oidc" }
 openseat-sigstore = { path = "crates/openseat-sigstore" }

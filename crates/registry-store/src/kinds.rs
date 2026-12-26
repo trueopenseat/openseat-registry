@@ -130,6 +130,13 @@ pub const KINDS: &[KindSpec] = &[
         dedupe: Dedupe::Forever,
         max_attempts: 3,
     },
+    // E09 story 4: one per file; asked for again while the file is unread.
+    KindSpec {
+        name: kind::LINKS_SCAN,
+        executor: Executor::Internal,
+        dedupe: Dedupe::Rearm,
+        max_attempts: 3,
+    },
     // E06 story 6.5: one, installation-wide; it re-arms itself for its next
     // page, its result holding the scope planned and the cursor.
     KindSpec {
@@ -489,6 +496,90 @@ pub fn build_replan_job(repo: RepoId, decision: registry_types::id::DecisionId) 
     j
 }
 
+/// Plans the builds of a source decision again once a binary of it was built
+/// for `target` and `r_minor` (key `build.plan:<decision_id>:built:<target>:
+/// <r_minor>`; E06 story 6.7): only these, so nothing else the source waits
+/// for is raised to its tier's band.
+pub fn build_built_job(
+    repo: RepoId,
+    decision: registry_types::id::DecisionId,
+    target: &str,
+    r_minor: &str,
+) -> NewJob {
+    let mut j = build_replan_job(repo, decision);
+    j.idempotency_key = format!(
+        "build.plan:{decision}:built:{}:{}",
+        key_part(target),
+        key_part(r_minor)
+    );
+    j.payload["built"] = serde_json::json!({ "target": target, "r_minor": r_minor });
+    j
+}
+
+/// The first wait of [`build_later_job`]; each next one is twice as long.
+const LATER_MS: Millis = 300_000;
+
+/// The most times in a row a source is planned again by it (ruling F787).
+pub const MAX_LATER: i64 = 5;
+
+/// Plans the builds of a source decision again later (E06 story 6.7): the
+/// binary that a rebuild would replace kept changing, or the policy could not
+/// be asked. The `n`th in a row, from 1; `None` past [`MAX_LATER`]. It asks
+/// for no more than the plan it repeats did: no better band than `floor`, and
+/// `only` that target and R minor, if either was given. These and the time are
+/// in the key, so a plan that queues it is never the job it queues, and two
+/// that ask for different things do not become one.
+pub fn build_later_job(
+    repo: RepoId,
+    decision: registry_types::id::DecisionId,
+    floor: Option<i64>,
+    only: Option<(&str, &str)>,
+    n: i64,
+    now: Millis,
+) -> Option<NewJob> {
+    if !(1..=MAX_LATER).contains(&n) {
+        return None;
+    }
+    let at = (now.div_euclid(LATER_MS) + 1 + (1 << (n - 1))) * LATER_MS;
+    let mut j = match only {
+        Some((target, r_minor)) => build_built_job(repo, decision, target, r_minor),
+        None => build_replan_job(repo, decision),
+    };
+    if let Some(floor) = floor {
+        j.idempotency_key.push_str(&format!(":floor-{floor}"));
+        j.payload["floor"] = floor.into();
+    }
+    j.idempotency_key.push_str(&format!(":later:{at}"));
+    j.payload["later"] = n.into();
+    j.not_before = Some(at);
+    Some(j)
+}
+
+/// Plans the builds of a source decision whose binary a quarantined
+/// dependency holds (key `build.plan:<decision_id>:held`; E06 story 6.7,
+/// ruling F785), none at a better band than the backlog's: one quarantine can
+/// hold thousands, and the daily budget is to bound what that costs. A key of
+/// its own, so that it neither lowers another re-plan nor is raised by one.
+pub fn build_held_job(repo: RepoId, decision: registry_types::id::DecisionId) -> NewJob {
+    let mut j = build_replan_job(repo, decision);
+    j.idempotency_key = format!("build.plan:{decision}:held");
+    j.payload["floor"] = priority::BUILD_BACKLOG.into();
+    j
+}
+
+/// The next page of what the quarantine of the source `dependency` holds
+/// ([`build_held_job`]), after the build key `after`.
+pub fn build_holds_job(
+    repo: RepoId,
+    dependency: registry_types::id::DecisionId,
+    after: &str,
+) -> NewJob {
+    let mut j = build_plan_job(repo, dependency);
+    j.idempotency_key = format!("build.plan:{dependency}:holds:{}", key_part(after));
+    j.payload["holds_after"] = after.into();
+    j
+}
+
 /// Plans what a repository's recorded requests want and its published
 /// sources already offer (key `build.plan:<repo_id>:requested`, with
 /// `:<package>` for one package's; else the ranking's requests of any
@@ -692,6 +783,27 @@ pub fn build_import_job(repo: RepoId, slot: &str) -> NewJob {
         repo_id: Some(repo),
         subject_digest: None,
         timeout_ms: 1_800_000,
+        pool: None,
+        not_before: None,
+    }
+}
+
+/// What a [`links_scan_job`]'s key begins with; the artifact's id follows.
+pub const LINKS_SCAN_KEY: &str = "links.scan:";
+
+/// Reads what the stored file `artifact` names (E09 story 4).
+pub fn links_scan_job(artifact: ArtifactId) -> NewJob {
+    NewJob {
+        kind: kind::LINKS_SCAN.to_owned(),
+        idempotency_key: format!("{LINKS_SCAN_KEY}{artifact}"),
+        priority: priority::HOUSEKEEPING,
+        max_attempts: spec(kind::LINKS_SCAN).map_or(3, |s| s.max_attempts),
+        dedupe: Dedupe::Rearm,
+        capabilities_required: vec![],
+        payload: serde_json::json!({ "artifact_id": artifact.to_string() }),
+        repo_id: None,
+        subject_digest: None,
+        timeout_ms: 600_000,
         pool: None,
         not_before: None,
     }

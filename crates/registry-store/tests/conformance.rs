@@ -72,7 +72,8 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     assert_eq!(
         applied.iter().map(|m| m.number).collect::<Vec<_>>(),
         [
-            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 27, 28, 29, 30, 99
+            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 27, 28, 29, 30, 31,
+            99
         ],
         "an additive newer migration is compatible"
     );
@@ -83,7 +84,8 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 30
+            binary: 31,
+            missing: None,
         })
     );
 }
@@ -107,7 +109,8 @@ async fn postgres_reopens_without_reapplying_and_refuses_a_newer_schema() {
         SqlStore::open(&target, T0).await.err(),
         Some(StoreError::SchemaTooNew {
             db: 100,
-            binary: 30
+            binary: 31,
+            missing: None,
         })
     );
 }
@@ -492,7 +495,7 @@ where
         .map(|m| m.number)
         .collect();
     assert!(applied.contains(&26), "{applied:?}");
-    assert_eq!(applied.last(), Some(&30));
+    assert_eq!(applied.last(), Some(&31));
 }
 
 #[tokio::test]
@@ -655,6 +658,219 @@ async fn postgres_upgrade_to_0028_indexes_observed_urls() {
     }
 }
 
+/// What a verdict asks for a digest: its decisions in every repository. On
+/// `s`, with the same rows as the plain question gives (`plain`: the query
+/// before, which read every decision), and with none of the others read,
+/// whatever the planner knows of the tables.
+async fn a_digests_decisions_are_looked_up(s: SqlStore) {
+    use registry_store::{Backend, LifecycleRepo};
+    use registry_types::Digest;
+    use registry_types::id::{ArtifactId, DecisionId, OrgId, RepoId};
+    use sqlx::Row;
+    let run = async |sql: String| {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(s.writer_pool())
+            .await
+            .unwrap();
+    };
+    let org = OrgId::new();
+    run(format!(
+        "INSERT INTO organisations (id, created_at, updated_at, revision, name, state)
+         VALUES ('{org}', 1, 1, 1, 'o', 'active')"
+    ))
+    .await;
+    // In every state. There is none for a deleted repository: nothing takes
+    // one out of the table, and its decisions would not let it go.
+    let mut repos = Vec::new();
+    for (name, state) in [
+        ("one", "active"),
+        ("two", "active"),
+        ("still", "read_only"),
+        ("old", "archived"),
+        ("empty", "active"),
+    ] {
+        let r = RepoId::new();
+        run(format!(
+            "INSERT INTO repositories (id, created_at, updated_at, revision, org_id, name, kind,
+                repo_type, visibility, state, config, head_seq)
+             VALUES ('{r}', 1, 1, 1, '{org}', '{name}', 'hosted', 't', 'public', '{state}',
+                '{{}}', 0)"
+        ))
+        .await;
+        repos.push(r);
+    }
+    let gone = format!("DELETE FROM repositories WHERE id = '{}'", repos[0]);
+    // Two digests, each under two names, and one with none; in every repository but the last a
+    // decision of each, in each state a decision may have, and one of an
+    // older policy revision, no longer current, beside it.
+    let digests = [1u8, 2, 3].map(|n| Digest::from_bytes([n; 32]));
+    let states = [
+        (1, "published"),
+        (2, "published"),
+        (1, "scanning"),
+        (1, "rejected"),
+        (2, "yanked"),
+        (1, "quarantined"),
+        (1, "staged"),
+    ];
+    let mut n = 0;
+    for d in &digests {
+        run(format!(
+            "INSERT INTO blobs (digest, size, created_at) VALUES ('{d}', 1, 1)"
+        ))
+        .await;
+        for name in ["a", "b"] {
+            if *d == digests[2] {
+                continue;
+            }
+            let artifact = ArtifactId::new();
+            run(format!(
+                "INSERT INTO artifacts (id, created_at, digest, repo_type, package, version,
+                    filename, media_type, size, purl, facts)
+                 VALUES ('{artifact}', 1, '{d}', 't', 'p', '1', '{name}-{n}', 'm', 1, 'u', '{{}}')"
+            ))
+            .await;
+            for r in &repos[..4] {
+                let (current, state) = states[n % states.len()];
+                for (revision, current) in [("older", 0), ("newer", current)] {
+                    run(format!(
+                        "INSERT INTO decisions (id, created_at, updated_at, revision, repo_id,
+                            artifact_id, policy_revision, current, state, flagged, package,
+                            version, filename)
+                         VALUES ('{}', 1, 1, 1, '{r}', '{artifact}', '{revision}', {current},
+                            '{state}', 0, 'p', '1', 'f{n}')",
+                        DecisionId::new()
+                    ))
+                    .await;
+                }
+                n += 1;
+            }
+        }
+    }
+    let gone = sqlx::query(sqlx::AssertSqlSafe(gone));
+    assert!(
+        gone.execute(s.writer_pool()).await.is_err(),
+        "it has decisions"
+    );
+    let asked = registry_store::sql::digest_statements(s.backend());
+    let plain = [
+        "d.current IN (1, 2)",
+        "d.current = 1 AND d.state = 'scanning'",
+    ];
+    let mut counts = Vec::new();
+    for d in digests {
+        let mut of = Vec::new();
+        for (new, which) in asked.iter().zip(plain) {
+            let ids = async |sql: String| -> Vec<String> {
+                let q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(d.to_string());
+                let rows = q.fetch_all(s.writer_pool()).await.unwrap();
+                rows.iter().map(|r| r.get("id")).collect()
+            };
+            let before = ids(format!(
+                "SELECT d.id AS id FROM decisions d JOIN artifacts a ON a.id = d.artifact_id
+                 WHERE a.digest = $1 AND {which} ORDER BY d.id"
+            ))
+            .await;
+            assert_eq!(ids(new.clone()).await, before, "{d} {which}");
+            of.push(before);
+        }
+        let api = [
+            s.current_for_digest(d).await.unwrap(),
+            s.scanning_for_digest(d).await.unwrap(),
+        ];
+        for (api, of) in api.iter().zip(&of) {
+            let ids: Vec<String> = api.iter().map(|(d, _)| d.id.to_string()).collect();
+            assert_eq!(&ids, of);
+            assert!(api.iter().all(|(_, a)| a.digest == d));
+        }
+        counts.push((of[0].len(), of[1].len()));
+    }
+    assert_eq!(counts, [(8, 1), (8, 1), (0, 0)]);
+
+    // The plans, first of the few rows there are. For these Postgres reads
+    // the table, a page or so, which costs less than an index: with that
+    // switched off it shows the index it has for them.
+    let looked_up = async |forced: bool| {
+        let mut tx = s.writer_pool().begin().await.unwrap();
+        let explain = match s.backend() {
+            Backend::Sqlite => "EXPLAIN QUERY PLAN",
+            Backend::Postgres => {
+                if forced {
+                    sqlx::query("SET LOCAL enable_seqscan = off")
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
+                }
+                "EXPLAIN"
+            }
+        };
+        for sql in &asked {
+            let sql = sql.replace("$1", &format!("'{}'", digests[0]));
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!("{explain} {sql}")));
+            let rows = rows.fetch_all(&mut *tx).await.unwrap();
+            let plan: Vec<String> = rows
+                .iter()
+                .map(|r| r.try_get(r.len() - 1).unwrap())
+                .collect();
+            // The condition the index is searched by, not its name, which
+            // a walk of the whole index would show too.
+            let by_artifact = match s.backend() {
+                Backend::Sqlite => plan
+                    .iter()
+                    .any(|l| l.contains("SEARCH d USING INDEX decisions_artifact (artifact_id=?)")),
+                Backend::Postgres => plan.windows(2).any(|l| {
+                    l[0].contains("using decisions_artifact on decisions")
+                        && l[1].trim() == "Index Cond: (artifact_id = a.id)"
+                }),
+            };
+            assert!(by_artifact, "{plan:#?}");
+            let reads_all =
+                |l: &String| l.contains("Seq Scan on decisions") || l.contains("SCAN d");
+            assert!(!plan.iter().any(reads_all), "{plan:#?}");
+        }
+    };
+    looked_up(true).await;
+    // Many more, with nothing forced: before the planner has statistics of
+    // them (Postgres then guesses thousands of artifacts of one digest) and
+    // with them.
+    for sql in [
+        "INSERT INTO artifacts (id, created_at, digest, repo_type, package, version, filename,
+            media_type, size, purl, facts)
+         WITH RECURSIVE g(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM g WHERE n < 5000)
+         SELECT 'x' || n, 1, (SELECT MAX(digest) FROM blobs), 't', 'q', '1', 'x' || n, 'm', 1,
+            'u', '{}' FROM g",
+        "INSERT INTO decisions (id, created_at, updated_at, revision, repo_id, artifact_id,
+            policy_revision, current, state, flagged, package, version, filename)
+         SELECT 'd' || id, 1, 1, 1, (SELECT MIN(id) FROM repositories), id, 'b', 1, 'scanning',
+            0, package, version, filename FROM artifacts WHERE package = 'q'",
+    ] {
+        run(sql.to_owned()).await;
+    }
+    looked_up(false).await;
+    run("ANALYZE".to_owned()).await;
+    looked_up(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_a_digests_decisions_are_looked_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = StoreTarget::Sqlite {
+        path: dir.path().join("registry.db"),
+        readers: 2,
+    };
+    a_digests_decisions_are_looked_up(SqlStore::open(&target, T0).await.unwrap()).await;
+}
+
+#[tokio::test]
+async fn postgres_a_digests_decisions_are_looked_up() {
+    let Some(base) = postgres_url() else {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
+        return;
+    };
+    let (url, _schema) = fresh_schema(&base).await;
+    a_digests_decisions_are_looked_up(open_postgres(url).await).await;
+}
+
 /// E06 story 6.7: migration 0029 is additive: the decisions of a store at
 /// 0026 stay as they are, current and superseded by none. `s` is at the
 /// newest schema: 0029's column is dropped and its row removed, then
@@ -733,6 +949,147 @@ async fn postgres_upgrade_to_0029_keeps_the_decisions() {
     let (url, _schema) = fresh_schema(&base).await;
     let s = open_postgres(url.clone()).await;
     superseded_binaries_are_added(s, || open_postgres(url)).await;
+}
+
+/// E09 story 4: migration 0031 is additive: a store at 0030 holding a file
+/// gains the link tables, and the file is known as not read yet, never as
+/// naming nothing. `s` is at the newest schema: the tables are dropped and the row
+/// removed, then `reopen` applies it again.
+async fn stored_files_are_unread<F, Fut>(s: SqlStore, reopen: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = SqlStore>,
+{
+    use registry_store::{
+        Artifact, Blob, Decision, LifecycleRepo, LinkAnswer, LinkCoverage, LinkRepo, OrgRepo,
+        Organisation, Outbox, Repository, RepositoryRepo, StageWrite, Unknown,
+    };
+    use registry_types::id::{ArtifactId, DecisionId, OrgId, RepoId};
+    use registry_types::{DecisionState, Digest, OrgState, RepoKind, RepoState, Visibility};
+    let org = Organisation {
+        id: OrgId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        name: "acme".to_owned(),
+        display_name: None,
+        state: OrgState::Active,
+    };
+    s.insert_org(&org, Outbox::new(), T0).await.unwrap();
+    let repo = Repository {
+        id: RepoId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        org_id: org.id,
+        name: "jl".to_owned(),
+        kind: RepoKind::Hosted,
+        repo_type: "julia".to_owned(),
+        visibility: Visibility::Public,
+        state: RepoState::Active,
+        config: serde_json::json!({}),
+        head_seq: 0,
+        observed_from: None,
+    };
+    s.insert_repository(&repo, Outbox::new(), T0).await.unwrap();
+    let digest = Digest::from_bytes([7; 32]);
+    let artifact = Artifact {
+        id: ArtifactId::new(),
+        created_at: T0,
+        digest,
+        repo_type: "julia".to_owned(),
+        package: "A".to_owned(),
+        version: "1.0.0".to_owned(),
+        filename: "A-1.0.0.tar.gz".to_owned(),
+        media_type: "t".to_owned(),
+        size: 1,
+        purl: "pkg:julia/A@1.0.0".to_owned(),
+        facts: serde_json::json!({}),
+        script_digest: None,
+    };
+    let id = artifact.id;
+    let write = StageWrite {
+        blob: Blob {
+            digest,
+            size: 1,
+            created_at: T0,
+        },
+        decision: Decision {
+            id: DecisionId::new(),
+            created_at: T0,
+            updated_at: T0,
+            revision: 1,
+            repo_id: repo.id,
+            artifact_id: id,
+            policy_revision: "p".to_owned(),
+            current: true,
+            state: DecisionState::Staged,
+            reason: None,
+            flagged: false,
+            package: artifact.package.clone(),
+            version: artifact.version.clone(),
+            filename: artifact.filename.clone(),
+            not_before: None,
+            publish_basis: None,
+            published_required: None,
+            derived_from: None,
+            superseded_by: None,
+        },
+        artifact,
+        hold: None,
+    };
+    s.stage(&write, Outbox::new(), T0).await.unwrap();
+    for sql in [
+        "DROP TABLE file_links",
+        "DROP TABLE file_link_scans",
+        "DROP INDEX decisions_artifact",
+        "DELETE FROM schema_migrations WHERE number = 31",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(s.writer_pool())
+            .await
+            .unwrap();
+    }
+    s.close().await;
+    drop(s);
+    let s = reopen().await;
+    assert_eq!(
+        s.file_links(id, 1).await.unwrap(),
+        LinkAnswer::Unknown {
+            known: Vec::new(),
+            why: Unknown::Unread
+        }
+    );
+    assert_eq!(s.unread_files("julia", 1, T0, 10).await.unwrap(), [id]);
+    assert_eq!(
+        s.link_coverage("julia", 1, Some(repo.id)).await.unwrap(),
+        LinkCoverage {
+            unread: 1,
+            ..LinkCoverage::default()
+        }
+    );
+}
+
+#[tokio::test]
+async fn sqlite_upgrade_to_0031_finds_the_stored_files_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = StoreTarget::Sqlite {
+        path: dir.path().join("registry.db"),
+        readers: 2,
+    };
+    let s = SqlStore::open(&target, T0).await.unwrap();
+    stored_files_are_unread(s, || async { SqlStore::open(&target, T0).await.unwrap() }).await;
+}
+
+#[tokio::test]
+async fn postgres_upgrade_to_0031_finds_the_stored_files_unread() {
+    let Some(base) = postgres_url() else {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
+        return;
+    };
+    let (url, _schema) = fresh_schema(&base).await;
+    let s = open_postgres(url.clone()).await;
+    stored_files_are_unread(s, || open_postgres(url)).await;
 }
 
 fn postgres_url() -> Option<String> {

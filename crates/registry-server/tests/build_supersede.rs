@@ -2,8 +2,8 @@
 //! for derived binaries only): a rebuild takes a built binary's file name
 //! over, on SQLite and Postgres (`REGISTRY_TEST_POSTGRES_URL`), through HTTP.
 //!
-//! Nothing in production does it yet (the planner is the story's second
-//! pull request), so the tests hand the rebuild over themselves.
+//! The planner does it (`build_rebuild.rs`); the tests here hand the rebuild
+//! over themselves, at the time they choose.
 //!
 //! - The high-risk check: a dated view serves the old bytes by the old
 //!   binary's own decision and hold, never by those of the binary that
@@ -350,12 +350,21 @@ async fn a_dated_view_gates_the_old_bytes_by_their_own_hold() {
         moved(&reg, &depa, "clear", "published").await;
         serves(&reg, &day1, &first).await;
         serves(&reg, &live, &second).await;
-        moved(&reg, &depb, "quarantine", "quarantined").await;
+        // Nobody plans meanwhile: the planner would bring the old one back,
+        // which nothing holds now.
+        sched::stand_down(&reg).await;
+        let r = reg.transition(&depb, "quarantine").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
         held_for(&reg, &live, None, dep_b).await;
         serves(&reg, &day1, &first).await;
         serves(&reg, &through1, &first).await;
         assert!(previous_build_serves(&reg, old.id).await);
-        moved(&reg, &depb, "clear", "published").await;
+        let r = reg.transition(&depb, "clear").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        sched::resume(&reg).await;
+        sched::quiet(&reg).await;
+        reg.settle().await;
+        serves(&reg, &live, &second).await;
         // Both follow their source.
         moved(&reg, &source, "quarantine", "quarantined").await;
         for path in [&live, &day1] {
@@ -900,6 +909,70 @@ async fn the_sweep_finds_a_superseded_binary() {
         *reg.state().judged_derived.lock().unwrap() = (None, 0);
         reg.wait_state(&id, "quarantined").await;
         serves(&reg, &live, &second).await;
+        reg.stop().await;
+    }
+}
+
+/// Ruling F788: a dated read of superseded bytes asks the policy's script
+/// once for what is known of them, not at every read, and again once a verdict
+/// comes. One that allows is asked again after five minutes at the latest, as
+/// a script may read the clock; one that refuses goes on refusing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dated_read_keeps_its_answer_for_a_while() {
+    use common::supersede::{Told, asks_a_script};
+    use registry_lifecycle::policy::ScriptAnswer;
+    use registry_types::time::Clock;
+    use std::sync::atomic::Ordering;
+    for b in backends() {
+        let (reg, clock) =
+            sched::start(b, &["4.5"], POLICY, "", Some(midnight() + 20 * HOUR)).await;
+        sched::hosted(&reg, "cran").await;
+        sched::publish(&reg, "cran", "appr", "1.0", "").await;
+        sched::quiet(&reg).await;
+        build_all(&reg).await;
+        let first = reg.get(&binary_path("cran", "4.5", "appr", "1.0")).await;
+        let first = first.body;
+        let then = reg.last_seq().await;
+        unswept(&reg);
+        let old = holder(&reg, "cran", "appr", &file("appr")).await;
+        let src = holder(&reg, "cran", "appr", "appr_1.0.tar.gz").await;
+        let src = digest_of(&reg, &src).await;
+        let second = rebuilt(&reg, "appr", "4.5.2", src, &[]).await;
+        supersede(&reg, "cran", &old, &second, SupersedeCause::Image)
+            .await
+            .unwrap();
+        unnoticed(&reg, &first, "clean", json!([])).await;
+        asks_a_script(&reg, "cran").await;
+        let told = Told::that(Ok(ScriptAnswer::Allow));
+        let blobs = BlobStore::local(&reg.blob_dir()).unwrap();
+        let scanners = reg.state().lifecycle().scanners().to_vec();
+        let lc = Lifecycle::new(reg.state().store.clone(), blobs, scanners, clock.clone())
+            .decide_runner(told.clone());
+        let repo = repository(&reg, "cran").await;
+        let name = file("appr");
+        // Whether it is served, and how often the script was asked for it.
+        let read = async || {
+            let got = lc.resolve_download_at(&repo, ("appr", "1.0", &name), then, None);
+            (got.await.is_ok(), told.asked.swap(0, Ordering::SeqCst))
+        };
+        assert_eq!(read().await, (true, 1), "{b:?}");
+        for _ in 0..3 {
+            assert_eq!(read().await, (true, 0), "{b:?}");
+        }
+        unnoticed(&reg, &first, "clean", json!([])).await;
+        assert_eq!(read().await, (true, 1), "{b:?}: another verdict");
+        assert_eq!(read().await, (true, 0), "{b:?}");
+
+        // The script would refuse it from now on.
+        *told.answer.lock().unwrap() = Ok(ScriptAnswer::Deny);
+        clock.set(clock.now() + 300_000);
+        assert_eq!(read().await, (false, 1), "{b:?}: five minutes at most");
+        *told.answer.lock().unwrap() = Ok(ScriptAnswer::Allow);
+        clock.set(clock.now() + HOUR);
+        assert_eq!(read().await, (false, 0), "{b:?}: decided");
+        unnoticed(&reg, &first, "clean", json!([])).await;
+        assert_eq!(read().await, (true, 1), "{b:?}");
+        drop(lc);
         reg.stop().await;
     }
 }
