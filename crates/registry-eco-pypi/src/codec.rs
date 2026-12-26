@@ -145,6 +145,11 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     Some(unescape(v))
 }
 
+/// How many links an HTML page has at most.
+fn links(html: &str) -> usize {
+    html.matches("<a").count() + html.matches("<A").count()
+}
+
 /// `(tag, text)` of every `<a …>text</a>` in an HTML page. A plain scan:
 /// enough for the anchors PEP 503 requires, never a general HTML parser.
 fn anchors(html: &str) -> Vec<(String, String)> {
@@ -207,8 +212,7 @@ impl UpstreamCodec for PypiCodec {
                 })
                 .collect()
         } else {
-            let links = text.matches("<a").count() + text.matches("<A").count();
-            if !weight::html_fits(text, links) {
+            if !weight::html_fits(text, links(text)) {
                 return Err(TypeError::new(
                     "pypi.bad_upstream",
                     "the page has too many links for its size (`[limits] max_parsed_doc`)",
@@ -246,6 +250,18 @@ impl UpstreamCodec for PypiCodec {
         });
         out.dedup_by(|a, b| a.filename == b.filename);
         Ok(out)
+    }
+
+    /// The members named `filename`, or the links: an HTML page is little
+    /// but links.
+    fn count_files(&self, body: &[u8]) -> usize {
+        let text = String::from_utf8_lossy(body);
+        let start = text.trim_start_matches('\u{feff}').trim_start();
+        if start.starts_with('{') {
+            text.matches("\"filename\"").count()
+        } else {
+            links(&text)
+        }
     }
 
     fn max_doc(&self) -> Option<u64> {
@@ -303,6 +319,18 @@ mod tests {
             urls,
             ["https://f/acme-1.0.tar.gz", "https://f/acme-2.0.tar.gz"]
         );
+    }
+
+    #[test]
+    fn files_are_counted_without_parsing_the_page() {
+        let json = br#" {"files":[{"filename":"a-1.0.tar.gz","url":"\"filename\""},{"url":"filename","filename" : "b"}]}"#;
+        assert_eq!(PypiCodec.count_files(json), 2);
+        let mut bom = "\u{feff}".as_bytes().to_vec();
+        bom.extend_from_slice(json);
+        assert_eq!(PypiCodec.count_files(&bom), 2);
+        let html = b"<html><a href=a-1.0.tar.gz>a</a><A href=b>\"filename\"</A></html>";
+        assert_eq!(PypiCodec.count_files(html), 2);
+        assert_eq!(PypiCodec.count_files(b"\xff{"), 0);
     }
 
     /// F4, F20, F28: what a page says of a file besides its digest.

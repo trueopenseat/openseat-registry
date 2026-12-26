@@ -82,6 +82,7 @@ where
     upstream::upstream_meta_parts_and_sources(&open().await).await;
     upstream::imports_and_binary_demand(&open().await).await;
     upstream_bulk::an_added_observation_removes_nothing(&open().await).await;
+    upstream_bulk::files_no_longer_listed_are_gone(&open().await).await;
     upstream_bulk::bulk_observations_equal_single_ones(&open().await).await;
     upstream_bulk::bulk_observations_leave_known_packages_alone(&open().await).await;
     upstream_bulk::bulk_observations_queue_jobs_as_any_change(&open().await).await;

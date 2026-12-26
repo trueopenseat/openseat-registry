@@ -418,10 +418,14 @@ impl<S: Store + Send + Sync> Repos<S> {
         package: &str,
     ) -> Result<()> {
         let mut refreshed = false;
-        let (_, winner) = self
-            .virtual_live_files(repo, package, Upstream::Refresh, &mut refreshed)
+        let winner = self
+            .virtual_winner(repo, package, Upstream::Refresh, &mut refreshed)
             .await?;
-        if let Some(w) = winner.filter(|w| w.kind == RepoKind::Proxy) {
+        let since = match &winner {
+            Some(w) => self.store.upstream_checked_at(w.repo.id, package).await?,
+            None => None,
+        };
+        if let Some(w) = winner.map(|w| w.repo).filter(|w| w.kind == RepoKind::Proxy) {
             // As on the proxy's own path: asking for a package's index
             // pre-scans its newest version (AD-38).
             let repos = self.clone();
@@ -433,7 +437,9 @@ impl<S: Store + Send + Sync> Repos<S> {
             });
         }
         if refreshed && t.script_digest().is_none() {
-            self.render_docs(repo, Some(package)).await?;
+            // One render for all who waited for that read.
+            self.render_package_shared(repo, package, &format!("{since:?}"))
+                .await?;
         }
         Ok(())
     }
@@ -1159,9 +1165,9 @@ impl<S: Store + Send + Sync> Repos<S> {
         if m.repo.kind == RepoKind::Proxy {
             return Ok(match upstream {
                 Upstream::Refresh => {
-                    let (files, fresh) = self.observed(&m.repo, package).await?;
+                    let (known, fresh) = self.observed(&m.repo, package).await?;
                     *refreshed |= fresh;
-                    !files.is_empty()
+                    known
                 }
                 // Not the files: what an index says of hundreds of versions
                 // takes milliseconds to read.
@@ -1169,6 +1175,26 @@ impl<S: Store + Send + Sync> Repos<S> {
             });
         }
         Ok(false)
+    }
+
+    /// The member a live virtual takes `package` from.
+    async fn virtual_winner(
+        &self,
+        repo: &Repository,
+        package: &str,
+        upstream: Upstream,
+        refreshed: &mut bool,
+    ) -> Result<Option<Member>> {
+        if !RepoSettings::parse(repo.kind, &repo.config)?.allows(package) {
+            return Ok(None);
+        }
+        for m in self.members(repo).await? {
+            // As for downloads: an undecidable member ends the search.
+            if self.live_holds(&m, package, upstream, refreshed).await? {
+                return Ok(Some(m));
+            }
+        }
+        Ok(None)
     }
 
     /// A live virtual package: the winning member's files as its own
@@ -1180,24 +1206,19 @@ impl<S: Store + Send + Sync> Repos<S> {
         upstream: Upstream,
         refreshed: &mut bool,
     ) -> Result<(Vec<MemberFileView>, Option<Repository>)> {
-        let v = RepoSettings::parse(repo.kind, &repo.config)?;
-        if !v.allows(package) {
+        let winner = self
+            .virtual_winner(repo, package, upstream, refreshed)
+            .await?;
+        let Some(m) = winner else {
             return Ok((Vec::new(), None));
-        }
-        for m in self.members(repo).await? {
-            // As for downloads: an undecidable member ends the search.
-            if self.live_holds(&m, package, upstream, refreshed).await? {
-                let files = if m.repo.kind == RepoKind::Proxy
-                    && m.settings.index_mode == IndexMode::Upstream
-                {
-                    self.upstream_views(&m.repo, package).await?
-                } else {
-                    self.member_views(&m.repo, package).await?
-                };
-                return Ok((files, Some(m.repo)));
-            }
-        }
-        Ok((Vec::new(), None))
+        };
+        let files =
+            if m.repo.kind == RepoKind::Proxy && m.settings.index_mode == IndexMode::Upstream {
+                self.upstream_views(&m.repo, package).await?
+            } else {
+                self.member_views(&m.repo, package).await?
+            };
+        Ok((files, Some(m.repo)))
     }
 
     /// A member's packages now, as its own root lists them, with open file

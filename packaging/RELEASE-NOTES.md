@@ -31,6 +31,9 @@
   that holds far more than its size suggests is refused before it is parsed, and so is a tarball
   with a sparse member or a name of more than 256 KiB. See README.md,
   "Limits: package documents".
+- **`limits.max_upstream_files` (new, default 200,000) bounds how many files
+  a proxied package may have upstream**, for every repository type. See
+  README.md, "Limits: package documents".
 - **`npm audit` reports versions without an OSV verdict.** The bulk
   advisory API answers every audited version the registry has no OSV
   verdict for (not scanned, scanned only by another adapter, an unfetched

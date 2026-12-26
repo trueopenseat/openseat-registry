@@ -14,6 +14,7 @@ pub mod mcp;
 mod phases;
 pub mod proxy;
 pub mod publish;
+mod room;
 pub mod sbom;
 pub mod search;
 pub mod settings;
@@ -317,6 +318,11 @@ pub struct Repos<S> {
     refreshes: proxy::Refreshes,
     /// Root pre-scan rounds (story 5.1 review F28).
     root_prescans: proxy::RootPrescans,
+    prescans: proxy::Prescans,
+    /// Room for the packages of very many files.
+    room: room::Room,
+    /// How many observed files renders and pre-scans have loaded.
+    observations_read: Arc<std::sync::atomic::AtomicU64>,
     signer: Option<Signer>,
     /// Wakes this process's job workers after an enqueue.
     notify_jobs: Arc<dyn Fn() + Send + Sync>,
@@ -443,6 +449,9 @@ impl<S: Store + Send + Sync> Repos<S> {
             upstream,
             refreshes: proxy::Refreshes::default(),
             root_prescans: proxy::RootPrescans::default(),
+            prescans: proxy::Prescans::default(),
+            room: room::Room::default(),
+            observations_read: Arc::default(),
             signer: None,
             notify_jobs: Arc::new(|| {}),
             view_renders: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -2059,6 +2068,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         package: Option<&str>,
         phases: &mut phases::Phases,
     ) -> Result<()> {
+        let room = match package {
+            Some(pkg) => self.room_for(repo, pkg).await?,
+            None => None,
+        };
         // Its place first: everything read after it is at least as new. The
         // repository too, whose settings say what it lists: the caller's
         // copy can be from before a change (a read that waited for a sync).
@@ -2068,7 +2081,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         // A virtual's: the members it is read without a first sync of.
         let mut without = None;
         let (mut docs, derived) = match package {
-            Some(pkg) => return self.render_package_docs(repo, &t, &ctx, pkg, render).await,
+            Some(pkg) => {
+                return self
+                    .render_package_docs(repo, &t, &ctx, pkg, render, room)
+                    .await;
+            }
             None => {
                 if repo.kind == RepoKind::Virtual {
                     without = self.unsynced_note(repo).await?;
@@ -2262,7 +2279,9 @@ impl<S: Store + Send + Sync> Repos<S> {
             running.spawn(async move {
                 let _permit = permit;
                 let (repo, t, ctx) = &*shared;
-                let done = this.render_package_docs(repo, t, ctx, &pkg, render).await;
+                let done = this
+                    .render_package_docs(repo, t, ctx, &pkg, render, None)
+                    .await;
                 (pkg, done)
             });
         }
@@ -2451,8 +2470,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 let t = self.repo_type(repo)?;
                 if t.keeps_upstream_meta() {
                     let now: BTreeMap<(String, String), registry_store::UpstreamFile> = self
-                        .store
-                        .upstream_files(repo.id, pkg)
+                        .package_observations(repo.id, pkg)
                         .await?
                         .into_iter()
                         .map(|u| ((u.version.clone(), u.filename.clone()), u))
@@ -2512,6 +2530,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         ctx: &RenderCtx,
         pkg: &str,
         render: Render,
+        room: room::Held,
     ) -> Result<()> {
         let files = self.package_files(repo, pkg).await?;
         let part_variant = format!("part:{pkg}");
@@ -2560,7 +2579,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         let (call_ctx, call_pkg) = (ctx.clone(), pkg.to_owned());
         // A type that panics on a package fails that package: not the root
         // that renders others beside it, nor the worker of its render job.
+        // The files keep their room, also when nobody waits for the render.
+        let held = room.clone();
         let run = move |t: &dyn RepoType| {
+            let _held = held;
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 t.render_package(&call_ctx, &call_pkg, &files)
             }))
@@ -2668,6 +2690,14 @@ impl<S: Store + Send + Sync> Repos<S> {
                 created_at: now,
             },
         ))
+    }
+
+    /// How many observed upstream files renders and pre-scans have loaded: a
+    /// project can have tens of thousands, so a read of a page that is
+    /// fresh loads none.
+    pub fn observations_read(&self) -> u64 {
+        self.observations_read
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// How many aggregate parts root renders read from the blob store,
@@ -3281,7 +3311,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
         }
         let t = self.repo_type(repo)?;
-        for u in self.store.upstream_files(repo.id, pkg).await? {
+        for u in self.package_observations(repo.id, pkg).await? {
             let key = (u.version.clone(), u.filename.clone());
             if let Some(member) = out.get_mut(&key) {
                 // A fetched file keeps what the upstream says of it now

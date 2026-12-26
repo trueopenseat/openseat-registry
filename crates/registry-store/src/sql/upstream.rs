@@ -9,7 +9,7 @@ use registry_types::id::{RepoId, RowId};
 use registry_types::time::utc_date;
 use sqlx::any::AnyRow;
 use sqlx::{Any, Transaction};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Instant;
 
 const UPSTREAM_COLS: &str = "id, repo_id, package, version, filename, url, upstream_sha256, \
@@ -107,6 +107,23 @@ fn named(n: usize) -> String {
     names.join(", ")
 }
 
+/// The version and name of each file.
+fn names_of(files: &[ObservedFile]) -> HashSet<(&str, &str)> {
+    files
+        .iter()
+        .map(|f| (f.version.as_str(), f.filename.as_str()))
+        .collect()
+}
+
+/// The ids of the `known` files (id, version, filename) not in `listed`.
+fn not_among(known: Vec<[String; 3]>, listed: &HashSet<(&str, &str)>) -> Vec<String> {
+    known
+        .into_iter()
+        .filter(|[_, version, filename]| !listed.contains(&(version.as_str(), filename.as_str())))
+        .map(|[id, _, _]| id)
+        .collect()
+}
+
 fn upstream_from(r: &AnyRow) -> StoreResult<UpstreamFile> {
     Ok(UpstreamFile {
         id: parsed(r, "id")?,
@@ -171,15 +188,12 @@ impl SqlStore {
     ) -> StoreResult<bool> {
         // Laid out first: from here to the commit every other writer waits,
         // and a package can have tens of thousands of files.
-        let listed: std::collections::HashSet<(&str, &str)> = files
-            .iter()
-            .map(|f| (f.version.as_str(), f.filename.as_str()))
-            .collect();
+        let listed = names_of(files);
         let rows = new_file_rows(repo, std::iter::once((package, files)), now);
         let rows = Rows::of(self, rows);
         let mut tx = self.begin_write().await?;
         let known = sqlx::query(
-            "SELECT version, filename FROM upstream_files WHERE repo_id = $1 AND package = $2",
+            "SELECT id, version, filename FROM upstream_files WHERE repo_id = $1 AND package = $2",
         )
         .bind(repo.to_string())
         .bind(package.to_owned())
@@ -189,23 +203,24 @@ impl SqlStore {
         let kept = what == Observation::Added;
         let found = !files.is_empty() || (kept && !known.is_empty());
         // Files the upstream no longer lists are gone (yanked, deleted).
-        for row in known.iter().filter(|_| !kept) {
-            let (version, filename): (String, String) =
-                (get(row, "version")?, get(row, "filename")?);
-            if listed.contains(&(version.as_str(), filename.as_str())) {
-                continue;
+        let gone = if kept {
+            Vec::new()
+        } else {
+            let row = |r| Ok([get(r, "id")?, get(r, "version")?, get(r, "filename")?]);
+            let known: StoreResult<Vec<[String; 3]>> = known.iter().map(row).collect();
+            not_among(known?, &listed)
+        };
+        for some in gone.chunks(NAMED) {
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM upstream_files WHERE repo_id = $1 AND id IN ({})",
+                named(some.len())
+            )))
+            .persistent(false)
+            .bind(repo.to_string());
+            for id in some {
+                q = q.bind(id.clone());
             }
-            sqlx::query(
-                "DELETE FROM upstream_files
-                 WHERE repo_id = $1 AND package = $2 AND version = $3 AND filename = $4",
-            )
-            .bind(repo.to_string())
-            .bind(package.to_owned())
-            .bind(version)
-            .bind(filename)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_error)?;
+            q.execute(&mut *tx).await.map_err(map_error)?;
         }
         if what != Observation::Listed {
             sqlx::query(
@@ -539,6 +554,19 @@ impl UpstreamRepo for SqlStore {
             .collect()
     }
 
+    async fn upstream_weight(&self, repo: RepoId, package: &str) -> StoreResult<u64> {
+        let row = sqlx::query(
+            "SELECT CAST(COUNT(*) * 1024 + COALESCE(SUM(OCTET_LENGTH(meta)), 0) AS BIGINT) AS weight
+             FROM upstream_files WHERE repo_id = $1 AND package = $2",
+        )
+        .bind(repo.to_string())
+        .bind(package.to_owned())
+        .fetch_one(&self.readers)
+        .await
+        .map_err(map_error)?;
+        Ok(get::<i64>(&row, "weight")?.unsigned_abs())
+    }
+
     async fn upstream_packages(
         &self,
         repo: RepoId,
@@ -556,5 +584,37 @@ impl UpstreamRepo for SqlStore {
         .await
         .map_err(map_error)?;
         rows.iter().map(|r| get(r, "package")).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A package can have tens of thousands of files, and every other
+    /// writer waits for this: with each compared with every other, these
+    /// are 90 billion comparisons, minutes of work. It takes well below a
+    /// second.
+    #[test]
+    fn files_that_are_gone_are_looked_up_not_searched_for() {
+        const FILES: usize = 300_000;
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let file = |i: usize| ObservedFile {
+                version: "1".to_owned(),
+                filename: format!("{i:0>9}"),
+                url: String::new(),
+                upstream_sha256: None,
+                meta: serde_json::Value::Null,
+                announced: UpstreamMeta::default(),
+            };
+            // The first is gone, the last is new.
+            let files: Vec<ObservedFile> = (1..=FILES).map(file).collect();
+            let known = (0..FILES).map(|i| [i.to_string(), "1".to_owned(), format!("{i:0>9}")]);
+            let gone = not_among(known.collect(), &names_of(&files));
+            let _ = done.send(gone);
+        });
+        let gone = wait.recv_timeout(std::time::Duration::from_secs(60));
+        assert_eq!(gone.expect("within a minute"), ["0"]);
     }
 }

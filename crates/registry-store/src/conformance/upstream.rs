@@ -431,6 +431,9 @@ pub async fn upstream_meta_parts_and_sources<S: Store>(s: &S) {
             ("praise".to_owned(), 1024 + text)
         ]
     );
+    for (package, weight) in [("Rcpp", 1024), ("praise", 1024 + text), ("absent", 0)] {
+        assert_eq!(s.upstream_weight(r.id, package).await.unwrap(), weight);
+    }
 
     let doc = |key: &str, variant: &str, d: Digest| IndexDoc {
         id: RowId::new(),

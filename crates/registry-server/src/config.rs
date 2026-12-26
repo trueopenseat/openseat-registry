@@ -924,6 +924,11 @@ pub struct LimitsCfg {
     /// listings (24 times).
     /// One that would take more is refused before it is parsed.
     pub max_parsed_doc: Size,
+    /// The most files a proxied package may have upstream, for every
+    /// repository type: each takes about 10 KB while the package's page is
+    /// read and rendered. One of more is refused; a proxy that knows the
+    /// package from before goes on with what it knows.
+    pub max_upstream_files: u32,
     /// Story 8.3 code review F183: npm's bulk advisory request (`npm
     /// audit`): the largest body read as sent; more is `413
     /// request.too_large`.
@@ -949,6 +954,7 @@ impl Default for LimitsCfg {
             max_concurrent_uploads: 4,
             max_package_doc: Size(registry_repo::DEFAULT_MAX_PACKAGE_DOC),
             max_parsed_doc: Size(registry_repo::weight::DEFAULT_ALWAYS),
+            max_upstream_files: registry_repo::proxy::DEFAULT_MAX_FILES as u32,
             max_audit_body: Size(registry_repo::advisories::DEFAULT_MAX_BODY as u64),
             max_audit_decoded: Size(registry_repo::advisories::DEFAULT_MAX_DECODED as u64),
             max_audit_versions: registry_repo::advisories::DEFAULT_MAX_VERSIONS as u32,
@@ -1611,6 +1617,9 @@ impl Config {
         if self.limits.max_parsed_doc.0 == 0 {
             return Err(invalid("limits.max_parsed_doc", "must be larger than 0B"));
         }
+        if self.limits.max_upstream_files == 0 {
+            return Err(invalid("limits.max_upstream_files", "at least 1"));
+        }
         if self.limits.max_package_doc.0 == 0 {
             return Err(invalid("limits.max_package_doc", "must be larger than 0B"));
         }
@@ -2046,6 +2055,7 @@ mod tests {
         assert_eq!(c.proxy.max_index, Size(2 << 30));
         assert_eq!(c.limits.max_package_doc, Size(64 << 20));
         assert_eq!(c.limits.max_parsed_doc, Size(64 << 20));
+        assert_eq!(c.limits.max_upstream_files, 200_000);
         assert_eq!(c.limits.max_concurrent_uploads, 4);
         // Story 8.3 code review F183: the audit limits as 8.3 shipped them.
         assert_eq!(c.limits.max_audit_body, Size(4 << 20));
@@ -2311,6 +2321,10 @@ mod tests {
         assert_eq!(
             refused_key("[proxy]\nmax_index = \"0B\"\n"),
             "proxy.max_index"
+        );
+        assert_eq!(
+            refused_key("[limits]\nmax_upstream_files = 0\n"),
+            "limits.max_upstream_files"
         );
         assert_eq!(
             refused_key("[limits]\nmax_upload = \"0B\"\n"),
