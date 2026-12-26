@@ -1407,11 +1407,11 @@ async fn a_passes_backlog_waits_for_new_work_and_the_budget() {
 
 /// Ruling F483: the plan of one source with a large closure is written in
 /// several commits, each of whole targets, since every other write waits
-/// for one; its last goes with the end of its job.
+/// for one; its last goes with the end of its job. Cut short between two of
+/// them, it leaves nothing half planned, and the job's next run ends it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_large_closure_is_planned_in_parts() {
     use registry_build::SCOPE_RUN_BUILDS;
-    use registry_types::event::priority;
     for b in backends() {
         let none = "\n[build]\ntimeout = \"20m\"\n";
         let all: Vec<(&str, &str)> = SUPPORTED.iter().map(|t| (*t, "")).collect();
@@ -1426,33 +1426,72 @@ async fn a_large_closure_is_planned_in_parts() {
         // The pass queues them all as backlog, 31 on each target.
         let reg = reg.restart(&text.replace(none, &matrix("", &all))).await;
         pass_done(&reg, 8, 6).await;
-        // The source's own plan wants them in its band: what it wrote is
-        // told by that, while its last part is not written yet.
+        // As if none was: the source's own plan asks for them all.
         let store = &reg.state().store;
+        for table in ["build_waits", "build_subjects", "jobs WHERE kind = 'build'"] {
+            let sql = format!("DELETE FROM {table}");
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(store.writer_pool())
+                .await
+                .unwrap();
+        }
         let d = registry_store::LifecycleRepo::decision(store, wide.parse().unwrap());
         let d = d.await.unwrap().unwrap();
+        let plan = registry_store::kinds::build_plan_job(d.repo_id, d.id);
         let mut job = store
             .job_by_key("build.scope", "build.scope")
             .await
             .unwrap()
             .unwrap();
-        job.payload = registry_store::kinds::build_plan_job(d.repo_id, d.id).payload;
-        let last = reg.state().builds.plan(&job).await.unwrap();
-        let mut written: BTreeMap<String, usize> = BTreeMap::new();
-        for j in reg.jobs("build").await {
-            if j["priority"] == priority::BUILD {
+        job.payload = plan.payload.clone();
+        // The builds of each target, whole: the leaves may be leased, the
+        // wide one waits on every one of them.
+        let planned = async || {
+            let mut on: BTreeMap<String, usize> = BTreeMap::new();
+            for j in reg.jobs("build").await {
+                assert_eq!(
+                    (&j["state"], &j["priority"]),
+                    (&json!("queued"), &json!(60))
+                );
                 let target = j["payload"]["target"].as_str().unwrap();
-                *written.entry(target.to_owned()).or_default() += 1;
+                *on.entry(target.to_owned()).or_default() += 1;
             }
-        }
-        assert!(written.values().all(|n| *n == 31), "{written:?}");
-        let n = 31 * written.len();
+            let waits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM build_waits")
+                .fetch_one(store.writer_pool())
+                .await
+                .unwrap();
+            assert!(on.values().all(|n| *n == 31), "{on:?}");
+            assert_eq!(usize::try_from(waits).unwrap(), 30 * on.len());
+            on.len()
+        };
+        // Its run ends before its last commit (a crash, a lost lease): what
+        // it wrote are whole targets, up to the bound and one more closure.
+        let last = reg.state().builds.plan(&job).await.unwrap();
+        let written = planned().await;
+        let n = 31 * written;
         assert!(
             (SCOPE_RUN_BUILDS..SCOPE_RUN_BUILDS + 31).contains(&n),
             "{n}"
         );
         let rest = last.jobs.iter().filter(|j| j.kind == "build").count();
         assert_eq!(n + rest, 31 * 8, "every target");
+        // The job runs again and plans the rest, and a run that comes late,
+        // its lease lost, changes nothing.
+        let mut again = registry_store::Outbox::new();
+        again.job(plan);
+        store
+            .write_outbox(again, registry_types::time::now_ms())
+            .await
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while reg.jobs("build").await.len() < 31 * 8 {
+            assert!(std::time::Instant::now() < until, "not planned again");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        quiet(&reg).await;
+        assert_eq!(planned().await, 8);
+        reg.state().builds.plan(&job).await.unwrap();
+        assert_eq!(planned().await, 8);
     }
 }
 
