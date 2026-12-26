@@ -186,11 +186,14 @@ pub(super) const HOLDERS: &str = "SELECT DISTINCT bd.digest FROM build_deps bd
              WHERE bd.cache_key = $2 ORDER BY bd.digest";
 
 /// The dependencies of the build key `$1` that `$2` does not publish.
+/// `CROSS JOIN` has SQLite go from the digest to its decisions: without
+/// statistics (the server never gathers them) it read every published decision
+/// of the repository for each dependency.
 pub(super) const MISSING: &str = "SELECT bd.digest FROM build_deps bd
      WHERE bd.cache_key = $1 AND NOT EXISTS (
-        SELECT 1 FROM artifacts a JOIN decisions d ON d.artifact_id = a.id
-            AND d.repo_id = $2 AND d.current = 1 AND d.state = 'published'
-         WHERE a.digest = bd.digest)
+        SELECT 1 FROM artifacts a CROSS JOIN decisions d
+         WHERE a.digest = bd.digest AND d.artifact_id = a.id
+            AND d.repo_id = $2 AND d.current = 1 AND d.state = 'published')
      ORDER BY bd.digest";
 
 /// How many build keys [`built_with_sql`] looks at.

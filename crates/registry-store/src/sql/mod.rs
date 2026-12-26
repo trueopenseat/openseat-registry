@@ -1061,6 +1061,12 @@ mod tests {
                 .iter()
                 .filter(|l| l.starts_with("SCAN") && *l != "SCAN w");
             assert_eq!(scans.count(), 0, "{plan:#?}");
+            // What a repository does not publish is asked per digest, never
+            // by going through what it does publish.
+            if sql.contains("NOT EXISTS") {
+                let by = plan.iter().find(|l| l.starts_with("SEARCH a ")).unwrap();
+                assert!(by.contains("artifacts_digest (digest=?)"), "{plan:#?}");
+            }
             // Of many builds, in the order of the keys, with nothing to sort.
             if sql.contains("|| ''") {
                 let by = plan.iter().find(|l| l.contains("build_deps")).unwrap();
