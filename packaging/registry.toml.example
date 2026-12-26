@@ -96,6 +96,9 @@ roles = ["serve", "scheduler"]
 # # the proxy goes on with the last one it read. A small machine can lower
 # # it.
 # max_index = "2GiB"
+# # How long a Julia registry may take to arrive. No other is downloaded
+# # meanwhile. A link slower than about 200 KiB/s needs more for General.
+# index_timeout = "60s"
 
 # --- PEP 740 attestations and npm provenance (preview; packaging/README.md,
 # "Attestations") ---------------------------------------------------------

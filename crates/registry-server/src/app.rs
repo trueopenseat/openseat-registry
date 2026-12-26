@@ -879,6 +879,7 @@ pub async fn start_with_apis(
             min_metadata_refresh: config.proxy.min_metadata_refresh.0,
             min_sync: config.proxy.min_sync.0,
             max_index: config.proxy.max_index.0,
+            index_timeout: config.proxy.index_timeout.0,
             type_timings: [
                 (
                     "cran".to_owned(),

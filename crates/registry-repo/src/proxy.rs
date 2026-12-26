@@ -8,7 +8,6 @@
 //! requests are capped per replica. Bytes are never served before
 //! `published`, except where the repository declared `serve_then_scan`.
 
-use crate::index_turn::MAX_TURN;
 use crate::settings::RepoSettings;
 use crate::types::{IndexPackage, RepoType, UpstreamCodec, UpstreamEntry};
 use crate::upstream::{file_url_allowed, resolve, same_origin, unreachable};
@@ -71,6 +70,10 @@ pub struct ProxyConfig {
     /// max_index`; Julia). Its sync may take twice as much memory,
     /// for the root's render.
     pub max_index: u64,
+    /// How long the documents of such an index may take to arrive, all
+    /// together: no other of its kind is read meanwhile (`[proxy]
+    /// index_timeout`).
+    pub index_timeout: Duration,
     /// The shortest metadata refresh and sync cadence a repository may
     /// set (`[proxy]`; F22): shorter ones are refused, never clamped.
     pub min_metadata_refresh: Duration,
@@ -83,6 +86,10 @@ pub struct ProxyConfig {
 
 /// The default of `[proxy] max_index`.
 pub const DEFAULT_MAX_INDEX: u64 = 2 << 30;
+/// The default of `[proxy] index_timeout`, and the most it may be: well
+/// under what a whole sync may take ([`crate::index_turn::MAX_TURN`]).
+pub const DEFAULT_INDEX_TIMEOUT: Duration = Duration::from_secs(60);
+pub const MAX_INDEX_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 impl Default for ProxyConfig {
     fn default() -> Self {
@@ -94,6 +101,7 @@ impl Default for ProxyConfig {
             metadata_ttl: Duration::from_secs(300),
             max_doc: 16 << 20,
             max_index: DEFAULT_MAX_INDEX,
+            index_timeout: DEFAULT_INDEX_TIMEOUT,
             min_metadata_refresh: Duration::from_secs(60),
             min_sync: Duration::from_secs(3600),
             type_timings: std::collections::BTreeMap::new(),
@@ -889,7 +897,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// `proxy.first_fetch_pending`.
     async fn sync_index_rendered(&self, repo: &Repository, wait: bool) -> Result<(bool, bool)> {
         if self.synced(repo).await? {
-            return self.sync_index_as(repo, false, wait).await;
+            return self.sync_index_in_turn(repo, false, wait).await;
         }
         // The first sync is one for every node (E09 story 3): another waits
         // for it, and finds it done or takes it up where it was left.
@@ -903,7 +911,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             .await?
         };
         let done = match self.synced(repo).await {
-            Ok(false) => self.sync_index_as(repo, true, wait).await,
+            Ok(false) => self.sync_index_in_turn(repo, true, wait).await,
             Ok(true) => Ok((true, true)),
             Err(e) => Err(e),
         };
@@ -966,12 +974,43 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(())
     }
 
-    /// The sync itself; `first`: none has ended yet.
-    async fn sync_index_as(
+    /// [`Repos::sync_index_as`], for a type that asks for it with the turn
+    /// of the one index in memory, taken before the first request. A sync
+    /// that has it too long is stopped: what it read, the turn and its
+    /// lease go with it.
+    async fn sync_index_in_turn(
         &self,
         repo: &Repository,
         first: bool,
         wait: bool,
+    ) -> Result<(bool, bool)> {
+        if !codec(&self.repo_type(repo)?)?.one_index_at_a_time() {
+            return self.sync_index_as(repo, first, None).await;
+        }
+        let turn = if wait {
+            self.index_turns.take(repo.id).await
+        } else {
+            let turn = self.index_turns.try_take(repo.id);
+            turn.ok_or_else(|| pending(false, None))?
+        };
+        let sync = self.sync_index_as(repo, first, Some(Arc::new(turn)));
+        let most = self.max_turn;
+        tokio::time::timeout(most, sync).await.map_err(|_| {
+            tracing::error!(repo = %repo.id, seconds = most.as_secs(), "a sync took too long and was stopped");
+            Error::new(
+                RegistryCode::ProxyUpstreamUnreachable,
+                format!("the sync took more than {} s and was stopped", most.as_secs()),
+            )
+        })?
+    }
+
+    /// The sync itself; `first`: none has ended yet. `turn`: held as long
+    /// as anything read of the index is in memory.
+    async fn sync_index_as(
+        &self,
+        repo: &Repository,
+        first: bool,
+        turn: Option<Arc<crate::index_turn::Turn>>,
     ) -> Result<(bool, bool)> {
         let mut phases = crate::phases::Phases::begin("sync", repo.id, &self.blobs);
         let s = self.settings(repo)?;
@@ -991,15 +1030,8 @@ impl<S: Store + Send + Sync> Repos<S> {
         // Each index's entries, their URLs resolved against it (story 5.2:
         // a Bioconductor release has one per tree). An index the upstream
         // does not have adds nothing, unless it has none of them.
-        let alone = codec.one_index_at_a_time();
         let group_weight = group_weight(self.proxy.max_index);
-        if alone && !wait && self.index_turns.anothers(repo.id) {
-            // Its place among those who wait.
-            let _ = self.index_turns.try_take(repo.id, MAX_TURN);
-            return Err(pending(false, None));
-        }
-        // Declared before the index, so it is given up after it.
-        let mut turn: Option<crate::index_turn::Turn> = None;
+        let until = std::time::Instant::now() + self.proxy.index_timeout;
         let mut index = Indexes::new();
         let mut found = false;
         // The directories of the indexes the upstream lacks this time
@@ -1019,12 +1051,30 @@ impl<S: Store + Send + Sync> Repos<S> {
         // How many indexes a redirecting document named, and the ones read
         // (code review 9.2 F364).
         let mut listed: Option<(usize, Vec<String>)> = None;
+        let get = async |url: &str| match &turn {
+            None => self.upstream.get_doc(base, url, max, codec.accept()).await,
+            Some(turn) => {
+                let accept = codec.accept();
+                let read = self
+                    .upstream
+                    .get_index(base, url, max, accept, until, turn.clone())
+                    .await;
+                if read.is_err() && std::time::Instant::now() >= until {
+                    let most = self.proxy.index_timeout.as_secs();
+                    let why = format!(
+                        "the index did not arrive within {most} s (`[proxy] index_timeout` allows more)"
+                    );
+                    let mut e = unreachable(url, &why);
+                    if let Some(d) = e.detail.as_mut() {
+                        d["reason"] = json!(why);
+                    }
+                    return Err(e);
+                }
+                read
+            }
+        };
         for url in &urls {
-            let Some(body) = self
-                .upstream
-                .get_doc(base, url, max, codec.accept())
-                .await?
-            else {
+            let Some(body) = get(url).await? else {
                 missing.push(url.rsplit_once('/').map_or(url.as_str(), |(dir, _)| dir));
                 continue;
             };
@@ -1034,6 +1084,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             let docs: Vec<(String, Vec<u8>)> = match codec.index_redirects(url, &body) {
                 None => vec![(url.clone(), body)],
                 Some(redirects) => {
+                    drop(body);
                     let mut docs = Vec::new();
                     let read = listed.get_or_insert_with(|| (0, Vec::new()));
                     read.0 += redirects.listed.max(redirects.hrefs.len());
@@ -1043,11 +1094,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                             tracing::warn!(repo = %repo.id, "an upstream index named off the upstream's origin was ignored");
                             continue;
                         }
-                        let Some(b) = self
-                            .upstream
-                            .get_doc(base, &target, max, codec.accept())
-                            .await?
-                        else {
+                        let Some(b) = get(&target).await? else {
                             return Err(unreachable(&target, "the index it names is gone"));
                         };
                         read.1.push(crate::upstream::redact(&target));
@@ -1062,21 +1109,13 @@ impl<S: Store + Send + Sync> Repos<S> {
             phases.end("index_fetch", &self.blobs);
             for (url, body) in docs {
                 found = true;
-                if alone && turn.is_none() {
-                    turn = if wait {
-                        Some(self.index_turns.take(repo.id, MAX_TURN).await)
-                    } else {
-                        self.index_turns.try_take(repo.id, MAX_TURN)
-                    };
-                    if turn.is_none() {
-                        return Err(pending(false, None));
-                    }
-                }
                 // Off the async runtime (code review 9.2 F346): a whole
                 // registry parses for seconds.
                 let (pt, purl, pin) = (t.clone(), url.clone(), pinned.clone());
                 let most = self.proxy.max_index;
+                let held = turn.clone();
                 let (parsed, meta) = tokio::task::spawn_blocking(move || {
+                    let _held = held;
                     crate::proxy::codec(&pt)
                         .map(|c| c.parse_index_meta(&purl, &body, pin.as_ref(), most))
                 })
@@ -1307,7 +1346,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         if !first {
             // Another sync may hold an index now. After a first one the
             // root's render takes as much, so the turn goes on.
-            drop(turn.take());
+            drop(turn);
         }
         phases.end("observe", &self.blobs);
         // The first sync renders the root before it counts as done (story
@@ -1375,7 +1414,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             // `sync_index_rendered`); this worker does not.
             let alone = codec(&self.repo_type(&repo)?)?.one_index_at_a_time();
             if alone && self.index_turns.anothers(repo.id) {
-                let _ = self.index_turns.try_take(repo.id, MAX_TURN);
+                let _ = self.index_turns.try_take(repo.id);
                 return Ok(self.sync_later(&repo));
             }
             let read = self.sync_shared(&repo);
@@ -1406,20 +1445,29 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(Outbox::new())
     }
 
+    /// These, with syncs stopped after `most` instead of an hour (tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_max_turn(mut self, most: Duration) -> Self {
+        self.max_turn = most;
+        self
+    }
+
     /// Keeps the turn of the one upstream index in memory for `repo` until
     /// the result is dropped (tests: a sync that is still at it); `None`
     /// when it is taken.
     #[doc(hidden)]
     pub fn hold_index_turn(&self, repo: RepoId) -> Option<Box<dyn std::any::Any + Send>> {
-        let turn = self.index_turns.try_take(repo, MAX_TURN)?;
+        let turn = self.index_turns.try_take(repo)?;
         Some(Box::new(turn))
     }
 
     /// The same job again in ten seconds: another index is in memory now,
-    /// and a worker that waited for it would keep every other sync waiting,
-    /// other types' too. The job is done and queued anew, so its attempts
-    /// start again: having waited is no failure. It keeps its place among
-    /// those who wait ([`crate::index_turn`]).
+    /// or another node is at this proxy's first sync, and a worker that
+    /// waited for either would keep every other sync waiting, other types'
+    /// too. The job is done and queued anew, so its attempts start again:
+    /// having waited is no failure. It keeps its place among those who wait
+    /// ([`crate::index_turn`]).
     fn sync_later(&self, repo: &Repository) -> Outbox {
         let mut job = registry_store::kinds::proxy_sync_job(repo.id);
         job.not_before = Some(self.clock.now() + ms(crate::index_turn::ASK_AGAIN));

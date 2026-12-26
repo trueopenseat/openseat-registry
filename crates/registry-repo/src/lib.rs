@@ -333,6 +333,7 @@ pub struct Repos<S> {
     /// Which sync holds a whole upstream index in memory now.
     index_turns: index_turn::IndexTurns,
     elsewhere: proxy::Elsewhere,
+    max_turn: std::time::Duration,
     /// One permit per package that root renders render now for having no
     /// documents ([`Repos::render_never_rendered`]).
     fills: Arc<Semaphore>,
@@ -452,6 +453,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             parts_spliced: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             index_turns: index_turn::IndexTurns::default(),
             elsewhere: proxy::Elsewhere::default(),
+            max_turn: index_turn::MAX_TURN,
             fills: Arc::new(Semaphore::new(1)),
             max_fills: 1,
             last_sync: Arc::default(),

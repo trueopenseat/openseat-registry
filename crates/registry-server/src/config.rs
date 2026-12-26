@@ -460,6 +460,11 @@ pub struct ProxyCfg {
     /// past the default. A larger registry fails the sync
     /// (`julia.bad_registry`) and the proxy keeps the one it has.
     pub max_index: Size,
+    /// How long a Julia registry may take to arrive, `registries` and the
+    /// registry it names together. One sync of the process downloads at a
+    /// time, so a slow upstream holds the others up for no longer. A link
+    /// slower than about 200 KiB/s needs more for General (12 MB).
+    pub index_timeout: Dur,
 }
 
 impl Default for ProxyCfg {
@@ -468,6 +473,7 @@ impl Default for ProxyCfg {
             min_metadata_refresh: Dur::secs(60),
             min_sync: Dur::secs(3600),
             max_index: Size(registry_repo::proxy::DEFAULT_MAX_INDEX),
+            index_timeout: Dur(registry_repo::proxy::DEFAULT_INDEX_TIMEOUT),
         }
     }
 }
@@ -1605,6 +1611,13 @@ impl Config {
         if self.limits.max_upload.0 == 0 {
             return Err(invalid("limits.max_upload", "must be larger than 0B"));
         }
+        let most = registry_repo::proxy::MAX_INDEX_TIMEOUT;
+        if !(Duration::from_secs(1)..=most).contains(&self.proxy.index_timeout.0) {
+            return Err(invalid(
+                "proxy.index_timeout",
+                "must be from 1 second to 30 minutes",
+            ));
+        }
         if self.proxy.max_index.0 == 0 {
             return Err(invalid("proxy.max_index", "must be larger than 0B"));
         }
@@ -2044,6 +2057,7 @@ mod tests {
         assert_eq!(c.server.roles, [Role::Serve, Role::Scheduler]);
         assert_eq!(c.limits.max_upload, Size(1 << 30));
         assert_eq!(c.proxy.max_index, Size(2 << 30));
+        assert_eq!(c.proxy.index_timeout, Dur::secs(60));
         assert_eq!(c.limits.max_package_doc, Size(64 << 20));
         assert_eq!(c.limits.max_parsed_doc, Size(64 << 20));
         assert_eq!(c.limits.max_concurrent_uploads, 4);
@@ -2312,6 +2326,12 @@ mod tests {
             refused_key("[proxy]\nmax_index = \"0B\"\n"),
             "proxy.max_index"
         );
+        for refused in ["0s", "31m"] {
+            assert_eq!(
+                refused_key(&format!("[proxy]\nindex_timeout = \"{refused}\"\n")),
+                "proxy.index_timeout"
+            );
+        }
         assert_eq!(
             refused_key("[limits]\nmax_upload = \"0B\"\n"),
             "limits.max_upload",

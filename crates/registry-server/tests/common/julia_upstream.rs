@@ -45,6 +45,42 @@ struct Inner {
     /// registry's: (its registry's UUID, its tree hash, its bytes).
     packed: Mutex<Option<(String, String, bytes::Bytes)>>,
     hits: Mutex<BTreeMap<String, usize>>,
+    /// How the registry tarball is sent.
+    pace: Mutex<Pace>,
+    /// Requests of a registry tarball that are being answered, and the
+    /// most there were at once.
+    flying: AtomicU64,
+    most_flying: AtomicU64,
+}
+
+/// How an upstream sends a body.
+#[derive(Clone, Copy, Default)]
+pub enum Pace {
+    #[default]
+    Whole,
+    /// After this many ms.
+    Late(u64),
+    /// Sixteen bytes every 100 ms.
+    Trickle,
+    /// Half of it, and no more.
+    Stall,
+}
+
+/// One request that is being answered.
+struct Flying(Arc<Inner>);
+
+impl Flying {
+    fn new(inner: &Arc<Inner>) -> Self {
+        let now = inner.flying.fetch_add(1, Ordering::SeqCst) + 1;
+        inner.most_flying.fetch_max(now, Ordering::SeqCst);
+        Self(inner.clone())
+    }
+}
+
+impl Drop for Flying {
+    fn drop(&mut self) {
+        self.0.flying.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone)]
@@ -146,6 +182,21 @@ impl FakePkgServer {
 
     pub fn delay_files(&self, ms: u64) {
         self.inner.file_delay_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// From now on, sends the registry tarball so.
+    pub fn pace(&self, pace: Pace) {
+        *self.inner.pace.lock().unwrap() = pace;
+    }
+
+    /// Requests of a registry tarball that are being answered now.
+    pub fn flying(&self) -> u64 {
+        self.inner.flying.load(Ordering::SeqCst)
+    }
+
+    /// The most there ever were at once.
+    pub fn most_flying(&self) -> u64 {
+        self.inner.most_flying.load(Ordering::SeqCst)
     }
 
     /// Requests of `path` (e.g. `/registries`, `/artifact/<hash>`; a HEAD
@@ -259,15 +310,39 @@ async fn registry(
     Path((uuid, hash)): Path<(String, String)>,
 ) -> Response {
     hit(&inner, format!("/registry/{uuid}/{hash}"));
-    if let Some((_, packed, body)) = &*inner.packed.lock().unwrap()
-        && *packed == hash
-    {
-        return body.clone().into_response();
-    }
-    match inner.tarballs.lock().unwrap().get(&hash) {
-        Some(b) => b.clone().into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+    let flying = Flying::new(&inner);
+    let packed = inner.packed.lock().unwrap().clone();
+    let body = match packed {
+        Some((_, packed, body)) if packed == hash => Some(body),
+        _ => {
+            let known = inner.tarballs.lock().unwrap().get(&hash).cloned();
+            known.map(bytes::Bytes::from)
+        }
+    };
+    let Some(mut body) = body else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let pace = *inner.pace.lock().unwrap();
+    let ms = std::time::Duration::from_millis;
+    let half = body.len() / 2;
+    let sent = futures_util::stream::unfold(flying, move |flying| {
+        let next = match pace {
+            Pace::Whole | Pace::Late(_) => body.split_to(body.len()),
+            Pace::Trickle => body.split_to(body.len().min(16)),
+            Pace::Stall => body.split_to(body.len().saturating_sub(half)),
+        };
+        async move {
+            match pace {
+                Pace::Whole => {}
+                Pace::Late(n) => tokio::time::sleep(ms(n)).await,
+                Pace::Trickle => tokio::time::sleep(ms(100)).await,
+                Pace::Stall if next.is_empty() => std::future::pending().await,
+                Pace::Stall => {}
+            }
+            (!next.is_empty()).then_some((Ok::<_, std::convert::Infallible>(next), flying))
+        }
+    });
+    axum::body::Body::from_stream(sent).into_response()
 }
 
 async fn serve(inner: &Inner, path: String, hash: &str) -> Response {

@@ -6,7 +6,7 @@ use bytes::Bytes;
 use registry_blob::ByteStream;
 use registry_types::{Error, RegistryCode, Result};
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long an upstream may take to answer.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -349,11 +349,11 @@ impl Upstream {
         url: &str,
         accept: Option<&str>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
-        self.call_as(base, url, accept, false, &[])
+        self.call_as(base, url, accept, false, &[], None)
     }
 
     /// [`Upstream::call`], as a HEAD when `head`, with the `extra`
-    /// request headers.
+    /// request headers, its body and every redirect done by `until`.
     fn call_as(
         &self,
         base: &str,
@@ -361,6 +361,7 @@ impl Upstream {
         accept: Option<&str>,
         head: bool,
         extra: &[(&'static str, String)],
+        until: Option<Instant>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
         // Code review 10.2 F298: counted on entry, before the URL guard, so
         // a request the guard refuses is an attempt too.
@@ -388,6 +389,11 @@ impl Upstream {
             }
             for (k, v) in extra {
                 req = req.header(*k, v.as_str());
+            }
+            if let Some(until) = until {
+                let left = until.saturating_duration_since(Instant::now());
+                let left = Some(left.max(Duration::from_millis(1)));
+                req = req.config().timeout_global(left).build();
             }
             let resp = req.call().map_err(|e| unreachable(&target, e))?;
             if !resp.status().is_redirection() {
@@ -439,6 +445,53 @@ impl Upstream {
         .map_err(|e| unreachable(url, e))?
     }
 
+    /// [`Self::get_doc`] of an index that is alone in memory: all of it is
+    /// here by `until`, whatever the upstream does; `held` is let go of
+    /// when its bytes are; and it takes no more memory than it is large,
+    /// and one part.
+    pub(crate) async fn get_index(
+        &self,
+        base: &str,
+        url: &str,
+        max: u64,
+        accept: Option<&str>,
+        until: Instant,
+        held: impl Send + 'static,
+    ) -> Result<Option<Vec<u8>>> {
+        const PART: usize = 1 << 20;
+        let this = self.clone();
+        let (base, target) = (base.to_owned(), url.to_owned());
+        let accept = accept.map(str::to_owned);
+        tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>> {
+            let _held = held;
+            let mut resp =
+                this.call_as(&base, &target, accept.as_deref(), false, &[], Some(until))?;
+            let status = resp.status().as_u16();
+            if status == 404 || status == 410 {
+                return Ok(None);
+            }
+            if !(200..300).contains(&status) {
+                return Err(unreachable(&target, format!("status {status}")));
+            }
+            let mut body = Vec::new();
+            let mut reader = resp.body_mut().as_reader().take(max.saturating_add(1));
+            loop {
+                body.reserve_exact(PART);
+                let part = u64::try_from(PART).unwrap_or(u64::MAX);
+                let read = reader.by_ref().take(part).read_to_end(&mut body);
+                if read.map_err(|e| unreachable(&target, e))? < PART {
+                    break;
+                }
+            }
+            if u64::try_from(body.len()).unwrap_or(u64::MAX) > max {
+                return Err(unreachable(&target, "the document is too large"));
+            }
+            Ok(Some(body))
+        })
+        .await
+        .map_err(|e| unreachable(url, e))?
+    }
+
     /// A conditional GET of a document of at most `max` bytes (E06 story
     /// 6.4, code review 6.4: an import source's binary index, read every
     /// hour): `If-None-Match` / `If-Modified-Since` from what an earlier
@@ -463,7 +516,7 @@ impl Upstream {
             }
         }
         tokio::task::spawn_blocking(move || -> Result<CondDoc> {
-            let mut resp = this.call_as(&base, &target, None, false, &extra)?;
+            let mut resp = this.call_as(&base, &target, None, false, &extra, None)?;
             let status = resp.status().as_u16();
             match status {
                 304 => return Ok(CondDoc::NotModified),
@@ -505,7 +558,7 @@ impl Upstream {
         let base = base.to_owned();
         let target = url.to_owned();
         tokio::task::spawn_blocking(move || -> Result<bool> {
-            let resp = this.call_as(&base, &target, None, true, &[])?;
+            let resp = this.call_as(&base, &target, None, true, &[], None)?;
             match resp.status().as_u16() {
                 404 | 410 => Ok(false),
                 200..=299 | 405 | 501 => Ok(true),

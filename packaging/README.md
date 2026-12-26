@@ -348,11 +348,17 @@ and the proxy goes on serving the last one it read, without
 new versions; the `last_error` of its `proxy.sync` job (`/api/v1/jobs`, for
 administrators of the installation) and the log name the limit. A higher
 `max_index` raises every limit of a registry with it; a small machine whose
-upstreams are small can lower it. One Julia registry is in memory
-at a time per process, until its first sync has rendered the repository's
-root: the sync of another proxy waits in the queue. Each
-that waits may hold its registry as it was downloaded (128 MiB at most,
-whatever `max_index` is).
+upstreams are small can lower it. One Julia registry is downloaded
+and in memory at a time per process, until its first sync has rendered the
+repository's root: the sync of another proxy waits in the queue, and asks
+its upstream for nothing before its turn. `[proxy] index_timeout` (default
+`"60s"`, from 1 s to 30 min) is how long a registry may take to arrive, so
+that a slow upstream does not keep the others waiting. A link slower than
+about 200 KiB/s needs more for General, whose registry is 12 MB. A registry
+that takes longer fails the sync, whose error names the setting. Let a
+proxy sync before you create a proxy of it in the same installation: the
+first sync of the outer one holds up the inner one's, and all others, for
+the 30 s that a first read is held.
 
 **What a fetched version lists.** A live view lists General's current
 deps, compat and yank for every version, fetched or not, and keeps the
