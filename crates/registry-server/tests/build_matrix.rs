@@ -990,6 +990,22 @@ async fn a_scope_pass_keeps_to_its_scope_and_skips_no_source() {
             x86.run_once("5s").await.unwrap().unwrap();
         }
         quiet(&reg).await;
+        // badpkg failed. The next sweep has each new failure compared
+        // (`build.examine`), which writes its row again: were that to come
+        // after the damage below, the key could be read.
+        let failure = async || {
+            let rows = common::text_rows(&reg, "build_keys", &["package", "failure"]).await;
+            let bad = rows
+                .into_iter()
+                .find(|r| r["package"].as_deref() == Some("badpkg"));
+            bad.unwrap()["failure"].clone().unwrap()
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while !failure().await.contains(registry_store::SYSREQS_EXAMINED) {
+            assert!(std::time::Instant::now() < until, "never examined");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        quiet(&reg).await;
         let state = reg.state();
         let mut job = state
             .store
@@ -1010,6 +1026,7 @@ async fn a_scope_pass_keeps_to_its_scope_and_skips_no_source() {
 
         job.result = Some(pass.to_json());
         let ob = state.builds.scope_pass(&job).await.unwrap();
+        assert_eq!(failure().await, "{", "nothing wrote the key again");
         let replans: Vec<&Value> = ob
             .jobs
             .iter()

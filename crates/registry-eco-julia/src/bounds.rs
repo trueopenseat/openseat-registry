@@ -143,7 +143,7 @@ pub(crate) fn members<R: Read>(
 }
 
 /// What parsing TOML text can take memory for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Toml {
     /// The parts the parser cuts the text into before it reads any: each
     /// sign, line end and run of blanks or of other characters is one
