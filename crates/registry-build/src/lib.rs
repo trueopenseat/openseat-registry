@@ -1076,7 +1076,16 @@ impl<S: Store + Send + Sync> Builds<S> {
                 ob.drop_repeats();
                 how.written += builds_in(&ob);
                 let part = std::mem::replace(&mut ob, Outbox::new());
+                let (builds, began) = (builds_in(&part), std::time::Instant::now());
                 self.store.write_outbox(part, self.clock.now()).await?;
+                let commit_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                tracing::debug!(
+                    enqueued = builds as u64,
+                    commit_us,
+                    event = "build.plan_part",
+                    kind = kind::BUILD_PLAN,
+                    "part of a plan is written"
+                );
             }
             last = Some(pair);
             let Some(scope::InScope {

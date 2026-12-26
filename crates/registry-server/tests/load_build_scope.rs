@@ -32,6 +32,9 @@ use common::{Backend, Reg, backends};
 use registry_build::sweep::SweepState;
 use registry_build::target::SUPPORTED;
 use registry_eco_r::fixture::source_package;
+use registry_runner::config::RunnerConfig;
+use registry_runner::fake::FakeEngine;
+use registry_runner::{BuildStatusOrRetry, JobEnd, Runner};
 use registry_server::config::Config;
 use registry_server::scheduler::HOUSEKEEPING_EVERY;
 use registry_store::{BuildScope, JobRepo};
@@ -58,6 +61,9 @@ struct Shape {
     give_up: Duration,
     walk_give_up: Duration,
 }
+
+/// What a plan writes itself, before the end of its job.
+const PLAN_PART: &str = "build.plan_part";
 
 /// The packages one publication names (and it needs what they need).
 const WIDE: usize = 150;
@@ -101,6 +107,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Timings {
         struct Seen {
             kind: String,
             handled: bool,
+            part: bool,
             handle: u64,
             commit: u64,
             enqueued: u64,
@@ -118,7 +125,10 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Timings {
             fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
                 match f.name() {
                     "kind" => v.clone_into(&mut self.kind),
-                    "event" => self.handled = v == "jobs.handled",
+                    "event" => {
+                        self.part = v == "build.plan_part";
+                        self.handled = v == "jobs.handled" || self.part;
+                    }
                     _ => {}
                 }
             }
@@ -157,7 +167,9 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Timings {
             *e = (e.0 + 1, e.1 + s.1);
             return;
         }
-        if m.target() != "registry_jobs" || *m.level() != tracing::Level::DEBUG {
+        if !["registry_jobs", "registry_build"].contains(&m.target())
+            || *m.level() != tracing::Level::DEBUG
+        {
             return;
         }
         let mut s = Seen::default();
@@ -167,7 +179,8 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Timings {
             let ms = |us: u64| us as f64 / 1_000.0;
             let at = SINCE.lock().unwrap().map_or(0, |t| t.elapsed().as_secs());
             let run = (ms(s.handle), ms(s.commit), s.enqueued, at);
-            HANDLED.lock().unwrap().push((s.kind, run));
+            let kind = if s.part { PLAN_PART.to_owned() } else { s.kind };
+            HANDLED.lock().unwrap().push((kind, run));
         }
     }
 }
@@ -177,7 +190,9 @@ fn collect_timings() {
     ONCE.call_once(|| {
         let profiled = std::env::var_os("REGISTRY_LOAD_STATEMENTS").is_some();
         let wanted = tracing_subscriber::filter::filter_fn(move |m| {
-            m.target() == "registry_jobs" || (profiled && m.target() == "sqlx::query")
+            m.target() == "registry_jobs"
+                || m.target() == "registry_build"
+                || (profiled && m.target() == "sqlx::query")
         });
         let all = tracing_subscriber::registry().with(wanted).with(Timings);
         tracing::subscriber::set_global_default(all).unwrap();
@@ -225,22 +240,23 @@ fn quantile(v: &[f64], q: f64) -> f64 {
     v.get(at).copied().unwrap_or(0.0)
 }
 
+/// The images of the `i`th target, for the first `minors`.
+fn images(i: usize, minors: usize) -> String {
+    let of = |(m, minor): (usize, &&str)| {
+        let n = i * 10 + m + 1;
+        format!("\"{minor}\" = \"registry.invalid/r@sha256:{n:064}\"")
+    };
+    let all: Vec<String> = MINORS.iter().take(minors).enumerate().map(of).collect();
+    all.join(", ")
+}
+
 fn section(shape: &Shape, lines: &str) -> String {
     let mut out = format!("\n[build]\ntimeout = \"20m\"\n{lines}\n");
     for (i, t) in SUPPORTED.iter().take(shape.targets).enumerate() {
-        let images: Vec<String> = MINORS
-            .iter()
-            .take(shape.minors)
-            .enumerate()
-            .map(|(m, minor)| {
-                let n = i * 10 + m + 1;
-                format!("\"{minor}\" = \"registry.invalid/r@sha256:{n:064}\"")
-            })
-            .collect();
         writeln!(
             out,
             "[[build.targets]]\nname = \"{t}\"\npool = \"build\"\nimages = {{ {} }}",
-            images.join(", ")
+            images(i, shape.minors)
         )
         .unwrap();
     }
@@ -502,6 +518,65 @@ async fn publication(reg: &Reg, name: &str) -> (f64, f64) {
     (ms(answered), ms(began.elapsed()))
 }
 
+/// Builds with the fake engine, on the x86_64 targets, what the
+/// publications beside the pass ask for, one after another until `over`,
+/// and at least one: each is posted, scanned, published and listed as a
+/// real one. How many finished. The sources of the pass are rows alone, with
+/// no bytes, so their builds are left.
+async fn finish_builds(reg: &Reg, targets: usize, minors: usize, over: &AtomicBool) -> usize {
+    let r = reg
+        .post(
+            "/api/v1/tokens",
+            json!({ "kind": "worker", "name": "finisher",
+                "grants": [{ "action": "jobs:lease", "resource": "pool/build" }] }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let work = tempfile::tempdir().unwrap();
+    let mut text = format!(
+        "registry = \"{}\"\nworker = \"finisher\"\nwork_dir = \"{}\"\npoll_seconds = 1\n",
+        reg.base,
+        work.path().display()
+    );
+    let mut built = Vec::new();
+    for (i, t) in SUPPORTED.iter().take(targets).enumerate() {
+        if t.ends_with("x86_64") {
+            built.push(format!("capabilities_required LIKE '%build:{t}:%'"));
+            writeln!(
+                text,
+                "[[targets]]\nname = \"{t}\"\nimages = {{ {} }}",
+                images(i, minors)
+            )
+            .unwrap();
+        }
+    }
+    let client = Arc::new(registry_worker_kit::HttpLeaseClient::new(
+        &reg.base,
+        r.json()["token"].as_str().unwrap(),
+    ));
+    let engine = Arc::new(FakeEngine::new().on_platform("linux/amd64"));
+    let runner = Runner::new(client, engine, RunnerConfig::parse(&text).unwrap()).unwrap();
+    let waiting = format!(
+        "SELECT COUNT(*) FROM jobs WHERE kind = 'build' AND state = 'queued' AND priority = {} AND ({})",
+        registry_types::event::priority::BUILD,
+        built.join(" OR ")
+    );
+    let mut finished = 0;
+    while finished == 0 || !over.load(Ordering::SeqCst) {
+        if count(reg, &waiting).await == 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        let end = runner.run_once("1s").await.unwrap();
+        assert!(
+            matches!(end, Some(JobEnd::Posted(BuildStatusOrRetry::Built, _))),
+            "{end:?}"
+        );
+        finished += 1;
+    }
+    finished
+}
+
 /// How many of `order`, the sources in the pass's order, it has handled.
 async fn handled(reg: &Reg, order: &[String]) -> usize {
     let j = reg
@@ -701,6 +776,7 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
     let text = text.replace(sched::FAST, "\n");
     hosted(&reg, "big").await;
     hosted(&reg, "pub").await;
+    hosted(&reg, "pub2").await;
     sched::proxy(&reg, "cran", "http://127.0.0.1:9").await;
     let began = Instant::now();
     let (held, order) = seed(&reg, shape).await;
@@ -734,11 +810,6 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
     );
     let pass = Instant::now();
     taken("");
-    // A publication that needs many packages, none of them planned yet: its
-    // own plan asks for all of their builds in one commit.
-    let wide: Vec<String> = (0..shape.packages.min(WIDE)).map(name).collect();
-    let wide_needs = format!("Imports: {}\n", wide.join(", "));
-    publish(&reg, "big", "wide", "1.0", &wide_needs).await;
     report["settings"] = settings(&reg);
     let over = Arc::new(AtomicBool::new(false));
     let reader = tokio::spawn({
@@ -773,11 +844,19 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
-                let t = publication(&reg, &format!("during{:06}", took.len())).await;
+                let name = format!("during{:06}", took.len());
+                let t = publication(&reg, &name).await;
+                // Its builds, once they finish, are of two repositories.
+                publish(&reg, "pub2", &name, "1.0", "").await;
                 took.push((!over.load(Ordering::SeqCst), t.0, t.1));
             }
             took
         }
+    });
+    let finisher = tokio::spawn({
+        let (reg, over, targets) = (reg.clone(), over.clone(), shape.targets);
+        let minors = shape.minors;
+        async move { finish_builds(&reg, targets, minors, &over).await }
     });
     let mut told = Instant::now();
     let took = loop {
@@ -811,11 +890,11 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     over.store(true, Ordering::SeqCst);
-    let mut plans = seen(kind::BUILD_PLAN);
-    plans.sort_by_key(|p| p.2);
+    let plans = seen(kind::BUILD_PLAN);
     let pass_runs = taken(kind::BUILD_SCOPE);
     let (reads, failed_reads) = reader.await.unwrap();
     let published = publisher.await.unwrap();
+    let finished = finisher.await.unwrap();
     let during: Vec<&(bool, f64, f64)> = published.iter().filter(|p| p.0).collect();
     let planned = planned(&reg).await;
     assert_eq!(
@@ -830,10 +909,12 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
         "took_ms": took, "builds": planned, "runs": runs(&pass_runs),
         "over_an_hour": took > FULL_PASS_MS,
     });
-    if let Some((handler, commit, jobs, _)) = plans.pop() {
-        report["publication"]["of_a_wide_closure"] =
-            json!({ "handler_ms": handler, "commit_ms": commit, "jobs": jobs });
-    }
+    // Each finished build is published into both repositories that hold its
+    // source, and what a publication plans is planned beside the pass.
+    report["finished_builds"] = json!({
+        "count": finished, "per_minute": finished as f64 / (took / 60_000.0),
+        "repositories": 2, "plans": runs(&plans),
+    });
     report["publication"]["during"] =
         json!({ "answered": of_during(|p| p.1), "published": of_during(|p| p.2) });
     report["reads"] = json!({ "during": stats(&reads), "failed": failed_reads });
@@ -858,6 +939,33 @@ async fn measure(b: Backend, shape: &Shape, save: Save<'_>) -> Value {
         .flat_map(|p| [p.1 - usual(&answered), p.2 - usual(&decided)]));
     report["publication"]["after"] = json!({ "answered": answered, "published": decided });
     report["gates"]["added_to_a_publication_ms"] = gate(added, ADDED_WAIT_MS);
+    save(&report);
+
+    // A publication that needs many packages: its plan asks for each of
+    // their builds too, in parts, now that the pass queued them.
+    taken("");
+    let wide: Vec<String> = (0..shape.packages.min(WIDE)).map(name).collect();
+    let wide_needs = format!("Imports: {}\n", wide.join(", "));
+    publish(&reg, "big", "wide", "1.0", &wide_needs).await;
+    let began = Instant::now();
+    let own = "SELECT COUNT(*) FROM build_subjects WHERE package = 'wide'";
+    let plan = loop {
+        let plans = seen(kind::BUILD_PLAN).into_iter().filter(|p| p.2 > 0);
+        if count(&reg, own).await == i64::try_from(scope).unwrap()
+            && let Some(p) = plans.max_by_key(|p| p.2)
+        {
+            break p;
+        }
+        assert!(began.elapsed() < Duration::from_secs(120), "no plan of it");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let parts = seen(PLAN_PART);
+    report["publication"]["of_a_wide_closure"] = json!({
+        "builds": plan.2 + parts.iter().map(|p| p.2).sum::<u64>(),
+        "commits": parts.len() + 1,
+        "longest_commit_ms": max(parts.iter().map(|p| p.1).chain([plan.1])),
+        "took_ms": plan.0 + plan.1,
+    });
     save(&report);
 
     // One round of the scheduler's build sweeps on the store as it is once
@@ -974,8 +1082,9 @@ fn complete(r: &Value) -> Result<(), String> {
         ),
         (
             "a plan of a wide closure",
-            n(&r["publication"]["of_a_wide_closure"]["jobs"]) > 0,
+            n(&r["publication"]["of_a_wide_closure"]["builds"]) > 0,
         ),
+        ("builds finished", n(&r["finished_builds"]["count"]) > 0),
         ("reads beside it", n(&r["reads"]["during"]["count"]) > 0),
         (
             "builds queued by the walk",
