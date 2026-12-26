@@ -4,7 +4,8 @@
 //! central directory; an sdist's `<top>/PKG-INFO` from the tar stream (or
 //! the zip of a legacy `.zip` sdist). Every read is bounded.
 
-use flate2::read::{DeflateDecoder, MultiGzDecoder};
+use flate2::read::DeflateDecoder;
+use openseat_archive::{Go, Refused};
 use registry_repo::types::{ArchiveReader, TypeError};
 use std::io::Read;
 
@@ -243,7 +244,7 @@ fn zip_entries(a: &ArchiveReader) -> Result<Vec<ZipEntry>, TypeError> {
         let raw_name = cd[i + 46..end].to_vec();
         let name = String::from_utf8_lossy(&raw_name).into_owned();
         // A repeated path is ambiguous: extractors disagree on the winner.
-        if !seen.insert(raw_name.clone()) {
+        if !seen.insert(&cd[i + 46..end]) {
             return Err(unreadable(format!("the zip lists `{name}` twice")));
         }
         out.push(ZipEntry {
@@ -371,56 +372,49 @@ pub fn read_metadata(kind: Kind, a: &ArchiveReader) -> Result<Vec<u8>, TypeError
                 .size()
                 .saturating_mul(MAX_RATIO)
                 .clamp(MIN_UNPACKED, MAX_UNPACKED);
-            let gz = MultiGzDecoder::new(a.stream()).take(limit + 1);
-            let mut tar = tar::Archive::new(gz);
             let mut found: Option<Vec<u8>> = None;
-            {
-                let entries = tar.entries().map_err(unreadable)?;
-                // Every entry is walked: a second top-level PKG-INFO (or
-                // the same path twice) is as ambiguous as in a zip.
-                for (i, entry) in entries.enumerate() {
-                    if i >= MAX_ENTRIES {
-                        return Err(unreadable("the sdist has too many entries"));
-                    }
-                    let entry = entry.map_err(unreadable)?;
-                    let path = entry
-                        .path()
-                        .map_err(unreadable)?
-                        .to_string_lossy()
-                        .into_owned();
-                    if !pkg_info_path(&path) {
-                        continue;
-                    }
-                    if found.is_some() {
-                        return Err(TypeError::new(
-                            "pypi.ambiguous_metadata",
-                            "the sdist has more than one top-level PKG-INFO",
-                        ));
-                    }
-                    if !entry.header().entry_type().is_file() {
-                        return Err(TypeError::new(
-                            "pypi.missing_metadata",
-                            "PKG-INFO is not a regular file",
-                        ));
-                    }
-                    if entry.size() > MAX_METADATA {
-                        return Err(TypeError::new(
-                            "pypi.metadata_too_large",
-                            format!("PKG-INFO is larger than {MAX_METADATA} bytes"),
-                        ));
-                    }
-                    let mut out = Vec::new();
-                    entry
-                        .take(MAX_METADATA)
-                        .read_to_end(&mut out)
-                        .map_err(unreadable)?;
-                    found = Some(out);
+            // The type's own refusal, when it is one.
+            let mut refusal: Option<TypeError> = None;
+            let mut refuse = |code: &str, why: String| {
+                refusal = Some(TypeError::new(code, why));
+                Refused::from(String::new())
+            };
+            let unread = |e: std::io::Error| Refused::from(e.to_string());
+            // Every entry is walked: a second top-level PKG-INFO (or the
+            // same path twice) is as ambiguous as in a zip.
+            let walked = openseat_archive::members(a.stream(), MAX_ENTRIES, limit, |entry| {
+                let path = entry.path().map_err(unread)?.to_string_lossy().into_owned();
+                if !pkg_info_path(&path) {
+                    return Ok(Go::On);
                 }
-            }
-            if tar.into_inner().limit() == 0 {
-                return Err(unreadable(format!(
-                    "the sdist inflates to more than {limit} bytes"
-                )));
+                if found.is_some() {
+                    return Err(refuse(
+                        "pypi.ambiguous_metadata",
+                        "the sdist has more than one top-level PKG-INFO".to_owned(),
+                    ));
+                }
+                if !entry.header().entry_type().is_file() {
+                    return Err(refuse(
+                        "pypi.missing_metadata",
+                        "PKG-INFO is not a regular file".to_owned(),
+                    ));
+                }
+                if entry.size() > MAX_METADATA {
+                    return Err(refuse(
+                        "pypi.metadata_too_large",
+                        format!("PKG-INFO is larger than {MAX_METADATA} bytes"),
+                    ));
+                }
+                let mut out = Vec::new();
+                entry
+                    .take(MAX_METADATA)
+                    .read_to_end(&mut out)
+                    .map_err(unread)?;
+                found = Some(out);
+                Ok(Go::On)
+            });
+            if let Err(e) = walked {
+                return Err(refusal.unwrap_or_else(|| unreadable(e.why)));
             }
             found.ok_or_else(|| {
                 TypeError::new(

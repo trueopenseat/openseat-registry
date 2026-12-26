@@ -24,6 +24,7 @@
 //! holds them for review by default; a model's verdict never publishes or
 //! quarantines by itself) unless SkillSpector names malware.
 
+use openseat_archive::Go;
 use registry_worker_kit::envelope::{Envelope, Finding, FindingKind, Report, Severity};
 use registry_worker_kit::isolation::Isolation;
 use registry_worker_kit::scan_worker::{Failure, Scan, Stage, run_tool, short_hash, truncate};
@@ -238,36 +239,40 @@ fn unpack_within(
 ) -> Result<(), Unpack> {
     use std::sync::atomic::Ordering;
     let refuse = |m: String| Unpack::Refused(m);
-    let mut a = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    let too_much = || refuse("the archive unpacks to more than 256 MiB".to_owned());
     let mut total = 0u64;
+    let mut entries = 0usize;
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    let entries = a
-        .entries()
-        .map_err(|e| refuse(format!("not a tar.gz archive: {e}")))?;
-    for (n, e) in entries.enumerate() {
+    // What ended it, when it was no fault of the tarball's form.
+    let mut ended: Option<Unpack> = None;
+    let mut end = |u: Unpack| {
+        ended = Some(u);
+        openseat_archive::Refused::from(String::new())
+    };
+    let walked = openseat_archive::members(bytes, usize::MAX, max_bytes, |e| {
         if cancel.load(Ordering::Relaxed) {
-            return Err(Unpack::Cancelled);
+            return Err(end(Unpack::Cancelled));
         }
-        if n >= MAX_ENTRIES {
-            return Err(refuse("the archive has too many entries".to_owned()));
+        entries += 1;
+        if entries > MAX_ENTRIES {
+            return Err(end(refuse("the archive has too many entries".to_owned())));
         }
-        let mut e = e.map_err(|e| refuse(format!("a broken archive entry: {e}")))?;
         let ty = e.header().entry_type();
         if matches!(ty, tar::EntryType::XGlobalHeader | tar::EntryType::XHeader) {
-            continue;
+            return Ok(Go::On);
         }
         let path = e
             .path()
-            .map_err(|e| refuse(format!("a bad path: {e}")))?
+            .map_err(|e| openseat_archive::Refused::from(format!("a bad path: {e}")))?
             .into_owned();
         if path
             .components()
             .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
         {
-            return Err(refuse(format!(
+            return Err(end(refuse(format!(
                 "the archive path `{}` leaves the skill",
                 path.display()
-            )));
+            ))));
         }
         let key: PathBuf = path
             .components()
@@ -275,38 +280,43 @@ fn unpack_within(
             .collect();
         let to = dir.join(&key);
         if ty.is_dir() {
-            std::fs::create_dir_all(&to)?;
+            std::fs::create_dir_all(&to).map_err(|e| end(e.into()))?;
         } else if ty.is_file() || ty == tar::EntryType::Continuous {
             // One file per path: a second entry would replace what was
             // scanned with bytes another extractor may not pick.
             if !seen.insert(key.clone()) || to.is_dir() {
-                return Err(refuse(format!(
+                return Err(end(refuse(format!(
                     "the archive holds `{}` twice",
                     path.display()
-                )));
+                ))));
             }
             if let Some(p) = to.parent() {
-                std::fs::create_dir_all(p)?;
+                std::fs::create_dir_all(p).map_err(|e| end(e.into()))?;
             }
-            let mut f = std::fs::File::create(&to)?;
+            let mut f = std::fs::File::create(&to).map_err(|e| end(e.into()))?;
             // What is written counts, whatever the headers say.
             let left = max_bytes - total;
-            let wrote = std::io::copy(&mut std::io::Read::take(&mut e, left + 1), &mut f)?;
+            let wrote = std::io::copy(&mut std::io::Read::take(&mut *e, left + 1), &mut f)
+                .map_err(|e| end(e.into()))?;
             total += wrote;
             if total > max_bytes {
-                return Err(refuse(
-                    "the archive unpacks to more than 256 MiB".to_owned(),
-                ));
+                return Err(end(too_much()));
             }
         } else {
             // Links, devices and the like: never followed, never written.
-            return Err(refuse(format!(
+            return Err(end(refuse(format!(
                 "the archive entry `{}` is not a file or directory",
                 path.display()
-            )));
+            ))));
         }
+        Ok(Go::On)
+    });
+    match walked {
+        Ok(()) => Ok(()),
+        // Before what a read said of itself: the bound ended it.
+        Err(e) if e.limit => Err(too_much()),
+        Err(e) => Err(ended.unwrap_or_else(|| refuse(e.why))),
     }
-    Ok(())
 }
 
 /// The skill's directory in an unpacked archive: the root when it holds
@@ -965,6 +975,25 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         unpack_within(&bytes[..], d.path(), &go, 64).unwrap();
         assert_eq!(std::fs::read(d.path().join("SKILL.md")).unwrap().len(), 64);
+    }
+
+    /// A name is taken into memory whole before its member is seen: one
+    /// longer than any path ends the reading.
+    #[test]
+    fn an_archive_with_a_very_long_name_is_refused() {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut b = tar::Builder::new(gz);
+        let mut h = tar::Header::new_gnu();
+        h.set_size(0);
+        b.append_data(&mut h, "x".repeat(300_000), &b""[..])
+            .unwrap();
+        let bytes = b.into_inner().unwrap().finish().unwrap();
+        let go = std::sync::atomic::AtomicBool::new(false);
+        let d = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            unpack(&bytes[..], d.path(), &go),
+            Err(Unpack::Refused(_))
+        ));
     }
 
     /// Review F24: a PAX global header (`git archive`) carries no file.
