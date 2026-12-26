@@ -314,7 +314,7 @@ const CASES: &[Case] = &[
     (
         "a registry file of deep keys",
         64,
-        "is of more than",
+        "Deps.toml: it holds more than",
         || {
             read_registry(&one_package(vec![
                 ("Versions.toml", versions(1)),
@@ -334,10 +334,10 @@ const CASES: &[Case] = &[
     }),
     (
         "a registry file of deep keys that is read",
-        128,
+        256,
         "Deps.toml: ",
         || {
-            let keys = deep_keys(229) + &"[a]\n".repeat(2);
+            let keys = deep_keys(2_230) + &"[a]\n".repeat(2);
             read_registry(&one_package(vec![
                 ("Versions.toml", versions(1)),
                 ("Deps.toml", keys),
@@ -371,7 +371,8 @@ const CASES: &[Case] = &[
         t.member(EntryType::Regular, "Registry.toml", 8 * MIB, lines);
         read_registry(&t.done())
     }),
-    ("a registry of much text", 224, "unpacks to more", || {
+    // The most text there may be, all held until it is parsed.
+    ("a registry of much text", 704, "unpacks to more", || {
         let mut t = Tar::new();
         for i in 0..2_000 {
             let name = format!("X/{i}/Versions.toml");
@@ -553,6 +554,57 @@ fn a_registry_of_many_versions_and_dependencies_is_read() {
     assert_eq!(index.values().map(Vec::len).sum::<usize>(), 20_000);
 }
 
+/// What OpenSeat serves of a registry it can read back: a proxy of another
+/// OpenSeat reads that. Each version is written out there, so General's
+/// largest package takes many times what its own server says of it.
+#[test]
+fn the_largest_package_is_read_back_as_it_is_served() {
+    use registry_eco_julia::fixture::general::{Generator, Scale};
+    use registry_eco_julia::render;
+    use registry_repo::types::{MemberFileView, PART_VARIANT, RenderCtx};
+    let p = Generator::new(Scale {
+        packages: 15_083,
+        seed: 9,
+    })
+    .largest();
+    let files = p.files.iter();
+    let files = files.map(|(f, text)| (format!("{}/{f}", p.path), text.clone()));
+    let body = registry(&[(p.name.clone(), p.path.clone())], files.collect());
+    let index = upstream::parse_registry(&body).unwrap();
+    let views: Vec<MemberFileView> = index[&p.name]
+        .iter()
+        .map(|e| MemberFileView {
+            version: e.version.clone(),
+            filename: e.filename.clone(),
+            digest: None,
+            size: 0,
+            yanked: e.yanked.is_some(),
+            facts: serde_json::json!({ "upstream": e.meta }),
+            uploaded_at: None,
+            yank_reason: None,
+            yanked_at: None,
+            provenance: false,
+            tags: Vec::new(),
+            deprecated: None,
+        })
+        .collect();
+    assert!(views.len() > 500, "{} versions", views.len());
+    let ctx = RenderCtx {
+        base_path: "default/general".into(),
+        public_url: "http://registry.test".into(),
+        repo_id: "r".into(),
+        params: Default::default(),
+        upstream_index: Some(serde_json::json!({ "registry": { "uuid": U, "name": "General" } })),
+    };
+    let docs = render::package(&p.name, &views);
+    let part = docs.iter().find(|d| d.variant == PART_VARIANT).unwrap();
+    let served = render::registry_files(&ctx, &part.bytes).unwrap();
+    let largest = served.values().map(Vec::len).max().unwrap();
+    assert!(largest > 512 << 10, "{largest} bytes");
+    let again = upstream::parse_registry(&render::tarball(&served).unwrap()).unwrap();
+    assert_eq!(again[&p.name], index[&p.name]);
+}
+
 /// What `limits` says to a registry of 3 packages, 40 versions of each and
 /// 10 dependencies in every version.
 fn small_registry(limits: &Limits) -> Result<(), String> {
@@ -577,53 +629,60 @@ fn small_registry(limits: &Limits) -> Result<(), String> {
 
 type Limit = (&'static str, usize, fn(&mut Limits) -> &mut usize);
 
-/// Each limit, with what General takes of it (December 2026).
+/// Each limit, with what General takes of it (December 2026) as an
+/// OpenSeat proxy serves it, which is more than its own server's: each
+/// version is written out.
 const LIMITS: &[Limit] = &[
-    ("every version of its packages", 949_000_000, |l| {
+    ("every version of its packages", 961_000_000, |l| {
         &mut l.kept
     }),
     ("every version of P", 8_800_000, |l| &mut l.package),
-    ("the memory it takes to hold", 165_000_000, |l| &mut l.held),
-    ("members", 79_781, |l| &mut l.members),
-    ("paths", 1_374_219, |l| &mut l.paths),
-    ("Registry.toml is of more than", 1_396_206, |l| {
+    ("the memory it takes to hold", 512_000_000, |l| &mut l.held),
+    ("members", 79_741, |l| &mut l.members),
+    ("paths", 1_373_216, |l| &mut l.paths),
+    ("Registry.toml is of more than", 1_417_698, |l| {
         &mut l.registry
     }),
-    ("Registry.toml: it has more than", 377_206, |l| {
+    ("Registry.toml: it has more than", 407_148, |l| {
         &mut l.registry_parts
     }),
-    ("Registry.toml: it holds more than", 15_088, |l| {
+    ("Registry.toml: it holds more than", 15_083, |l| {
         &mut l.registry_tables
     }),
-    ("Versions.toml is of more than", 45_607, |l| &mut l.file),
-    ("Versions.toml: it has more than", 13_948, |l| {
+    ("Versions.toml is of more than", 1_190_130, |l| &mut l.file),
+    ("Versions.toml: it has more than", 272_239, |l| {
         &mut l.file_parts
     }),
-    ("Versions.toml: it holds more than", 2_376, |l| {
+    ("Versions.toml: it holds more than", 36_274, |l| {
         &mut l.file_tables
     }),
-    ("the bytes of its packages' files", 26_794_261, |l| {
+    ("the bytes of its packages' files", 152_772_457, |l| {
         &mut l.parsed
     }),
-    ("the parts of its packages' files", 9_499_374, |l| {
+    ("the parts of its packages' files", 43_433_184, |l| {
         &mut l.parsed_parts
     }),
-    ("the ranges of its packages' versions", 12_203_197, |l| {
+    ("the ranges of its packages' versions", 32_754_938, |l| {
         &mut l.steps
     }),
 ];
 
 /// Every limit holds, at the figure it is set to: a registry that takes
 /// one more is refused with the limit's name and the setting that raises
-/// it. The defaults leave General at least twice its size, and at most 40
-/// times.
+/// it. The defaults leave General at least four times its size, and at most
+/// 40 times; what bounds the memory, twice.
 #[test]
 fn every_limit_of_a_registry_holds() {
     let open = Limits::default();
     for (what, general, field) in LIMITS {
         let mut limits = open;
         let default = *field(&mut limits);
-        assert!(default >= general * 2, "{what}: {default} for {general}");
+        let memory = [
+            "every version of its packages",
+            "the memory it takes to hold",
+        ];
+        let room = if memory.contains(what) { 2 } else { 4 };
+        assert!(default >= general * room, "{what}: {default} for {general}");
         assert!(default <= general * 40, "{what}: {default} for {general}");
         // The least that takes the registry.
         let (mut refused, mut taken) = (0, default);
@@ -644,7 +703,7 @@ fn every_limit_of_a_registry_holds() {
         assert_eq!(small_registry(&limits), Ok(()), "{what}");
     }
     let mut limits = open;
-    assert!((60_906_166..=40 * 30_453_083).contains(&limits.unpacked));
+    assert!((4 * 155_230_652..=40 * 155_230_652).contains(&limits.unpacked));
     limits.unpacked = 5_000;
     let e = small_registry(&limits).unwrap_err();
     assert!(e.contains("unpacks to more than 5000 bytes"), "{e}");

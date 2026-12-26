@@ -1099,6 +1099,80 @@ async fn a_registry_past_its_bounds_leaves_the_last_good_one() {
     }
 }
 
+/// OpenSeat proxies OpenSeat: a proxy's registry, with a package as large
+/// as General's largest, and a hosted repository's are each read by
+/// another proxy, list what the first lists, and serve its packages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxy_reads_the_registry_another_openseat_serves() {
+    use registry_eco_julia::fixture::general::{Generator, Scale};
+    let large = Generator::new(Scale {
+        packages: 15_083,
+        seed: 9,
+    })
+    .largest();
+    for b in backends() {
+        let g = general().await;
+        let mut files = g.up.registry_files();
+        let mut text = String::from_utf8(files["Registry.toml"].clone()).unwrap();
+        text.push_str(&format!(
+            "\"{}\" = {{ name = \"{}\", path = \"{}\" }}\n",
+            large.uuid, large.name, large.path
+        ));
+        files.insert("Registry.toml".into(), text.into_bytes());
+        for (f, text) in &large.files {
+            files.insert(format!("{}/{f}", large.path), text.clone().into_bytes());
+        }
+        g.up.serve_registry_files(files);
+        let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::proxy(&reg, "first", &g.up.url, json!({})).await;
+        julia::repo(&reg, "internal-jl", "public").await;
+        julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
+        let of = |name: &str| format!("{}/default/{name}", reg.base);
+        for (name, upstream) in [("second", "first"), ("of-hosted", "internal-jl")] {
+            let at = format!("/default/{upstream}");
+            let theirs =
+                julia::wait_registries(&reg, &at, |r| r.len() == 1 && r[0].files.len() > 1).await;
+            julia::proxy(&reg, name, &of(upstream), json!({})).await;
+            let repo = repository(&reg, name).await;
+            reg.state()
+                .repos
+                .sync_index(&repo)
+                .await
+                .unwrap_or_else(|e| panic!("{b:?}: {name}: {e} {:?}", e.detail));
+            let at = format!("/default/{name}");
+            let ours = julia::wait_registries(&reg, &at, |r| {
+                r.len() == 1 && r[0].files.len() == theirs[0].files.len()
+            })
+            .await;
+            assert_eq!(ours[0].uuid, theirs[0].uuid, "{b:?}");
+            for (path, text) in &theirs[0].files {
+                if path != "Registry.toml" {
+                    assert!(ours[0].files[path] == *text, "{b:?}: {name}: {path}");
+                }
+            }
+        }
+        let first = julia::registries_at(&reg, "/default/first", &reg.token).await;
+        let deps = format!(
+            "{}/Deps.toml",
+            registry_eco_julia::name::registry_path(&large.name)
+        );
+        assert!(first.unwrap()[0].files[&deps].len() > 512 << 10, "{b:?}");
+        let hosted = julia::registries_at(&reg, "/default/internal-jl", &reg.token).await;
+        let tree = hosted.unwrap()[0].tree_of("AcmeCore", "0.1.0").unwrap();
+        for (name, uuid, tree) in [
+            ("second", EX, g.tree("Example", "0.2.0")),
+            ("of-hosted", CORE, &tree),
+        ] {
+            let r = get_settled(&reg, &format!("/default/{name}/package/{uuid}/{tree}")).await;
+            assert_eq!(r.status, StatusCode::OK, "{b:?}: {name}");
+            assert_eq!(tree_hash_of(&r.body), tree, "{b:?}: {name}");
+        }
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
 /// A registry whose own text gets into the reason it is refused with (a
 /// path of control characters) fails its sync with that reason, made fit
 /// to store and to show. The job ends its attempt: Postgres takes no NUL,

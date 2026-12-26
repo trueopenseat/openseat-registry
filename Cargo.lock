@@ -2331,6 +2331,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "starlark",
+ "starlark_syntax",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

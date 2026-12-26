@@ -670,6 +670,13 @@ impl Generator {
         }
     }
 
+    /// The package of the most versions: about as many versions, and
+    /// entries in each, as General's largest.
+    pub fn largest(&self) -> Package {
+        let most = (0..self.packages.len()).max_by_key(|i| self.packages[*i].1);
+        self.package(most.unwrap_or_default())
+    }
+
     /// The whole registry.
     pub fn registry(&self) -> Registry {
         let mut files = BTreeMap::new();

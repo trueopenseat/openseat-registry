@@ -103,11 +103,14 @@ tempfile = "3"
 # Process groups of the tools scanner adapters run (registry-worker-kit
 # scan_worker; story 3.4 review): killpg without unsafe code. `fs`: the
 # build runner opens what a build left with O_NOFOLLOW (story 6.1 review).
-nix = { version = "=0.31.4", default-features = false, features = ["signal", "process", "fs"] }
+nix = { version = "=0.31.4", default-features = false, features = ["signal", "process", "fs", "feature"] }
 serde_path_to_error = "=0.1.20"
 # Exact: no stability promise across 0.x; imported only by
 # openseat-starlark-host (AD-11, AD-24; `xtask check-deps`).
 starlark = "=0.14.3"
+# Its lexer: a script's nesting is counted before the parser runs. The
+# version `starlark` itself uses.
+starlark_syntax = "=0.14.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

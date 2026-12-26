@@ -105,8 +105,7 @@
 - **R build targets: eight names, switched by configuration.**
   `[[build.targets]]` takes `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and
   `rhel-8`, each for `x86_64` and `arm64`, with `enabled` and an optional
-  `max_concurrent` per target. This is the registry side only, tested
-  with a fake engine: real builds have run for `ubuntu-24.04-x86_64` alone.
+  `max_concurrent` per target.
   An image digest used for two targets or R minors is now refused
   (`config.invalid`). Queued builds whose target, R minor or image leaves
   the configuration are cancelled instead of waiting for good. When the
@@ -121,10 +120,24 @@
   unyanked package, and the packages of a repository set active again, are
   planned too. A result, built or
   failed, that names another architecture than its target's is refused and
-  records nothing. This version's runner does not name its platform yet: its
-  results are refused for `arm64` targets, and a failure of an `x86_64`
-  target's build on an arm64 host is still recorded. See README.md, "Build
-  targets".
+  records nothing. This version's runner names its platform with every
+  result; one that names none (an older runner) is refused for `arm64`
+  targets only. See README.md, "Build targets".
+
+- **The build runner builds Rocky Linux and arm64 targets.** On `rhel-*`
+  targets it installs system requirements with `dnf` (EPEL, and CRB or
+  PowerTools, enabled for the install). It reports the platform it runs on,
+  and refuses to start when the host, podman and the configured targets are
+  not of one architecture; an image of another architecture is never run.
+  **A runner configured for another architecture's target, which started
+  before, no longer does.** There is a static runner archive for arm64
+  hosts. CI has built a fixture closure of ten packages for R 4.5 on each of
+  the eight targets, on GitHub's hosted runners (run 51678078206,
+  2026-12-24); no reference build, and no build on another arm64 host, has
+  run.
+
+- **`coverage-install-sample.sh --sysreqs`** installs each sampled binary's
+  recorded system requirements in its container first.
 
 ### Fixed
 
@@ -156,9 +169,23 @@
   are not built again; the provenance of one built before this release lists
   the package's own system requirements only, which is what was installed.
   Runners need no upgrade.
+- **A Starlark script whose text nests more than 1000 deep is refused.** Such
+  a script could end the server. It is refused like any script that does not
+  parse, for a repository type and for a policy. What counts, and what to
+  write instead of a very long `or`, `+` or `elif`, is in the extension
+  guide (`openseat-registry ext guide`, "Rules that keep a type safe"). A
+  stored type script that is refused at the start is replaced by the bundled
+  one: this is logged and recorded, and the stored script is not tried
+  again. See README.md, before "Workspace".
 
 ### Known limitations
 
+- **A Starlark script can still end the server by the values it makes.** Two
+  ways are known: a value nested tens of thousands deep that the script
+  keeps or prints, and one very large allocation (`[0] * 2147483647`).
+  Neither is stopped by the limits of an evaluation. Only an installation
+  admin, or whoever writes the script files that the configuration names,
+  can supply a script.
 - **R binary builds that went dead for infrastructure are retried on a
   schedule** (`[build] retry_after`, default 1 h, doubling per retry up to
   `retry_max`, default 24 h). Such a build is never negative-cached; the
