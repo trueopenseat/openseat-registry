@@ -310,6 +310,10 @@ fixture scale is measured in 1.0; a General-scale run is a release gate).
 Read its `/registries` once, or wait for its first scheduled sync, before
 pointing depots at it.
 
+**Upgrade every node before Julia clients use a proxy.** Nodes of an
+earlier build answer `404` for versions of a proxy that a newer one synced
+(see the release notes).
+
 **Serve Pkg over HTTP/1.1 end to end.** Pkg prints a failed download's
 status line and never its body, so the registry puts the error code in the
 HTTP/1 reason phrase (`HTTP/1.1 403 artifact.quarantined`). A TLS front

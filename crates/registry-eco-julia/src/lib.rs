@@ -474,6 +474,10 @@ impl RepoType for JuliaType {
         Some("julia.case_twin")
     }
 
+    fn files_under_alias(&self, key: &str, files: &[MemberFileView]) -> Vec<(String, String)> {
+        render::under_alias(key, files)
+    }
+
     fn renders_aliases(&self) -> bool {
         true
     }

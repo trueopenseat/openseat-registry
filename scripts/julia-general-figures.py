@@ -84,6 +84,7 @@ def read(root):
             "jll": p["name"].endswith("_jll"),
             "versions": sorted(listed, key=lambda v: (base[v], v)),
             "yanked": sum(bool(x.get("yanked")) for x in listed.values()),
+            "repeats": len(listed) - len({x["git-tree-sha1"] for x in listed.values()}),
             "base": base,
             "bases": bases,
             "said": said,
@@ -222,6 +223,12 @@ def main():
                 "build_versions": sum("+" in v for p in ps for v in p["versions"]),
                 "pre_release_versions": sum("-" in v.split("+")[0] for p in ps for v in p["versions"]),
                 "yanked": sum(p["yanked"] for p in ps),
+                # Packages that name one tree in several versions, and the
+                # versions beyond the first of each tree.
+                "shared_trees": {
+                    "packages": sum(p["repeats"] > 0 for p in ps),
+                    "versions": sum(p["repeats"] for p in ps),
+                },
                 "registry_files": files,
                 "bytes": dict(sorted(bytes_of.items())),
                 "range_keys": dict(forms.most_common()),
