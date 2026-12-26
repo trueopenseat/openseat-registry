@@ -12,6 +12,7 @@ pub mod federation;
 pub mod identity;
 pub mod imports;
 pub mod jobs;
+pub mod links;
 pub mod reopen;
 pub mod signin_logs;
 pub mod supersede;
@@ -126,6 +127,7 @@ where
     build::release_sources_are_planned_and_found(&open().await).await;
     imports::import_sources_and_binary_imports(&open().await).await;
     supersede::a_rebuild_takes_the_name_over(&open().await).await;
+    supersede::a_superseded_file_is_read_for_what_it_names(&open().await).await;
     supersede::a_lost_race_writes_nothing(&open().await).await;
     supersede::an_unpublished_source_gets_no_rebuild(&open().await).await;
     supersede::only_built_binaries_are_superseded(&open().await).await;
@@ -134,6 +136,9 @@ where
     supersede::a_verdict_in_between_is_seen(&open().await).await;
     supersede::a_move_between_two_pages_is_not_missed(&open().await).await;
     supersede::one_name_two_rebuilds(&open().await).await;
+    links::links_are_written_with_the_staging(&open().await).await;
+    links::unread_files_are_found_until_read(&open().await).await;
+    links::a_better_reader_reads_again(&open().await).await;
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
     concurrency::concurrent_leases_grant_each_job_once(&open().await).await;
@@ -387,6 +392,7 @@ pub(crate) async fn enqueue<S: Store>(s: &S, jobs: Vec<NewJob>, now: i64) {
             trust: vec![],
             builds: vec![],
             result: None,
+            links: None,
         },
         now,
     )

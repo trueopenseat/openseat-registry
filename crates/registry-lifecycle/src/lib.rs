@@ -851,7 +851,8 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     /// staged file, such as its verified attestations: story 7.2 code
     /// review F3) written in the same transaction as the new decision: a
     /// stage that does not commit (the file is claimed, the decision
-    /// exists) writes none of it.
+    /// exists) writes none of it. What the file names ([`Outbox::links`],
+    /// E09 story 4) is written when the decision exists, too.
     #[allow(clippy::too_many_arguments)]
     pub async fn stage_with(
         &self,
@@ -993,6 +994,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
             ob.events.extend(extra.events.iter().cloned());
             ob.jobs.extend(extra.jobs.iter().cloned());
             ob.trust.extend(extra.trust.iter().cloned());
+            ob.links.clone_from(&extra.links);
             let write = StageWrite {
                 blob: Blob {
                     digest: blob.digest(),
