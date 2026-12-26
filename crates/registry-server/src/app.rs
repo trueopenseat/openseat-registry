@@ -976,6 +976,7 @@ pub async fn start_with_apis(
         repos: repos.clone(),
         clock: clock.clone(),
         url_margin: config.blob_urls.margin.0,
+        scratch,
         blobs: blobs.clone(),
         metrics: Metrics::global(),
         leased_at: std::sync::Mutex::default(),
