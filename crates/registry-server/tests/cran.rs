@@ -1245,6 +1245,11 @@ async fn a_proxy_root_read_syncs_within_the_hold() {
         .await;
 
         // Synced once, then the upstream goes away: what is known serves.
+        // The virtual's root can be rendered before the proxy's own.
+        reg.wait_text("/default/cran-proxy/src/contrib/PACKAGES", |t| {
+            t.contains("Package: newpkg")
+        })
+        .await;
         let before = reg.get("/default/cran-proxy/src/contrib/PACKAGES").await;
         assert!(text(&before).contains("newpkg"), "{}", text(&before));
         up.stop();

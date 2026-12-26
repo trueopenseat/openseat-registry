@@ -1231,3 +1231,257 @@ async fn review_fresh_observations_without_a_document_are_rendered() {
         up.stop();
     }
 }
+
+/// `ddtrace` has 48,000 files on PyPI, on a page of 31 MB (December 2026):
+/// a proxy lists a project with a page of that size, and so do a virtual
+/// over it and a proxy of that OpenSeat. (Fewer files here, each with a long
+/// URL; the codec's own test reads as many.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_of_very_many_files_is_listed() {
+    const FILES: usize = 12_000;
+    let name = |i: usize| {
+        let (version, tag) = (i / 48, i % 48);
+        format!(
+            "large-1.{version}.0-cp3{tag}-cp3{tag}-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+        )
+    };
+    let url = |i: usize| format!("/files/{:0>2000}/{}", i, name(i));
+    let hash = |i: usize| format!("{i:064x}");
+    let json = (0..FILES).map(|i| {
+        format!(
+            r#"{{"core-metadata":{{"sha256":"{0}"}},"dist-info-metadata":{{"sha256":"{0}"}},"filename":"{1}","hashes":{{"sha256":"{0}"}},"provenance":null,"requires-python":">=3.8","size":{i},"upload-time":"2026-01-02T03:04:05.678901Z","url":"{2}","yanked":false}}"#,
+            hash(i),
+            name(i),
+            url(i)
+        )
+    });
+    let json = format!(
+        r#"{{"files":[{}],"meta":{{"api-version":"1.4"}},"name":"large"}}"#,
+        json.collect::<Vec<_>>().join(",")
+    );
+    assert!(json.len() > 28 << 20, "{} bytes", json.len());
+    for b in backends() {
+        let up = FakePypi::start().await;
+        up.set_page(
+            "large",
+            "application/vnd.pypi.simple.v1+json",
+            json.clone().into(),
+        );
+        let (reg, _) = pypi::start(b, false, "").await;
+        proxy(&reg, "first", &up, json!({ "allow_unscanned": true })).await;
+        let listed = async |repo: &str| {
+            let path = format!("/default/{repo}/simple/large/");
+            let mut page = pypi::json_page(&reg, &path).await;
+            // A virtual's page is there once its render job has run.
+            for _ in 0..600 {
+                if page.status != StatusCode::NOT_FOUND {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                page = pypi::json_page(&reg, &path).await;
+            }
+            assert_eq!(page.status, StatusCode::OK, "{b:?} {repo}: {}", page.json());
+            pypi::filenames(&page.json()).len()
+        };
+        assert_eq!(listed("first").await, FILES);
+        let over = json!({ "members": ["first"] });
+        pypi::repo(&reg, "over", "virtual", "public", over).await;
+        assert_eq!(listed("over").await, FILES);
+        let config = json!({
+            "upstream": { "url": format!("{}/default/over/simple", reg.base) },
+            "allow_unscanned": true,
+        });
+        pypi::repo(&reg, "second", "proxy", "public", config).await;
+        assert_eq!(listed("second").await, FILES);
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// How many files a version has in [`page_of`].
+const A_VERSION: usize = 12;
+
+/// A page of `files` files of `project`, versions `v.0`, `v.1`, …, in JSON.
+fn page_of(project: &str, v: &str, files: usize) -> Vec<u8> {
+    let files = (0..files).map(|i| {
+        format!(
+            r#"{{"filename":"{project}-{v}.{}-cp3{i}-cp3{i}-any.whl","hashes":{{"sha256":"{i:064x}"}},"url":"/f/{i}"}}"#,
+            i / A_VERSION
+        )
+    });
+    let files = files.collect::<Vec<_>>().join(",");
+    format!(r#"{{"files":[{files}],"name":"{project}"}}"#).into_bytes()
+}
+
+/// Many clients that wait for one stale page get one read of the upstream
+/// and one render between them, from a proxy and from a virtual over it; a
+/// read of a fresh page loads none of the project's files, and its newest
+/// version is pre-scanned once, and again once there is a newer one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_projects_files_are_loaded_once_for_all_who_wait() {
+    const FILES: usize = 1_200;
+    const JSON: &str = "application/vnd.pypi.simple.v1+json";
+    for b in backends() {
+        let up = FakePypi::start().await;
+        up.set_page("large", JSON, page_of("large", "1", FILES));
+        let clock = Arc::new(OffsetClock::at(parse_utc_date(DAY).unwrap()));
+        let dir = tempfile::tempdir().unwrap();
+        // It runs no job: a render job loads the files too.
+        let text = common::config_text_with(b, dir.path(), &pypi::scanner()).await;
+        let serve = "listen = \"127.0.0.1:0\"\nroles = [\"serve\"]";
+        let text = text.replacen("listen = \"127.0.0.1:0\"", serve, 1);
+        let types = registry_server::app::type_registry();
+        let reg = common::start_text_clocked(b, dir, &text, types, clock.clone()).await;
+        let (state, now) = (reg.state(), parse_utc_date(DAY).unwrap());
+        let made = proxy(&reg, "p", &up, json!({ "allow_unscanned": true })).await;
+        let id: registry_types::id::RepoId = made["id"].as_str().unwrap().parse().unwrap();
+        pypi::repo(&reg, "v", "virtual", "public", json!({ "members": ["p"] })).await;
+        let proxied = {
+            use registry_store::RepositoryRepo;
+            state.store.repository(id).await.unwrap().unwrap()
+        };
+        // The pre-scan writes its jobs after it has loaded the files.
+        let fetches = async |want: usize| {
+            use registry_store::JobRepo;
+            let mut n = 0;
+            for _ in 0..600 {
+                let kind = Some("proxy.fetch");
+                let jobs = state.store.list_jobs(None, kind, None, 9_999).await;
+                n = jobs.unwrap().len();
+                if n >= want {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_eq!(n, want, "{b:?}");
+        };
+        let loaded = || state.repos.observations_read();
+        // The pre-scan runs beside the answer.
+        let settled = async |want: usize| {
+            for _ in 0..600 {
+                if loaded() >= want as u64 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            // Its own work after that takes milliseconds.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            // One more finds nothing left to do, however often.
+            for _ in 0..2 {
+                assert_eq!(state.repos.prescan(&proxied, "large").await.unwrap(), 0);
+            }
+            assert_eq!(loaded(), want as u64, "{b:?}");
+        };
+        let mut want = 0;
+        for (hours, repo) in [(0, "p"), (1, "v"), (2, "p"), (3, "v")] {
+            clock.set(now + hours * HOUR);
+            let path = format!("/default/{repo}/simple/large/");
+            let held = up.hold_pages().await;
+            let hits = up.page_hits();
+            let readers = futures_util::future::join_all((0..8).map(|_| json_page(&reg, &path)));
+            let release = async {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                drop(held);
+            };
+            let (pages, ()) = tokio::join!(readers, release);
+            for page in &pages {
+                assert_eq!(page.status, StatusCode::OK, "{b:?} {repo}: {}", page.json());
+                assert_eq!(filenames(&page.json()).len(), FILES);
+                assert_eq!(page.headers["etag"], pages[0].headers["etag"]);
+            }
+            assert_eq!(up.page_hits() - hits, 1, "{b:?} {repo}");
+            // The render's and the pre-scan's.
+            want += 2 * FILES;
+            settled(want).await;
+            // Fresh now: a whole answer and a 304.
+            assert_eq!(json_page(&reg, &path).await.status, StatusCode::OK);
+            let etag = pages[0].headers["etag"].to_str().unwrap();
+            let again = reg
+                .http
+                .get(format!("{}{path}", reg.base))
+                .bearer_auth(&reg.token)
+                .header("accept", JSON)
+                .header("if-none-match", etag)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(again.headers()["etag"], etag);
+            settled(want).await;
+        }
+        fetches(A_VERSION).await;
+        up.set_page("large", JSON, page_of("large", "2", FILES));
+        clock.set(now + 4 * HOUR);
+        let page = json_page(&reg, "/default/p/simple/large/").await;
+        assert!(filenames(&page.json())[0].starts_with("large-2."));
+        settled(want + 2 * FILES).await;
+        fetches(2 * A_VERSION).await;
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// `[limits] max_upstream_files`: a project of more files is refused with a
+/// message that says so, before and after its page is parsed, in either
+/// form; one that grows past it goes on as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_of_too_many_files_is_refused() {
+    const JSON: &str = "application/vnd.pypi.simple.v1+json";
+    let html = |n: usize| {
+        let links = (0..n).map(|i| format!("<a href=/f/{i}>html-1.0-cp3{i}-cp3{i}-any.whl</a>"));
+        links.collect::<Vec<_>>().join("\n").into_bytes()
+    };
+    // Its names are not seen until the page is parsed.
+    let hidden = |n: usize| {
+        let page = String::from_utf8(page_of("hidden", "1.0", n)).unwrap();
+        page.replace("filename", "file\\u006eame").into_bytes()
+    };
+    for b in backends() {
+        let up = FakePypi::start().await;
+        let clock = Arc::new(OffsetClock::at(parse_utc_date(DAY).unwrap()));
+        let dir = tempfile::tempdir().unwrap();
+        let mut text = common::config_text_with(b, dir.path(), &pypi::scanner()).await;
+        text += "\n[limits]\nmax_upstream_files = 100\n";
+        let types = registry_server::app::type_registry();
+        let reg = common::start_text_clocked(b, dir, &text, types, clock.clone()).await;
+        proxy(&reg, "p", &up, json!({ "allow_unscanned": true })).await;
+        let read =
+            async |project: &str| json_page(&reg, &format!("/default/p/simple/{project}/")).await;
+        for (project, kind, most, more) in [
+            (
+                "json",
+                JSON,
+                page_of("json", "1.0", 100),
+                page_of("json", "1.0", 101),
+            ),
+            ("html", "text/html", html(100), html(101)),
+            ("hidden", JSON, hidden(100), hidden(101)),
+        ] {
+            up.set_page(project, kind, more.clone());
+            let r = read(project).await;
+            assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{b:?} {project}");
+            let e = r.json();
+            assert_eq!(e["code"], "proxy.upstream_unreachable", "{e}");
+            let message = e["detail"].as_str().unwrap();
+            let limit = "101 files upstream, more than `[limits] max_upstream_files` (100)";
+            assert!(message.contains(limit), "{message}");
+            up.set_page(project, kind, most);
+            let r = read(project).await;
+            assert_eq!(filenames(&r.json()).len(), 100, "{b:?} {project}");
+            up.set_page(project, kind, more);
+        }
+        clock.set(parse_utc_date(DAY).unwrap() + HOUR);
+        let hits = up.page_hits();
+        for project in ["json", "html", "hidden"] {
+            let r = read(project).await;
+            assert_eq!(
+                filenames(&r.json()).len(),
+                100,
+                "{b:?} {project}: as it was"
+            );
+        }
+        assert_eq!(up.page_hits() - hits, 3, "they were asked for again");
+        reg.stop().await;
+        up.stop();
+    }
+}

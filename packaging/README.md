@@ -247,6 +247,16 @@ out of all proportion is refused before that: an upload with `400`, an
 upstream's as `proxy.upstream_unreachable`, saying that it holds too many
 values (or paragraphs, or links) for its size. Raise it if a real one is refused.
 
+`[limits] max_upstream_files` (default `200000`, at least 1) is the most
+files a proxied package may have upstream, for every repository type. Each
+takes about 10 KB of memory while the package's page is read and rendered;
+`ddtrace`, on PyPI, has 48,000. A package of more is refused as
+`proxy.upstream_unreachable`, with a message that names this setting; a proxy
+that knows the package from before goes on serving what it knows and logs a
+warning. Projects of more than about 4,000 files also share the memory for
+this work: each process reads and renders some 100,000 of their files at once
+(a larger project alone), and the next one waits. Smaller packages never wait.
+
 A package document (`npm publish`) holds its tarball in memory, base64 and
 decoded (about 2.4 times `limits.max_upload`), so it takes one of the
 `limits.max_concurrent_uploads` permits before its body is read, as a raw

@@ -565,6 +565,41 @@ async fn a_refresh_takes_nothing_a_sync_wrote_meanwhile() {
     }
 }
 
+/// The files a project lists no more are deleted some hundred with a
+/// statement, not one each: every other writer waits for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_files_take_few_statements() {
+    let _turn = turn().await;
+    for b in backends() {
+        let (reg, _) = serving(b).await;
+        let repo = proxy(&reg, "cran", "cran", "http://127.0.0.1:1").await;
+        let store = reg.state().store.clone();
+        let file = |i: usize| registry_store::ObservedFile {
+            version: i.to_string(),
+            filename: format!("p_{i}.tar.gz"),
+            url: format!("http://u/{i}"),
+            upstream_sha256: None,
+            meta: Value::Null,
+            announced: registry_store::UpstreamMeta::default(),
+        };
+        let files: Vec<_> = (0..1_600).map(file).collect();
+        for (listed, most) in [(&files[..], 0), (&files[1_500..], 3), (&files[..0], 1)] {
+            SEEN.lock().unwrap().clear();
+            let ob = registry_store::Outbox::new();
+            store
+                .observe_upstream(repo.id, "p", listed, ob, 1)
+                .await
+                .unwrap();
+            let seen = std::mem::take(&mut *SEEN.lock().unwrap());
+            let of = |s: &&String| s.contains("DELETE FROM upstream_files");
+            let deletes = seen.iter().filter(of).count();
+            assert_eq!(deletes, most, "{b:?}, {} left", listed.len());
+        }
+        assert!(!observed(&reg, &repo).await.contains_key("p"));
+        reg.stop().await;
+    }
+}
+
 /// Two replicas sync one proxy at once on one store, neither knowing of
 /// the other: both end well, and the proxy is as after one sync.
 #[tokio::test(flavor = "multi_thread")]

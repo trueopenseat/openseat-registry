@@ -4,6 +4,7 @@
 use super::*;
 use registry_types::JobState;
 use registry_types::id::JobId;
+use std::collections::BTreeSet;
 
 const T1: i64 = T0 + 60_000;
 
@@ -152,6 +153,38 @@ pub async fn an_added_observation_removes_nothing<S: Store>(s: &S) {
         ]
     );
     assert_eq!(s.upstream_checked_at(r.id, "pkg").await.unwrap(), Some(T1));
+}
+
+/// Of a package with many files, those the upstream lists no more are gone,
+/// and only they: also the one whose name and version two others have.
+pub async fn files_no_longer_listed_are_gone<S: Store>(s: &S) {
+    let o = org("acme");
+    s.insert_org(&o, Outbox::new(), T0).await.unwrap();
+    let (r, other) = (proxy(s, &o, "proxy").await, proxy(s, &o, "other").await);
+    let all: Vec<ObservedFile> = (0..1_300)
+        .map(|i| seen(&(i % 2).to_string(), &format!("f{}", i / 2)))
+        .collect();
+    for (repo, package) in [(r.id, "pkg"), (r.id, "beside"), (other.id, "pkg")] {
+        s.observe_upstream(repo, package, &all, Outbox::new(), T0)
+            .await
+            .unwrap();
+    }
+    let names = async |repo, package: &str| -> BTreeSet<(String, String)> {
+        let files = s.upstream_files(repo, package).await.unwrap();
+        files.into_iter().map(|f| (f.version, f.filename)).collect()
+    };
+    for keep in [1_299, 90, 1, 0] {
+        let listed = &all[1_300 - keep..];
+        s.observe_upstream(r.id, "pkg", listed, Outbox::new(), T1)
+            .await
+            .unwrap();
+        let want = listed
+            .iter()
+            .map(|f| (f.version.clone(), f.filename.clone()));
+        assert_eq!(names(r.id, "pkg").await, want.collect(), "{keep}");
+    }
+    assert_eq!(names(r.id, "beside").await.len(), 1_300);
+    assert_eq!(names(other.id, "pkg").await.len(), 1_300);
 }
 
 /// Written together, packages leave what they leave written one by one:
