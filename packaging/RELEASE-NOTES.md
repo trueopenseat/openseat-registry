@@ -242,7 +242,11 @@
   artifact.quarantined`), in the repository of the quarantine only. A rebuild that the policy
   refuses replaces nothing and is reported by one `binary.supersede_refused`
   event: nobody can approve it, an exemption or a change of the policy lets it
-  in.
+  in. A build is shared by all repositories that hold the source. Where another
+  repository built one with a version of a dependency that yours does not
+  publish, yours keeps the binary it has; for a held binary it builds its own.
+  Once eight such rebuilds are of no use, the same event says so (reason
+  `build.rebuilds_exhausted`).
 
 - **R build cost caps** (`[build]`): `policy` (`hosted`, `on_demand`,
   `ranked`; default all three), `ranked_top` (5000), `max_concurrent` (4),
