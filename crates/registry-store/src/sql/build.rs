@@ -1719,15 +1719,68 @@ impl BuildRepo for SqlStore {
         .await
     }
 
-    async fn unsettled_builds(&self) -> StoreResult<Vec<BuildSubject>> {
+    async fn build_subjects_counted(&self, target: &str) -> StoreResult<Vec<BuildSubject>> {
+        // Four narrow columns and one lookup for a build with its key, of
+        // which there are hundreds of thousands (story 6.5).
+        let rows = sqlx::query(
+            "SELECT s.cache_key AS cache_key, s.package AS package, s.version AS version,
+                s.r_minor AS r_minor,
+                CASE WHEN k.cache_key IS NOT NULL THEN -1
+                    ELSE (SELECT COUNT(*) FROM jobs j JOIN build_attempts a ON a.job_id = j.id
+                        WHERE j.kind = 'build' AND j.idempotency_key = s.cache_key) END AS tries
+             FROM build_subjects s LEFT JOIN build_keys k ON k.cache_key = s.cache_key
+             WHERE s.target = $1",
+        )
+        .bind(target.to_owned())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        let brief = |r: &AnyRow| -> StoreResult<BuildSubject> {
+            let tries: i64 = get(r, "tries")?;
+            Ok(BuildSubject {
+                cache_key: get(r, "cache_key")?,
+                package: get(r, "package")?,
+                version: get(r, "version")?,
+                target: target.to_owned(),
+                r_minor: get(r, "r_minor")?,
+                key_state: (tries < 0).then_some(BuildState::Built),
+                key_failure: None,
+                key_updated_at: None,
+                job_id: None,
+                job_state: None,
+                parked: false,
+                last_error: None,
+                finished_at: None,
+                dead_result: None,
+                subject_digest: None,
+                retries: 0,
+                attempts: tries.max(0),
+            })
+        };
+        let mut out: Vec<BuildSubject> = rows.iter().map(brief).collect::<StoreResult<_>>()?;
+        let whole = self.unsettled_builds(Some(target)).await?;
+        let mut whole: HashMap<String, BuildSubject> = whole
+            .into_iter()
+            .map(|s| (s.cache_key.clone(), s))
+            .collect();
+        for s in &mut out {
+            if let Some(w) = whole.remove(&s.cache_key) {
+                *s = w;
+            }
+        }
+        Ok(out)
+    }
+
+    async fn unsettled_builds(&self, target: Option<&str>) -> StoreResult<Vec<BuildSubject>> {
         let sql = format!(
-            "{SUBJECT_SQL} WHERE s.cache_key IN (
+            "{SUBJECT_SQL} WHERE ($1 = '' OR s.target = $1) AND s.cache_key IN (
                 SELECT cache_key FROM build_keys WHERE state = 'failed'
                 UNION SELECT idempotency_key FROM jobs WHERE kind = 'build' AND state = 'dead'
                 UNION SELECT cache_key FROM build_retries)
              ORDER BY s.cache_key"
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(target.unwrap_or_default().to_owned())
             .fetch_all(&self.readers)
             .await
             .map_err(map_error)?;

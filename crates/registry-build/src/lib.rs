@@ -2430,9 +2430,9 @@ impl<S: Store + Send + Sync> Builds<S> {
         self.coverage_report(true).await
     }
 
-    /// The report, with the ranked tier's last rankings when `ranks` (the
-    /// metrics need none).
-    async fn coverage_report(&self, ranks: bool) -> Result<Option<coverage::Report>> {
+    /// The report; the metrics (`whole` false) need its counts only, not the
+    /// ranked tier's last rankings nor why a package is missing.
+    async fn coverage_report(&self, whole: bool) -> Result<Option<coverage::Report>> {
         let Some(c) = self.cfg.coverage.clone() else {
             return Ok(None);
         };
@@ -2440,7 +2440,7 @@ impl<S: Store + Send + Sync> Builds<S> {
         let closure = c.snapshot.closure(c.top);
         let mut targets = Vec::new();
         for t in &self.cfg.targets {
-            let subjects = self.counted_subjects(&t.name).await?;
+            let subjects = self.counted_subjects(&t.name, whole).await?;
             let triages = self.store.build_triages(Some(&t.name)).await?;
             let binaries = self.store.published_binaries(&t.name).await?;
             targets.push(coverage::target_report(
@@ -2465,12 +2465,12 @@ impl<S: Store + Send + Sync> Builds<S> {
             packages_file: c.packages_file.clone(),
             closure,
             current_r_minor: current,
-            ranked_tier: if ranks {
+            ranked_tier: if whole {
                 self.ranked_tier().await?
             } else {
                 Vec::new()
             },
-            releases: if ranks { self.releases().await? } else { None },
+            releases: if whole { self.releases().await? } else { None },
             targets,
         }))
     }
@@ -2560,7 +2560,7 @@ impl<S: Store + Send + Sync> Builds<S> {
         }
         let mut out = Vec::new();
         for t in &self.cfg.targets {
-            let subjects = self.counted_subjects(&t.name).await?;
+            let subjects = self.counted_subjects(&t.name, false).await?;
             let triages = self.store.build_triages(Some(&t.name)).await?;
             let f = failure::failures(&subjects, &triages);
             out.push(TargetMetrics {
@@ -2608,7 +2608,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             ),
             Err(e) => tracing::warn!(error = %e, "writing missing build subjects failed"),
         }
-        let subjects = self.store.unsettled_builds().await?;
+        let subjects = self.store.unsettled_builds(None).await?;
         let mut retried: HashSet<String> = HashSet::new();
         for s in &subjects {
             if retried.len() >= MAX_RETRIES_PER_SWEEP {
@@ -3082,8 +3082,17 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// The build subjects of `target` that are counted: not those of
     /// Bioconductor releases while they are switched off (story 6.5, scope
     /// section 6.3).
-    async fn counted_subjects(&self, target: &str) -> Result<Vec<registry_store::BuildSubject>> {
-        let mut out = self.store.build_subjects(Some(target)).await?;
+    /// `whole`: with all that is known of each, not what counting needs.
+    async fn counted_subjects(
+        &self,
+        target: &str,
+        whole: bool,
+    ) -> Result<Vec<registry_store::BuildSubject>> {
+        let mut out = if whole {
+            self.store.build_subjects(Some(target)).await?
+        } else {
+            self.store.build_subjects_counted(target).await?
+        };
         out.retain(|s| self.cfg.builds_for(Family::of_key(&s.cache_key)));
         Ok(out)
     }

@@ -406,6 +406,37 @@ pub async fn builds_written_in_sets_end_alike<S: Store>(s: &S) {
     let (set, one) = (ends.pop().unwrap(), ends.pop().unwrap());
     assert_eq!(set.0, one.0);
     assert_eq!(set.1, one.1);
+    // Built, failed, dead, leased and waiting ones, for counting.
+    s.fill_build_subjects().await.unwrap();
+    counted_alike(s, "ubuntu-24.04-x86_64").await;
+}
+
+/// The build subjects of `target` read for counting: all of them, whole
+/// where one is not settled, and else with what is counted.
+async fn counted_alike<S: Store>(s: &S, target: &str) {
+    let mut counted = s.build_subjects_counted(target).await.unwrap();
+    counted.sort_by(|a, b| a.cache_key.cmp(&b.cache_key));
+    let whole = s.build_subjects(Some(target)).await.unwrap();
+    let unsettled = s.unsettled_builds(Some(target)).await.unwrap();
+    assert!(unsettled.iter().all(|u| counted.contains(u)));
+    let built = |b: &crate::model::BuildSubject| b.key_state == Some(BuildState::Built);
+    let brief = |all: &[crate::model::BuildSubject]| -> Vec<String> {
+        let one = |b: &crate::model::BuildSubject| {
+            let tries = if b.key_state.is_some() { 0 } else { b.attempts };
+            format!(
+                "{} {} {} {} {} built {} tries {tries}",
+                b.cache_key,
+                b.package,
+                b.version,
+                b.target,
+                b.r_minor,
+                built(b)
+            )
+        };
+        all.iter().map(one).collect()
+    };
+    assert!(!whole.is_empty());
+    assert_eq!(brief(&counted), brief(&whole));
 }
 
 /// Story 6.2: `build.max_concurrent` and the daily budget's band limit,
@@ -1009,7 +1040,7 @@ pub async fn build_subjects_triage_and_retry<S: Store>(s: &S) {
     assert_eq!(s2.last_error.as_deref(), Some("lease expired"));
     // What a sweep may have to do something about, and nothing else.
     let unsettled = async || {
-        let all = s.unsettled_builds().await.unwrap();
+        let all = s.unsettled_builds(None).await.unwrap();
         all.into_iter().map(|b| b.cache_key).collect::<Vec<_>>()
     };
     assert_eq!(unsettled().await, ["build:s1", "build:s2"]);
@@ -1023,6 +1054,7 @@ pub async fn build_subjects_triage_and_retry<S: Store>(s: &S) {
     s.write_outbox(ob, T0).await.unwrap();
     assert_eq!(s.build_subjects(None).await.unwrap().len(), 3);
     assert_eq!(unsettled().await, ["build:s1", "build:s2"], "it only waits");
+    counted_alike(s, "ubuntu-24.04-x86_64").await;
     // Triage: only the failure as it is now.
     let t = |job, at| BuildTriage {
         job_id: job,
