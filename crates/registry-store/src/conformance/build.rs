@@ -1007,6 +1007,22 @@ pub async fn build_subjects_triage_and_retry<S: Store>(s: &S) {
         (None, Some(JobState::Dead), Some(T0 + 7), 2)
     );
     assert_eq!(s2.last_error.as_deref(), Some("lease expired"));
+    // What a sweep may have to do something about, and nothing else.
+    let unsettled = async || {
+        let all = s.unsettled_builds().await.unwrap();
+        all.into_iter().map(|b| b.cache_key).collect::<Vec<_>>()
+    };
+    assert_eq!(unsettled().await, ["build:s1", "build:s2"]);
+    enqueue(s, vec![target_build("build:z9", "rhel-8-arm64", 60)], T0).await;
+    let mut ob = Outbox::new();
+    ob.build(BuildWrite::Wait {
+        cache_key: "build:z9".into(),
+        deps: vec![],
+        payload: payload("pkgc"),
+    });
+    s.write_outbox(ob, T0).await.unwrap();
+    assert_eq!(s.build_subjects(None).await.unwrap().len(), 3);
+    assert_eq!(unsettled().await, ["build:s1", "build:s2"], "it only waits");
     // Triage: only the failure as it is now.
     let t = |job, at| BuildTriage {
         job_id: job,
@@ -1089,6 +1105,11 @@ pub async fn build_subjects_triage_and_retry<S: Store>(s: &S) {
     );
     let j = s.job(j2.id).await.unwrap().unwrap();
     assert_eq!((j.attempts, j.not_before), (0, T0 + 9));
+    assert_eq!(
+        unsettled().await,
+        ["build:s1", "build:s2"],
+        "retried before"
+    );
     // The triage of the earlier failure stays (it was that failure's).
     assert!(
         !s.triage_build_failure(

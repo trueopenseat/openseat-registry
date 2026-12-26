@@ -2608,7 +2608,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             ),
             Err(e) => tracing::warn!(error = %e, "writing missing build subjects failed"),
         }
-        let subjects = self.store.build_subjects(None).await?;
+        let subjects = self.store.unsettled_builds().await?;
         let mut retried: HashSet<String> = HashSet::new();
         for s in &subjects {
             if retried.len() >= MAX_RETRIES_PER_SWEEP {

@@ -750,6 +750,13 @@ pub trait BuildRepo: Send + Sync {
         &self,
         target: Option<&str>,
     ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildSubject>>> + Send;
+    /// E06 story 6.5: those of [`Self::build_subjects`] that a sweep may
+    /// have to do something about: the key failed, the job is dead, or a
+    /// sweep queued it again before. The rest, most of an installation's
+    /// builds, are built or on their way.
+    fn unsettled_builds(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildSubject>>> + Send;
     /// E06 story 6.3 review: writes the build subject of every build key and
     /// build job that has none, as migration 0025's backfill does (a node of
     /// an older release, which never writes subjects, may plan builds on the

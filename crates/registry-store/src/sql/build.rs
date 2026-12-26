@@ -1719,6 +1719,21 @@ impl BuildRepo for SqlStore {
         .await
     }
 
+    async fn unsettled_builds(&self) -> StoreResult<Vec<BuildSubject>> {
+        let sql = format!(
+            "{SUBJECT_SQL} WHERE s.cache_key IN (
+                SELECT cache_key FROM build_keys WHERE state = 'failed'
+                UNION SELECT idempotency_key FROM jobs WHERE kind = 'build' AND state = 'dead'
+                UNION SELECT cache_key FROM build_retries)
+             ORDER BY s.cache_key"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&self.readers)
+            .await
+            .map_err(map_error)?;
+        rows.iter().map(subject_from).collect()
+    }
+
     async fn fill_build_subjects(&self) -> StoreResult<u64> {
         // Asked every minute and hardly ever needed: whether one is missing
         // is read first, by the keys alone, and no write of the
