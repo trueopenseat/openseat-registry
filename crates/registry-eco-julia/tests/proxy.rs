@@ -97,13 +97,9 @@ fn part(pkg: &str, files: &[MemberFileView]) -> Vec<u8> {
         .bytes
 }
 
-fn assembled(parts: &[Vec<u8>]) -> Vec<Doc> {
-    vec![Doc {
-        key: render::PARTS_KEY.into(),
-        variant: "default".into(),
-        media_type: render::PARTS_TYPE.into(),
-        bytes: parts.join(&b'\n'),
-    }]
+fn assembled(parts: &[Vec<u8>]) -> PartTexts {
+    let named = parts.iter().map(|p| (String::new(), p.clone()));
+    PartTexts::of(named).unwrap()
 }
 
 fn files_of(docs: &[Doc], key_prefix: &str) -> BTreeMap<String, String> {
@@ -210,7 +206,7 @@ fn a_virtual_lists_each_members_registry_and_shadows_later_ones() {
     };
     let hosted_root = MemberRoot {
         ctx: hosted.clone(),
-        assembled: assembled(&[part("Example", &[mine])]),
+        parts: assembled(&[part("Example", &[mine])]),
         claimed: vec![(
             "Hidden".into(),
             format!("pkg:julia/Hidden@1.0.0?uuid={HIDDEN}"),
@@ -229,7 +225,7 @@ fn a_virtual_lists_each_members_registry_and_shadows_later_ones() {
             "/acme/general-proxy",
             "0190a000-0000-7000-8000-000000000002",
         ),
-        assembled: assembled(&parts),
+        parts: assembled(&parts),
         claimed: Vec::new(),
         proxy: true,
     };
@@ -261,7 +257,7 @@ fn a_virtual_lists_each_members_registry_and_shadows_later_ones() {
     assert!(!files.contains_key("I/Impostor/Versions.toml"));
     assert!(files.contains_key("D/Dep/Versions.toml"));
     // The proxy alone (its own path) keeps them all.
-    let own = render::derive(&proxy_root.ctx, &proxy_root.assembled).unwrap();
+    let own = render::derive(&proxy_root.ctx, &proxy_root.parts).unwrap();
     let all = files_of(&own, "registry/");
     assert!(all.contains_key("E/Example/Versions.toml"));
     assert!(all.contains_key("I/Impostor/Versions.toml"));
@@ -280,7 +276,7 @@ fn a_proxy_member_naming_no_registry_lists_none() {
     );
     let member = |ctx: &RenderCtx, proxy| MemberRoot {
         ctx: ctx.clone(),
-        assembled: assembled(&[]),
+        parts: assembled(&[]),
         claimed: Vec::new(),
         proxy,
     };
@@ -323,7 +319,7 @@ fn a_synced_proxy_member_lists_its_registry_even_when_empty() {
     );
     let member = |ctx: &RenderCtx, proxy, parts: &[Vec<u8>]| MemberRoot {
         ctx: ctx.clone(),
-        assembled: assembled(parts),
+        parts: assembled(parts),
         claimed: Vec::new(),
         proxy,
     };
@@ -405,7 +401,8 @@ fn an_artifact_is_its_tree_and_a_dated_view_keeps_the_registry_name() {
         )],
     );
     assert_eq!(docs.len(), 1);
-    let reg = render::registry_files(&ctx("/a/b", "x"), &docs[0].bytes).unwrap();
+    let root = render::derive(&ctx("/a/b", "x"), &assembled(&[docs[0].bytes.clone()])).unwrap();
+    let reg = files_of(&root, "registry/");
     assert_eq!(reg.len(), 1, "Registry.toml only");
     // A dated view's registry has the live one's name and UUID.
     let live = ctx("/acme/internal-jl", "id");

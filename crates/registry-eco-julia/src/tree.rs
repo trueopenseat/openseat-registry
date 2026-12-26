@@ -233,14 +233,28 @@ fn tree_id(entries: &BTreeMap<String, Node>) -> Option<[u8; 20]> {
 pub fn tree_of_files<'a>(
     files: impl IntoIterator<Item = (&'a str, u32, &'a [u8])>,
 ) -> Result<String, String> {
-    let mut tree = Tree::default();
+    let mut tree = TreeHash::default();
     for (path, mode, bytes) in files {
-        let p = member_path(path.as_bytes())?.ok_or("an empty path")?;
-        tree.insert(&p, Node::Blob(mode, blob_id(bytes)))?;
+        tree.add(path, mode, bytes)?;
     }
-    tree_id(&tree.root)
-        .map(hex::encode)
-        .ok_or_else(|| "the tree holds no file".to_owned())
+    tree.end()
+}
+
+/// A tree hash made file by file, of which it keeps the ids alone.
+#[derive(Default)]
+pub struct TreeHash(Tree);
+
+impl TreeHash {
+    pub fn add(&mut self, path: &str, mode: u32, bytes: &[u8]) -> Result<(), String> {
+        let p = member_path(path.as_bytes())?.ok_or("an empty path")?;
+        self.0.insert(&p, Node::Blob(mode, blob_id(bytes)))
+    }
+
+    pub fn end(self) -> Result<String, String> {
+        tree_id(&self.0.root)
+            .map(hex::encode)
+            .ok_or_else(|| "the tree holds no file".to_owned())
+    }
 }
 
 /// A member's git mode: executable when its owner may execute it.

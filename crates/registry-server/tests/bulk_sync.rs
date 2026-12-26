@@ -651,7 +651,15 @@ async fn once(repo_type: &str, root: &str, upstream: &str, packages: usize) {
         r2.unwrap();
         assert_eq!((x, y), (StatusCode::OK, StatusCode::OK), "{b:?}");
         reg.settle().await;
-        for repo in [&p, &v] {
+        // A Julia virtual's root is made of its members': it stores nothing
+        // of a package (PR 3c).
+        let mut with_packages = vec![&p, &v];
+        if repo_type == "julia" {
+            with_packages.pop();
+            let of_v = stored(&reg, &v).await;
+            assert!(of_v.is_empty(), "{b:?}: {of_v:?}");
+        }
+        for repo in with_packages {
             let n = stored(&reg, repo).await;
             assert!(n.len() >= packages, "{b:?} {}: {}", repo.name, n.len());
             let again: Vec<_> = n.iter().filter(|(_, n)| **n != 1).collect();
@@ -722,6 +730,85 @@ async fn a_first_sync_cut_off_while_it_renders_is_finished_by_the_next() {
         }
         reg.stop().await;
         up.stop();
+    }
+}
+
+/// A virtual whose root is made of its members' stores nothing of a
+/// package, drops what an earlier build stored, and follows each member's
+/// root (F764): of a package published in a hosted member no job is queued
+/// for it, and its registry has the version once the member's has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_julia_virtual_follows_its_members_roots_alone() {
+    let _turn = turn().await;
+    for b in backends() {
+        let g = common::julia_upstream::general().await;
+        let dir = tempfile::tempdir().unwrap();
+        let text = common::config_text_with(b, dir.path(), &common::julia::scanner()).await;
+        let reg = common::start_text(b, dir, &text).await;
+        let _scan = common::julia::scanner_for(&reg);
+        common::julia::repo(&reg, "own", "public").await;
+        common::julia::proxy(&reg, "general", &g.up.url, json!({})).await;
+        common::julia::virtual_of(&reg, "all", &["own", "general"]).await;
+        common::julia::wait_registries(&reg, "/default/all", |r| r.len() == 2).await;
+        let publish = async |package| {
+            common::julia::publish(&reg, "own", &package).await;
+            common::julia::wait_registries(&reg, "/default/all", |r| {
+                r.len() == 2 && r[0].lists(&package.name, &package.version)
+            })
+            .await;
+            reg.settle().await;
+        };
+        publish(common::julia::core("0.1.0")).await;
+        publish(common::julia::utils("0.3.0")).await;
+        let (_, before) = reg.state().repos.aggregate_parts();
+        publish(common::julia::core("0.2.0")).await;
+        // The other package's part comes from the registry before.
+        let (_, after) = reg.state().repos.aggregate_parts();
+        assert!(after > before, "{b:?}");
+        let store = reg.state().store.clone();
+        let org = store.org_by_name("default").await.unwrap().unwrap();
+        let v = store.repository_by_name(org.id, "all").await.unwrap();
+        let v = v.unwrap();
+        // An upload queues the package's render in every virtual, whatever
+        // its type; the member's render of the package queues none.
+        let own = store.repository_by_name(org.id, "own").await.unwrap();
+        let own = own.unwrap();
+        assert_eq!(renders(&reg, &v).await, ["AcmeCore", "AcmeUtils"]);
+        let forget = format!("DELETE FROM jobs WHERE repo_id = '{}'", v.id);
+        run_sql(&reg, forget).await;
+        let mut ob = registry_store::Outbox::new();
+        ob.job(registry_store::kinds::render_job(own.id, Some("AcmeCore")));
+        let now = registry_types::time::now_ms();
+        registry_store::LifecycleRepo::write_outbox(&store, ob, now)
+            .await
+            .unwrap();
+        reg.state().jobs.notify_enqueued();
+        reg.settle().await;
+        assert_eq!(renders(&reg, &v).await, [""; 0], "{b:?}");
+        assert!(with_part(&reg, &v).await.is_empty(), "{b:?}");
+        // As an earlier build left it.
+        let part = store.package_parts(own.id, "AcmeCore").await;
+        let mut part = part.unwrap().remove(0);
+        part.repo_id = v.id;
+        part.id = registry_types::id::RowId::new();
+        let blob = registry_store::LifecycleRepo::blob(&store, part.digest)
+            .await
+            .unwrap()
+            .unwrap();
+        store.put_index_doc(&part, &blob).await.unwrap();
+        assert_eq!(with_part(&reg, &v).await.len(), 1, "{b:?}");
+        let ob = reg.state().repos.render_all(&v).await.unwrap();
+        let now = registry_types::time::now_ms();
+        registry_store::LifecycleRepo::write_outbox(&store, ob, now)
+            .await
+            .unwrap();
+        reg.state().jobs.notify_enqueued();
+        reg.settle().await;
+        assert!(with_part(&reg, &v).await.is_empty(), "{b:?}: it is dropped");
+        let regs = common::julia::registries_at(&reg, "/default/all", &reg.token).await;
+        assert!(regs.unwrap()[0].lists("AcmeCore", "0.2.0"), "{b:?}");
+        reg.stop().await;
+        g.up.stop();
     }
 }
 
@@ -1084,7 +1171,10 @@ async fn a_virtual_follows(
         let path = format!("/default/all/{root}");
         let r = reg.get(&path).await;
         let body = String::from_utf8_lossy(&r.body).into_owned();
-        if r.status != StatusCode::SERVICE_UNAVAILABLE {
+        // A Julia virtual renders no package, so its turn delays nothing:
+        // the whole root may be there.
+        let whole = repo_type == "julia" && r.status == StatusCode::OK && listed(&body);
+        if r.status != StatusCode::SERVICE_UNAVAILABLE && !whole {
             partial.push(format!("{b:?}: {} {body:?}", r.status));
         }
         let now = registry_types::time::now_ms();

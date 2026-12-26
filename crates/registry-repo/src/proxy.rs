@@ -68,8 +68,7 @@ pub struct ProxyConfig {
     pub max_doc: u64,
     /// How much an upstream index may say, for a type that bounds it, in
     /// bytes: what its entries come to in the store (`[proxy]
-    /// max_index`; Julia). Its sync may take several times as much memory,
-    /// for the root's render.
+    /// max_index`; Julia).
     pub max_index: u64,
     /// The shortest metadata refresh and sync cadence a repository may
     /// set (`[proxy]`; F22): shorter ones are refused, never clamped.
@@ -915,8 +914,9 @@ impl<S: Store + Send + Sync> Repos<S> {
                 continue;
             };
             let mut shared = std::collections::BTreeSet::new();
+            let by_name = !crate::from_members_roots(&over, self.repo_type(&over)?.as_ref());
             for m in self.members(&over).await? {
-                if m.repo.id != repo.id {
+                if by_name && m.repo.id != repo.id {
                     let theirs = self.package_names(&m.repo).await?;
                     shared.extend(theirs.into_iter().filter(|n| listed.contains(n)));
                 }

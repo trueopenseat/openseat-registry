@@ -6,7 +6,7 @@
 use crate::name;
 use crate::tree;
 use registry_repo::types::{
-    ALIAS_VARIANT, Doc, MemberFileView, MemberRoot, PART_VARIANT, RenderCtx,
+    ALIAS_VARIANT, Doc, MemberFileView, MemberRoot, PART_VARIANT, PartTexts, RenderCtx,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -309,31 +309,44 @@ pub fn registry_name(ctx: &RenderCtx) -> String {
 /// A deterministic `.tar.gz` of `files` (path → bytes), directories
 /// first-come, mode 0755 for directories and 0644 for files, time 0.
 pub fn tarball(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, String> {
-    let gz = flate2::GzBuilder::new()
-        .mtime(0)
-        .write(Vec::new(), flate2::Compression::default());
-    let mut b = tar::Builder::new(gz);
-    b.mode(tar::HeaderMode::Deterministic);
-    let mut dirs: BTreeSet<String> = BTreeSet::new();
-    let err = |e: std::io::Error| format!("writing the registry tarball: {e}");
+    let mut out = Tarball::new();
     for (path, bytes) in files {
-        let mut prefix = String::new();
-        for seg in path
-            .split('/')
-            .collect::<Vec<_>>()
-            .split_last()
-            .map_or(&[][..], |(_, d)| d)
-        {
-            prefix.push_str(seg);
-            prefix.push('/');
-            if dirs.insert(prefix.clone()) {
+        out.file(path, bytes)?;
+    }
+    out.end()
+}
+
+/// [`tarball`], file by file in path order: what is written is compressed.
+struct Tarball {
+    tar: tar::Builder<flate2::write::GzEncoder<Vec<u8>>>,
+    dirs: BTreeSet<String>,
+}
+
+impl Tarball {
+    fn new() -> Self {
+        let gz = flate2::GzBuilder::new()
+            .mtime(0)
+            .write(Vec::new(), flate2::Compression::default());
+        let mut tar = tar::Builder::new(gz);
+        tar.mode(tar::HeaderMode::Deterministic);
+        Self {
+            tar,
+            dirs: BTreeSet::new(),
+        }
+    }
+
+    fn file(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        for (end, _) in path.match_indices('/') {
+            let dir = &path[..=end];
+            if self.dirs.insert(dir.to_owned()) {
                 let mut h = tar::Header::new_gnu();
                 h.set_entry_type(tar::EntryType::Directory);
                 h.set_mode(0o755);
                 h.set_size(0);
                 h.set_mtime(0);
-                b.append_data(&mut h, &prefix, std::io::empty())
-                    .map_err(err)?;
+                self.tar
+                    .append_data(&mut h, dir, std::io::empty())
+                    .map_err(unwritten)?;
             }
         }
         let mut h = tar::Header::new_gnu();
@@ -341,10 +354,17 @@ pub fn tarball(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, String> {
         h.set_mode(0o644);
         h.set_size(bytes.len() as u64);
         h.set_mtime(0);
-        b.append_data(&mut h, path, bytes.as_slice()).map_err(err)?;
+        self.tar.append_data(&mut h, path, bytes).map_err(unwritten)
     }
-    let gz = b.into_inner().map_err(err)?;
-    gz.finish().map_err(err)
+
+    fn end(self) -> Result<Vec<u8>, String> {
+        let gz = self.tar.into_inner().map_err(unwritten)?;
+        gz.finish().map_err(unwritten)
+    }
+}
+
+fn unwritten(e: std::io::Error) -> String {
+    format!("writing the registry tarball: {e}")
 }
 
 /// A registry's identity: its UUID, name and description.
@@ -383,88 +403,122 @@ impl Identity {
     }
 }
 
-/// The packages of an aggregate body (one JSON line each), earliest
-/// claim first, then by name; an artifact's line is no package.
-pub fn parse_parts(parts: &[u8]) -> Result<Vec<Value>, String> {
-    let mut pkgs: Vec<Value> = Vec::new();
-    for line in parts.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-        let v: Value = serde_json::from_slice(line).map_err(|e| format!("a registry part: {e}"))?;
-        if v.get("artifact").is_some() {
+/// What a package's part says of it beside its files; an artifact's part
+/// names no package.
+#[derive(serde::Deserialize)]
+struct Claim {
+    #[serde(default)]
+    artifact: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    first: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    uuid: String,
+    /// Which part it is.
+    #[serde(skip)]
+    part: usize,
+}
+
+/// The registry files in a package's part.
+#[derive(serde::Deserialize)]
+struct Files {
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+}
+
+/// The packages of the parts, earliest claim first, then by name. A
+/// package's files are not kept: together they take far more memory than
+/// the registry that lists them.
+fn claims(parts: &PartTexts) -> Result<Vec<Claim>, String> {
+    let mut out = Vec::new();
+    for (n, text) in parts.iter().enumerate() {
+        let mut claim: Claim = read(&text.map_err(unread)?)?;
+        if claim.artifact.is_some() {
             continue;
         }
-        pkgs.push(v);
-    }
-    pkgs.sort_by(|a, b| {
-        a["first"]
-            .as_i64()
-            .cmp(&b["first"].as_i64())
-            .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
-    });
-    Ok(pkgs)
-}
-
-/// The registry files of the parts (aggregate body: one JSON line per
-/// package, in name order): `Registry.toml` and each package's files
-/// under `<L>/<Name>/`. A package whose UUID an earlier-published package
-/// holds is left out (the earliest claim wins; then by name).
-pub fn registry_files(ctx: &RenderCtx, parts: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let pkgs = parse_parts(parts)?;
-    let id = Identity::of(ctx).ok_or("a proxy that never synced has no registry")?;
-    files_of(&id, pkgs.iter())
-}
-
-/// A registry of identity `id` listing `pkgs` (in claim order).
-fn files_of<'a>(
-    id: &Identity,
-    pkgs: impl Iterator<Item = &'a Value>,
-) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let mut files = BTreeMap::new();
-    let mut listed: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for p in pkgs {
-        let (Some(n), Some(u)) = (p["name"].as_str(), p["uuid"].as_str()) else {
+        if claim.name.is_empty() || claim.uuid.is_empty() {
             return Err("a registry part without name or uuid".to_owned());
-        };
-        if listed.contains_key(u) {
-            continue;
         }
-        let dir = name::registry_path(n);
-        for (f, text) in p["files"].as_object().into_iter().flatten() {
-            files.insert(
-                format!("{dir}/{f}"),
-                text.as_str().unwrap_or_default().as_bytes().to_vec(),
-            );
-        }
-        listed.insert(u.to_owned(), (n.to_owned(), dir));
+        claim.part = n;
+        out.push(claim);
     }
-    let mut reg = String::new();
-    let _ = writeln!(reg, "name = {}", q(&id.name));
-    let _ = writeln!(reg, "uuid = {}", q(&id.uuid));
-    let _ = writeln!(reg, "description = {}", q(&id.description));
-    reg.push_str("\n[packages]\n");
-    for (u, (n, dir)) in &listed {
-        let _ = writeln!(reg, "{} = {{ name = {}, path = {} }}", q(u), q(n), q(dir));
-    }
-    files.insert("Registry.toml".to_owned(), reg.into_bytes());
-    Ok(files)
+    out.sort_by(|a, b| (a.first, &a.name).cmp(&(b.first, &b.name)));
+    Ok(out)
 }
 
-/// The tarball document of a registry and the `registries` line naming it.
-fn tarball_doc(id: &Identity, files: &BTreeMap<String, Vec<u8>>) -> Result<(Doc, String), String> {
-    let hash = tree::tree_of_files(
-        files
-            .iter()
-            .map(|(p, b)| (p.as_str(), tree::MODE_FILE, b.as_slice())),
-    )?;
-    Ok((
-        Doc {
-            key: format!("registry/{}/{hash}", id.uuid),
-            variant: registry_repo::DEFAULT_VARIANT.to_owned(),
-            media_type: "application/gzip".to_owned(),
-            bytes: tarball(files)?,
-        },
-        format!("/registry/{}/{hash}\n", id.uuid),
-    ))
+fn read<'a, T: serde::Deserialize<'a>>(part: &'a [u8]) -> Result<T, String> {
+    serde_json::from_slice(part).map_err(|e| format!("a registry part: {e}"))
 }
+
+fn unread(e: std::io::Error) -> String {
+    format!("reading a registry part: {e}")
+}
+
+/// The tarball document of the registry `id` listing the packages `claims`
+/// (in claim order), and the `registries` line naming it: `Registry.toml`
+/// and each package's files under `<L>/<Name>/`. A package whose UUID an
+/// earlier-published package holds is left out (the earliest claim wins;
+/// then by name). One package's files are in memory at a time.
+fn registry<'a>(
+    id: &Identity,
+    parts: &PartTexts,
+    claims: impl Iterator<Item = &'a Claim>,
+) -> Result<(Doc, String), String> {
+    let mut listed: BTreeMap<&str, &Claim> = BTreeMap::new();
+    for c in claims {
+        listed.entry(&c.uuid).or_insert(c);
+    }
+    let mut index = String::new();
+    let _ = writeln!(index, "name = {}", q(&id.name));
+    let _ = writeln!(index, "uuid = {}", q(&id.uuid));
+    let _ = writeln!(index, "description = {}", q(&id.description));
+    index.push_str("\n[packages]\n");
+    // By the start of their files' paths: files go in path order.
+    let mut dirs: BTreeMap<String, usize> = BTreeMap::new();
+    for (uuid, c) in &listed {
+        let dir = name::registry_path(&c.name);
+        let _ = writeln!(
+            index,
+            "{} = {{ name = {}, path = {} }}",
+            q(uuid),
+            q(&c.name),
+            q(&dir)
+        );
+        dirs.insert(format!("{dir}/"), c.part);
+    }
+    let mut out = Tarball::new();
+    let mut tree = tree::TreeHash::default();
+    let mut file = |path: &str, bytes: &[u8]| {
+        tree.add(path, tree::MODE_FILE, bytes)?;
+        out.file(path, bytes)
+    };
+    let mut index = Some(index);
+    for (dir, part) in &dirs {
+        if dir.as_str() > INDEX_FILE
+            && let Some(index) = index.take()
+        {
+            file(INDEX_FILE, index.as_bytes())?;
+        }
+        let of: Files = read(&parts.read(*part).map_err(unread)?)?;
+        for (name, text) in of.files {
+            file(&format!("{dir}{name}"), text.as_bytes())?;
+        }
+    }
+    if let Some(index) = index {
+        file(INDEX_FILE, index.as_bytes())?;
+    }
+    let hash = tree.end()?;
+    let doc = Doc {
+        key: format!("registry/{}/{hash}", id.uuid),
+        variant: registry_repo::DEFAULT_VARIANT.to_owned(),
+        media_type: "application/gzip".to_owned(),
+        bytes: out.end()?,
+    };
+    Ok((doc, format!("/registry/{}/{hash}\n", id.uuid)))
+}
+
+const INDEX_FILE: &str = "Registry.toml";
 
 fn registries_doc(lines: &str) -> Doc {
     Doc {
@@ -475,26 +529,16 @@ fn registries_doc(lines: &str) -> Doc {
     }
 }
 
-/// The parts aggregate among assembled documents (empty when none).
-fn parts_of(assembled: &[Doc]) -> &[u8] {
-    assembled
-        .iter()
-        .find(|d| d.key == PARTS_KEY && d.variant == registry_repo::DEFAULT_VARIANT)
-        .map_or(&[][..], |d| d.bytes.as_slice())
-}
-
-/// The root documents derived from the assembled parts: the registry
+/// The root documents derived from the packages' parts: the registry
 /// tarball under `registry/<uuid>/<tree-hash>` and `registries` naming it.
 /// A proxy that never synced has no registry identity yet (code review 9.2
 /// F370): its `registries` names none (a read of it is held for the first
 /// sync, then answers that sync's error, before any of this is served).
-pub fn derive(ctx: &RenderCtx, assembled: &[Doc]) -> Result<Vec<Doc>, String> {
-    let pkgs = parse_parts(parts_of(assembled))?;
+pub fn derive(ctx: &RenderCtx, parts: &PartTexts) -> Result<Vec<Doc>, String> {
     let Some(id) = Identity::of(ctx) else {
         return Ok(vec![registries_doc("")]);
     };
-    let files = files_of(&id, pkgs.iter())?;
-    let (doc, line) = tarball_doc(&id, &files)?;
+    let (doc, line) = registry(&id, parts, claims(parts)?.iter())?;
     Ok(vec![doc, registries_doc(&line)])
 }
 
@@ -519,7 +563,7 @@ pub fn derive_virtual(_ctx: &RenderCtx, members: &[MemberRoot]) -> Result<Vec<Do
     let mut uuids: BTreeSet<String> = BTreeSet::new();
     let mut registries: BTreeSet<String> = BTreeSet::new();
     for m in members {
-        let pkgs = parse_parts(parts_of(&m.assembled))?;
+        let pkgs = claims(&m.parts)?;
         // A proxy member's identity is its sync record's; a proxy member
         // without one (never synced) is no registry to list.
         let id = if m.proxy && m.ctx.upstream_index.is_none() {
@@ -527,29 +571,19 @@ pub fn derive_virtual(_ctx: &RenderCtx, members: &[MemberRoot]) -> Result<Vec<Do
         } else {
             Identity::of(&m.ctx)
         };
-        let kept: Vec<&Value> = pkgs
-            .iter()
-            .filter(|p| {
-                let n = p["name"].as_str().unwrap_or_default();
-                let u = p["uuid"].as_str().unwrap_or_default();
-                !names.contains(n) && !uuids.contains(u)
-            })
-            .collect();
         if let Some(id) = id
             && registries.insert(id.uuid.clone())
         {
-            let files = files_of(&id, kept.into_iter())?;
-            let (doc, line) = tarball_doc(&id, &files)?;
+            let kept = pkgs
+                .iter()
+                .filter(|p| !names.contains(&p.name) && !uuids.contains(&p.uuid));
+            let (doc, line) = registry(&id, &m.parts, kept)?;
             docs.push(doc);
             lines.push_str(&line);
         }
-        for p in &pkgs {
-            if let Some(n) = p["name"].as_str() {
-                names.insert(n.to_owned());
-            }
-            if let Some(u) = p["uuid"].as_str() {
-                uuids.insert(u.to_owned());
-            }
+        for p in pkgs {
+            names.insert(p.name);
+            uuids.insert(p.uuid);
         }
         for (n, purl) in &m.claimed {
             names.insert(n.clone());
@@ -565,6 +599,67 @@ pub fn derive_virtual(_ctx: &RenderCtx, members: &[MemberRoot]) -> Result<Vec<Do
 #[cfg(test)]
 mod review_tests {
     use super::*;
+
+    /// The registry of parts read one by one is the one of all its files
+    /// at once: names that sort before, around and after `Registry.toml`
+    /// and beside each other, one UUID claimed twice, an artifact's part.
+    #[test]
+    fn a_registry_written_part_by_part_is_that_of_all_its_files() {
+        let id = Identity {
+            uuid: "23338594-aafe-5451-b93e-139f81909106".into(),
+            name: "General".into(),
+            description: "all".into(),
+        };
+        let uuid = |n: usize| format!("7876af07-990d-54b4-ab0e-{n:012}");
+        let names = [
+            "Ab", "Ab-x", "Ab_jll", "Abc", "R", "Registry", "S", "abd", "z", "Éa",
+        ];
+        let mut parts = Vec::new();
+        let mut files = BTreeMap::new();
+        let mut listed = BTreeMap::new();
+        for (n, name) in names.iter().enumerate() {
+            let own: BTreeMap<String, String> = ["Versions.toml", "Package.toml", "Deps.toml"]
+                .iter()
+                .take(1 + n % 3)
+                .map(|f| ((*f).to_owned(), format!("{f} of {name} \"\n\"")))
+                .collect();
+            // `S` came before `R`, whose UUID it claims.
+            let of = if *name == "S" { 4 } else { n };
+            let first = 100 - n;
+            let part = json!({ "name": name, "uuid": uuid(of), "first": first, "files": own });
+            parts.push(((*name).to_owned(), part.to_string().into_bytes()));
+            if *name == "R" {
+                continue;
+            }
+            let dir = name::registry_path(name);
+            for (f, text) in own {
+                files.insert(format!("{dir}/{f}"), text.into_bytes());
+            }
+            let line = format!(
+                "\"{}\" = {{ name = \"{name}\", path = \"{dir}\" }}\n",
+                uuid(of)
+            );
+            listed.insert(uuid(of), line);
+        }
+        parts.push(("@artifact".into(), br#"{"artifact":"00"}"#.to_vec()));
+        let index = format!(
+            "name = \"General\"\nuuid = \"{}\"\ndescription = \"all\"\n\n[packages]\n{}",
+            id.uuid,
+            listed.into_values().collect::<String>()
+        );
+        files.insert(INDEX_FILE.to_owned(), index.into_bytes());
+        let hash = tree::tree_of_files(
+            files
+                .iter()
+                .map(|(p, b)| (p.as_str(), tree::MODE_FILE, b.as_slice())),
+        )
+        .unwrap();
+
+        let parts = PartTexts::of(parts).unwrap();
+        let (doc, line) = registry(&id, &parts, claims(&parts).unwrap().iter()).unwrap();
+        assert_eq!(line, format!("/registry/{}/{hash}\n", id.uuid));
+        assert_eq!(doc.bytes, tarball(&files).unwrap());
+    }
 
     /// Code review 9.2 F367: an upstream dependency name that is no bare
     /// key is written quoted, so the file stays the TOML it says.

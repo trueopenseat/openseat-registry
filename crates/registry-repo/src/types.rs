@@ -5,6 +5,7 @@
 //! (INV-7) and no type can run package code in the server (INV-2). E04
 //! puts a Starlark type behind the same trait.
 
+pub use crate::texts::PartTexts;
 use registry_types::{Error, RegistryCode};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -1685,16 +1686,15 @@ pub struct DerivedKeys {
 
 /// A member of a virtual as its derived root documents see it
 /// ([`RepoType::derive_virtual_root`]; story 9.2).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct MemberRoot {
     /// The member's own live render context (its base path, id and
     /// parameters), whichever view of the virtual renders.
     pub ctx: RenderCtx,
-    /// The member's assembled aggregate documents for the view rendered
-    /// (live: as its last root render stored them; dated: as of the day),
-    /// each holding only the parts of packages the virtual's and the
-    /// member's allowlists let through.
-    pub assembled: Vec<Doc>,
+    /// The parts of the member's packages for the view rendered (live: as
+    /// its last root render stored them; dated: as of the day), only those
+    /// the virtual's and the member's allowlists let through.
+    pub parts: PartTexts,
     /// The `(package, purl)` of every file the member claims (a current
     /// decision that is not `rejected`; dated: of the names claimed by
     /// the day), allowlists applied: a quarantined package still holds its
@@ -1828,11 +1828,12 @@ pub trait RepoType: Send + Sync + 'static {
     fn files_under_alias(&self, _key: &str, _files: &[MemberFileView]) -> Vec<(String, String)> {
         Vec::new()
     }
-    /// Root documents derived from the assembled aggregate documents of a
-    /// live root render (story 9.1: Julia's registry tarball, named by its
-    /// own tree hash, and `registries`, which names it). Native types
-    /// only; none by default.
-    fn derive_root(&self, _ctx: &RenderCtx, _assembled: &[Doc]) -> Result<Vec<Doc>, TypeError> {
+    /// Root documents derived from the parts of the type's aggregate (story
+    /// 9.1: Julia's registry tarball, named by its own tree hash, and
+    /// `registries`, which names it). Native types only, with one
+    /// aggregate of plain joined parts; none by default. The parts are
+    /// never all in memory: read them one after another.
+    fn derive_root(&self, _ctx: &RenderCtx, _parts: &PartTexts) -> Result<Vec<Doc>, TypeError> {
         Ok(Vec::new())
     }
     /// The keys [`RepoType::derive_root`] writes: a stored document whose

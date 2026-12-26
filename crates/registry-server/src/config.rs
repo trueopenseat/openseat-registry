@@ -455,9 +455,8 @@ pub struct ProxyCfg {
     pub min_sync: Dur,
     /// How much a Julia registry a proxy reads may say, about: what the
     /// entries of all its versions come to in the store. It does not limit
-    /// memory: a sync of a registry made to be costly can take about four
-    /// times as much. The registry's other limits grow with it
-    /// past the default. A larger registry fails the sync
+    /// the process's memory. The registry's other limits grow with it past
+    /// the default. A larger registry fails the sync
     /// (`julia.bad_registry`) and the proxy keeps the one it has.
     pub max_index: Size,
 }

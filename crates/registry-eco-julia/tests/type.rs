@@ -183,17 +183,7 @@ fn a_package_renders_a_part_and_aliases() {
     );
     let part = docs.iter().find(|d| d.variant == PART_VARIANT).unwrap();
     assert_eq!(part.key, render::PARTS_KEY);
-    let reg = t
-        .derive_root(
-            &ctx(),
-            &[Doc {
-                key: render::PARTS_KEY.into(),
-                variant: "default".into(),
-                media_type: render::PARTS_TYPE.into(),
-                bytes: part.bytes.clone(),
-            }],
-        )
-        .unwrap();
+    let reg = t.derive_root(&ctx(), &texts(&[&part.bytes])).unwrap();
     let registries = reg.iter().find(|d| d.key == "registries").unwrap();
     let line = String::from_utf8(registries.bytes.clone()).unwrap();
     let tarball = reg.iter().find(|d| d.key.starts_with("registry/")).unwrap();
@@ -237,20 +227,19 @@ fn a_package_renders_a_part_and_aliases() {
                 base_path: "/default/renamed".into(),
                 ..ctx()
             },
-            &[Doc {
-                key: render::PARTS_KEY.into(),
-                variant: "default".into(),
-                media_type: render::PARTS_TYPE.into(),
-                bytes: part.bytes.clone(),
-            }],
+            &texts(&[&part.bytes]),
         )
         .unwrap();
     assert!(again[0].key.starts_with(&format!("registry/{ruuid}/")));
     assert_eq!(
-        t.derive_root(&ctx(), &[]).unwrap().len(),
+        t.derive_root(&ctx(), &texts(&[])).unwrap().len(),
         2,
         "an empty registry"
     );
+}
+
+fn texts(parts: &[&[u8]]) -> PartTexts {
+    PartTexts::of(parts.iter().map(|p| (String::new(), p.to_vec()))).unwrap()
 }
 
 #[test]
@@ -268,17 +257,8 @@ fn an_earlier_package_keeps_its_uuid() {
                 .bytes,
         );
     }
-    let body = [parts[1].clone(), b"\n".to_vec(), parts[0].clone()].concat();
     let reg = t
-        .derive_root(
-            &ctx(),
-            &[Doc {
-                key: render::PARTS_KEY.into(),
-                variant: "default".into(),
-                media_type: render::PARTS_TYPE.into(),
-                bytes: body,
-            }],
-        )
+        .derive_root(&ctx(), &texts(&[&parts[1], &parts[0]]))
         .unwrap();
     let files = untar(&reg[0].bytes);
     assert!(files.contains_key("A/Alpha/Package.toml"));

@@ -14,6 +14,7 @@ registry-types.workspace = true
 flate2.workspace = true
 hex.workspace = true
 semver.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 tar.workspace = true
