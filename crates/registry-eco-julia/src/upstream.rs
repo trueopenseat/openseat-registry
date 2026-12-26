@@ -449,9 +449,9 @@ impl Package {
             most = most.saturating_add(all);
             text = text.saturating_add(wrote);
         }
-        budget.write(text)?;
         self.size = most;
-        budget.keep(&self.name, most)
+        budget.keep(&self.name, most)?;
+        budget.write(text)
     }
 }
 

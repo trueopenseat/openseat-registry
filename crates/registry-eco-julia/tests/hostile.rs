@@ -442,7 +442,7 @@ const CASES: &[Case] = &[
     (
         "many packages of many versions and dependencies",
         256,
-        "every version of its packages",
+        "rendered to",
         || {
             let all: Vec<_> = (0..4_000).map(|i| (format!("P{i}"), "X".into())).collect();
             let files = vec![
