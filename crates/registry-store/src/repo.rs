@@ -1852,6 +1852,22 @@ pub trait LinkRepo: Send + Sync {
         retry_dead: Millis,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<ArtifactId>>> + Send;
+    /// The first link, by target, of `artifact` whose target's current
+    /// decision is `quarantined` in a repository of `scope`. The target is
+    /// found by its package name, not its digest. Every recorded link
+    /// counts, whether or not the file may name others.
+    fn quarantined_link(
+        &self,
+        artifact: ArtifactId,
+        scope: &LinkScope,
+    ) -> impl Future<Output = StoreResult<Option<FileLink>>> + Send;
+    /// The first file, by package and version, that names `target` and whose
+    /// current decision is `quarantined` in a repository of `scope`.
+    fn quarantined_namer(
+        &self,
+        target: &str,
+        scope: &LinkScope,
+    ) -> impl Future<Output = StoreResult<Option<Namer>>> + Send;
     /// The coverage of the files `repo` holds; of every repository's of
     /// `repo_type` without one. It reads a row per file: not for every
     /// request of a large repository.

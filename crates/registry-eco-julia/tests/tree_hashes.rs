@@ -328,3 +328,54 @@ fn the_walk_keeps_the_artifact_files() {
     let twins = [file("Artifacts.toml", "a"), file("ARTIFACTS.toml", "b")];
     assert!(walk(tgz(&twins).as_slice()).is_err());
 }
+
+/// A spelling can be of any length: the characters HFS+ ignores do not count
+/// (ruling 4B-F11). One whose path is too long to keep leaves a gap.
+#[test]
+fn a_long_spelling_of_a_name_is_read_too() {
+    let src = file("src/A.jl", "module A end\n");
+    let walked = |m: Member| {
+        let before = walk(tgz(&[m.clone(), src.clone()]).as_slice()).unwrap();
+        let after = walk(tgz(&[src.clone(), m]).as_slice()).unwrap();
+        assert_eq!(before.artifacts, after.artifacts);
+        after.artifacts
+    };
+    let padded = |head: &str, n: usize, tail: &str| format!("{head}{}{tail}", "\u{200c}".repeat(n));
+    // 134 bytes, 200 characters of name, and one byte below the bound.
+    for (head, tail) in [("Artifacts", ".toml"), ("JuliaArtifacts", ".toml")] {
+        for n in [40, 60, (256 - head.len() - tail.len()) / 3] {
+            let name = padded(head, n, tail);
+            assert!(name.len() > 128 && name.len() <= 256);
+            let got = walked(file(&name, "x = 1\n"));
+            assert_eq!(got.files.len(), 1, "{}", name.len());
+            assert_eq!(got.files[0].path, name);
+            assert_eq!(got.files[0].julia, head == "JuliaArtifacts");
+            assert!(!got.more);
+        }
+        for n in [90, 1000] {
+            let got = walked(file(&padded(head, n, tail), "x = 1\n"));
+            assert_eq!((got.files.len(), got.more), (0, true), "{n}");
+        }
+    }
+    for (path, link, selector) in [
+        (padded(".pkg/select_artifacts", 60, ".jl"), false, true),
+        (padded(".pkg/select_artifacts", 1000, ".jl"), false, true),
+        (padded(".p", 60, "kg"), true, true),
+        (padded(".p", 60, "kg"), false, false),
+        (padded(".pkg/select_artifacts", 60, ".jlx"), false, false),
+        (padded(".pkg/select_artifact", 60, ".jl"), false, false),
+    ] {
+        let m = if link {
+            Member::Symlink {
+                path: path.clone(),
+                target: "elsewhere".into(),
+            }
+        } else {
+            file(&path, "")
+        };
+        assert_eq!(walked(m).selector, selector, "{path:?}");
+    }
+    // Long names that are no spelling of one.
+    let got = walked(file(&format!("{}.toml", "Artifacts".repeat(20)), "x"));
+    assert_eq!((got.files.len(), got.more), (0, false));
+}

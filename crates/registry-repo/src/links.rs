@@ -3,9 +3,9 @@
 
 use crate::types::{ArchiveReader, FileLinks, GapKind, LinkGap, RepoType, ValidatedArtifact};
 use crate::{BlobRange, Repos, unless_unreadable};
-use registry_store::{Job, LinkCoverage, Outbox, Store, StoreError};
+use registry_store::{Job, LinkCoverage, LinkScope, Outbox, Store, StoreError};
 use registry_types::event::kind;
-use registry_types::id::ArtifactId;
+use registry_types::id::{ArtifactId, RepoId};
 use registry_types::{Error, Millis, RegistryCode, Result};
 use std::sync::Arc;
 
@@ -50,6 +50,17 @@ pub(crate) fn of(
         );
     }
     links
+}
+
+/// What the gate judges a file by besides its own state: the decisions of
+/// `repos` on what it names, and on what names it. `None` for a type that
+/// records no links, whose downloads then ask the store nothing more.
+pub(crate) fn scope(t: &dyn RepoType, repos: &[RepoId]) -> Option<LinkScope> {
+    t.links_reader()?;
+    Some(LinkScope {
+        names: t.link_names()?,
+        repos: repos.to_vec(),
+    })
 }
 
 impl<S: Store> Repos<S> {

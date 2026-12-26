@@ -425,6 +425,13 @@ impl RepoType for JuliaType {
         Some(artifacts::READER)
     }
 
+    fn link_names(&self) -> Option<LinkNames> {
+        Some(LinkNames {
+            kind: ARTIFACT_LINK,
+            prefix: name::ARTIFACT_PREFIX,
+        })
+    }
+
     fn names_links(&self, package: &str) -> bool {
         name::artifact_hash(package).is_none()
     }

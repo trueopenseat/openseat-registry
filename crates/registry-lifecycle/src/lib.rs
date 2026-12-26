@@ -18,9 +18,9 @@ use registry_store::kinds::{
 };
 use registry_store::{
     Approval, Artifact, AuditFilter, Blob, Decision, DecisionExtra, Exemption, Flag, Judged,
-    MemberFile, MembershipOp, NewEvent, Outbox, PublishHold, Repository, RescanRun, ScannerState,
-    StageOutcome, StageWrite, Store, StoreError, SupersedeOutcome, SupersedeWrite, Superseding,
-    TransitionWrite, TrustWrite, Verdict,
+    LinkScope, MemberFile, MembershipOp, NewEvent, Outbox, PublishHold, Repository, RescanRun,
+    ScannerState, StageOutcome, StageWrite, Store, StoreError, SupersedeOutcome, SupersedeWrite,
+    Superseding, TransitionWrite, TrustWrite, Verdict,
 };
 use registry_types::event::{self as ev, subject};
 use registry_types::id::{ArtifactId, DecisionId, JobId, MembershipId, RepoId, RowId, VerdictId};
@@ -4386,7 +4386,10 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
     }
 
     /// Resolves a download through membership and the live gate (AD-30):
-    /// only a `published` or `yanked` decision serves bytes.
+    /// only a `published` or `yanked` decision serves bytes. `links`: whose
+    /// decisions on what the file names, and on what names it, count (E09
+    /// story 4); `None` for a type whose files name none.
+    #[allow(clippy::too_many_arguments)]
     pub async fn resolve_download(
         &self,
         repo: &Repository,
@@ -4394,6 +4397,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         version: &str,
         filename: &str,
         range: Option<ByteRange>,
+        links: Option<&LinkScope>,
     ) -> Result<Download> {
         let not_found = || {
             Error::new(
@@ -4430,7 +4434,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 },
             );
         };
-        self.gate(repo, file, range).await
+        self.gate(repo, file, range, links).await
     }
 
     /// A download from a dated view (AD-17, AD-30): the file's membership
@@ -4444,6 +4448,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         (package, version, filename): (&str, &str, &str),
         seq: i64,
         range: Option<ByteRange>,
+        links: Option<&LinkScope>,
     ) -> Result<Download> {
         let file = self
             .store
@@ -4455,7 +4460,56 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                     "no such file in this view of the repository",
                 )
             })?;
-        self.gate(repo, file, range).await
+        self.gate(repo, file, range, links).await
+    }
+
+    /// The refusal of a file for what it names, or for what names it (E09
+    /// story 4): a quarantined artifact refuses every package version that
+    /// names it, and a quarantined package version every artifact it names.
+    /// It is asked at each read and never stored, so lifting the quarantine
+    /// is all it takes to serve the file again. One hop: only the other
+    /// file's own state counts, not what holds that one.
+    async fn link_hold(&self, links: &LinkScope, file: &MemberFile) -> Result<Option<Error>> {
+        let m = &file.membership;
+        let refused = |why: String, detail| {
+            Some(Error::new(RegistryCode::ArtifactQuarantined, why).with_detail(detail))
+        };
+        if let Some(target) = links.names.target(&m.package) {
+            let by = self.store.quarantined_namer(target, links).await?;
+            return Ok(by.and_then(|n| {
+                refused(
+                    format!(
+                        "`{}` {}, which names this artifact, is quarantined",
+                        n.package, n.version
+                    ),
+                    json!({
+                        "digest": file.digest.to_string(),
+                        "reason": "naming_package_quarantined",
+                        "package": n.package,
+                        "version": n.version,
+                        "file": n.filename,
+                    }),
+                )
+            }));
+        }
+        let held = self.store.quarantined_link(m.artifact_id, links).await?;
+        Ok(held.and_then(|l| {
+            let mut detail = json!({
+                "digest": file.digest.to_string(),
+                "reason": "linked_artifact_quarantined",
+                "artifact": l.target,
+            });
+            if let Some(f) = l.below_root() {
+                detail["file"] = json!(f);
+            }
+            refused(
+                format!(
+                    "this package names the artifact {}, which is quarantined",
+                    l.target
+                ),
+                detail,
+            )
+        }))
     }
 
     /// The live gate on a membership's file: its current decision must be
@@ -4465,6 +4519,7 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
         repo: &Repository,
         file: MemberFile,
         range: Option<ByteRange>,
+        links: Option<&LinkScope>,
     ) -> Result<Download> {
         let not_found = || {
             Error::new(
@@ -4556,6 +4611,11 @@ impl<S: Store + Send + Sync> Lifecycle<S> {
                 }
                 None | Some(_) => return Err(not_found()),
             }
+        }
+        if let Some(links) = links
+            && let Some(held) = self.link_hold(links, &file).await?
+        {
+            return Err(held);
         }
         // An unsatisfiable range is ignored: the whole file is served.
         let range = range.filter(|r| {

@@ -450,8 +450,52 @@ pub struct FileLink {
     /// What the target is, such as `julia_artifact`.
     pub kind: String,
     pub target: String,
-    /// JSON of the type's own.
+    /// JSON of the type's own: an array of the entries that name the target.
+    /// An entry's `file` says where in the archive it stands, when that is
+    /// not the root's.
     pub meta: Value,
+}
+
+impl FileLink {
+    /// The file below the root that names the target, when none at the root
+    /// does.
+    pub fn below_root(&self) -> Option<&str> {
+        let entries = self.meta.as_array()?;
+        let mut files = entries.iter().map(|e| e["file"].as_str());
+        let first = files.next()??;
+        files.all(|f| f.is_some()).then_some(first)
+    }
+}
+
+/// How a type names the packages its links point at: a target of `kind` is
+/// the package `<prefix><target>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkNames {
+    pub kind: &'static str,
+    pub prefix: &'static str,
+}
+
+impl LinkNames {
+    /// The target that `package` is; `None` for one no link points at.
+    pub fn target<'a>(&self, package: &'a str) -> Option<&'a str> {
+        package.strip_prefix(self.prefix)
+    }
+}
+
+/// Whose decisions count when a file is judged by its links: those of the
+/// repository asked, or of every member of the virtual one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkScope {
+    pub names: LinkNames,
+    pub repos: Vec<RepoId>,
+}
+
+/// A package version's file that names a target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Namer {
+    pub package: String,
+    pub version: String,
+    pub filename: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -208,13 +208,23 @@
   one: this is logged and recorded, and the stored script is not tried
   again. See README.md, before "Workspace".
 
-- **Julia: the artifacts a package names are recorded.** Nothing served
-  changes. A hosted upload whose `Artifacts.toml` cannot be read is now
-  refused (`julia.bad_artifacts`). Packages stored before the upgrade are
-  read in the background. See README.md, "Julia proxies".
+- **Julia: a quarantined artifact refuses the packages that name it.** So
+  does a quarantined package version the artifacts it names. Both answer
+  `403 artifact.quarantined`. For this, what a package names is recorded when
+  it is taken in; a hosted upload whose `Artifacts.toml` cannot be read is
+  now refused (`julia.bad_artifacts`). Packages stored before the upgrade are
+  read in the background and are held only once they are read. A node of an
+  earlier build refuses neither: upgrade every node. See README.md, "Julia
+  proxies".
 
 ### Known limitations
 
+- **Not ready to release: a Julia package held for its artifact is still
+  listed.** Its download is refused, but the registry goes on listing the
+  version. `Pkg.add` can pick it and fail with `403` where an older version
+  would do, until the quarantine is lifted. This also happens for an artifact
+  that only the package's tests name, or that is for another platform. No
+  release may be made before the registry leaves such versions out.
 - **Enable one R build target. More than one is not supported yet.**
   Planning the builds has been measured with 20,000
   packages on eight targets and three R minors, about 480,000 builds, and

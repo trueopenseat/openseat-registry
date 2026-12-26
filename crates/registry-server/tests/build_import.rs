@@ -1422,7 +1422,14 @@ async fn an_import_is_held_while_its_source_is_quarantined() {
                 .unwrap();
         let held = st
             .lifecycle()
-            .resolve_download(&repo, "appr", "1.0", &imported_name("appr", "1.0"), None)
+            .resolve_download(
+                &repo,
+                "appr",
+                "1.0",
+                &imported_name("appr", "1.0"),
+                None,
+                None,
+            )
             .await
             .err()
             .unwrap()

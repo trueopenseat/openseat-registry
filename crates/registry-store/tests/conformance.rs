@@ -656,6 +656,264 @@ async fn postgres_upgrade_to_0028_indexes_observed_urls() {
     }
 }
 
+/// The gate asks what holds a file for every download (E09 story 4), so both
+/// questions are answered by index alone, however large the repository:
+/// 100,000 files with a link each, one target that 5,000 of them name, 5,000
+/// targets in quarantine and 5,000 namers of another in quarantine. SQLite
+/// is asked without statistics, which the server never gathers.
+async fn holds_are_read_by_index(s: SqlStore) {
+    use registry_store::{Backend, LifecycleRepo, LinkNames, LinkRepo, LinkScope};
+    use registry_types::id::{OrgId, RepoId};
+    use sqlx::Row;
+    let (org, repo, other) = (OrgId::new(), RepoId::new(), RepoId::new());
+    let sqlite = s.backend() == Backend::Sqlite;
+    // `i` of 1 to `n`, and `v` as `width` digits.
+    let up_to = |n: u32| {
+        if sqlite {
+            format!(
+                "(WITH RECURSIVE g(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM g WHERE i < {n})
+                  SELECT i FROM g) g"
+            )
+        } else {
+            format!("generate_series(1, {n}) AS g(i)")
+        }
+    };
+    let digits = |v: &str, width: usize| {
+        if sqlite {
+            format!("printf('%0{width}d', {v})")
+        } else {
+            format!("lpad(({v})::text, {width}, '0')")
+        }
+    };
+    // Files 1 to 100,000 are packages; 100,001 to 105,000 the targets 1 to
+    // 5,000, all quarantined.
+    let uuid = |v: &str, of: char| format!("'0190a0b0-0000-7000-{of}000-' || {}", digits(v, 12));
+    let (id, decision) = (uuid("i", '8'), uuid("i", '9'));
+    let target = |v: &str| digits(v, 40);
+    let name = format!(
+        "CASE WHEN i > 100000 THEN 'artifact-' || {} ELSE 'P' || i END",
+        target("i - 100000")
+    );
+    let digest = format!("'sha256:' || {}", digits("i", 64));
+    let all = up_to(105_000);
+    // The packages 1 to 5,000 name target 9001 and are quarantined; 5,001 to
+    // 10,000 name 9002 and are not; the others name one of their own.
+    let state = "CASE WHEN i <= 5000 OR i > 100000 THEN 'quarantined' ELSE 'published' END";
+    let named = format!(
+        "CASE WHEN i <= 5000 THEN {} WHEN i <= 10000 THEN {} ELSE {} END",
+        target("9001"),
+        target("9002"),
+        target("i")
+    );
+    let mut sql = vec![format!(
+        "INSERT INTO organisations (id, created_at, updated_at, revision, name, state)
+         VALUES ('{org}', 1, 1, 1, 'o', 'active')"
+    )];
+    for (r, n) in [(repo, "r"), (other, "other")] {
+        sql.push(format!(
+            "INSERT INTO repositories (id, created_at, updated_at, revision, org_id, name, kind,
+                repo_type, visibility, state, config, head_seq)
+             VALUES ('{r}', 1, 1, 1, '{org}', '{n}', 'proxy', 't', 'public', 'active', '{{}}', 0)"
+        ));
+    }
+    sql.extend([
+        format!("INSERT INTO blobs (digest, size, created_at) SELECT {digest}, 1, 1 FROM {all}"),
+        format!(
+            "INSERT INTO artifacts (id, created_at, digest, repo_type, package, version, filename,
+                media_type, size, purl, facts)
+             SELECT {id}, 1, {digest}, 't', {name}, '1', 'f', 'm', 1, 'p', '{{}}' FROM {all}"
+        ),
+        format!(
+            "INSERT INTO decisions (id, created_at, updated_at, revision, repo_id, artifact_id,
+                package, version, filename, policy_revision, flagged, state, current)
+             SELECT {decision}, 1, 1, 1, '{repo}', {id}, {name}, '1', 'f', 'p', 0, {state}, 1
+             FROM {all}"
+        ),
+        format!(
+            "INSERT INTO file_links (artifact_id, kind, target, meta)
+             SELECT {id}, 'k', {named}, '[]' FROM {}",
+            up_to(100_000)
+        ),
+        // File 20,000 names 60 more, the last of them quarantined; 20,001
+        // names one whose only quarantine is of a superseded decision.
+        format!(
+            "INSERT INTO file_links (artifact_id, kind, target, meta)
+             SELECT {}, 'k', {}, '[]' FROM {}",
+            uuid("20000", '8'),
+            target("CASE WHEN i = 60 THEN 77 ELSE 200000 + i END"),
+            up_to(60)
+        ),
+        // 20,002 names 61, and none is quarantined.
+        format!(
+            "INSERT INTO file_links (artifact_id, kind, target, meta)
+             SELECT {}, 'k', {}, '[]' FROM {}",
+            uuid("20002", '8'),
+            target("300000 + i"),
+            up_to(60)
+        ),
+        format!(
+            "INSERT INTO file_links (artifact_id, kind, target, meta)
+             VALUES ({}, 'k', {}, '[]')",
+            uuid("20001", '8'),
+            target("78")
+        ),
+        format!(
+            "UPDATE decisions SET current = 2 WHERE id = {}",
+            uuid("100078", '9')
+        ),
+    ]);
+    for sql in sql {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(s.writer_pool())
+            .await
+            .unwrap();
+    }
+    if !sqlite {
+        // As autovacuum does.
+        for t in ["decisions", "file_links"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {t}")))
+                .execute(s.writer_pool())
+                .await
+                .unwrap();
+        }
+    }
+
+    let artifact = |i: u32| format!("0190a0b0-0000-7000-8000-{i:012}");
+    let scope = |repos: &[RepoId]| LinkScope {
+        names: LinkNames {
+            kind: "k",
+            prefix: "artifact-",
+        },
+        repos: repos.to_vec(),
+    };
+    let both = [other, repo];
+    for (repos, name) in [(&both[1..], "one repository"), (&both[..], "two")] {
+        let ids = repos.iter().map(ToString::to_string);
+        let link: Vec<String> = [artifact(20_000), "k".into(), "artifact-".into()]
+            .into_iter()
+            .chain(ids.clone())
+            .collect();
+        let namer: Vec<String> = ["k".to_owned(), format!("{:040}", 9001)]
+            .into_iter()
+            .chain(ids)
+            .collect();
+        // A read narrowed by one of these is of what the answer needs; by the
+        // repository alone it would be of all its files.
+        for (sql, binds, narrow) in [
+            (
+                SqlStore::quarantined_link_sql(repos.len()),
+                link,
+                &["artifact_id", "package"][..],
+            ),
+            (
+                SqlStore::quarantined_namer_sql(repos.len()),
+                namer,
+                // Postgres may begin with the quarantined decisions.
+                if sqlite {
+                    &["target", "artifact_id"][..]
+                } else {
+                    &["target", "artifact_id", "state"][..]
+                },
+            ),
+        ] {
+            let explain = if sqlite {
+                "EXPLAIN QUERY PLAN"
+            } else {
+                "EXPLAIN"
+            };
+            let sql = sqlx::AssertSqlSafe(format!("{explain} {sql}"));
+            let mut q = sqlx::query(sql);
+            for b in binds {
+                q = q.bind(b);
+            }
+            let plan: Vec<String> = q
+                .fetch_all(s.writer_pool())
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.try_get::<String, _>(r.len() - 1).unwrap())
+                .collect();
+            println!("{name}:\n{}", plan.join("\n"));
+            let (read, by) = if sqlite {
+                ("SEARCH", "=?")
+            } else {
+                ("Index Cond", " = ")
+            };
+            let reads: Vec<&String> = plan.iter().filter(|l| l.contains(read)).collect();
+            assert_eq!(reads.len(), 2, "{plan:#?}");
+            for l in reads {
+                let good = |c: &&str| l.contains(&format!("{c}{by}"));
+                assert!(narrow.iter().any(good), "{l}: {plan:#?}");
+            }
+            let whole = |l: &String| l.starts_with("SCAN") || l.contains("Seq Scan");
+            assert!(!plan.iter().any(whole), "{plan:#?}");
+        }
+    }
+
+    // What they answer, and how long that takes (printed, not asserted).
+    let timed = async |what: &str, file: u32, want: Option<u32>| {
+        let id = artifact(file).parse().unwrap();
+        let one = scope(&[repo]);
+        let from = std::time::Instant::now();
+        for _ in 0..200 {
+            let l = s.quarantined_link(id, &one).await.unwrap();
+            assert_eq!(
+                l.map(|l| l.target),
+                want.map(|t| format!("{t:040}")),
+                "{what}"
+            );
+        }
+        println!("{what}: {:?}", from.elapsed() / 200);
+    };
+    // The gate's first read, to compare.
+    let from = std::time::Instant::now();
+    for _ in 0..200 {
+        let id = format!("0190a0b0-0000-7000-9000-{:012}", 30_000);
+        assert!(s.decision(id.parse().unwrap()).await.unwrap().is_some());
+    }
+    println!("one decision by its id: {:?}", from.elapsed() / 200);
+    timed("a file that names nothing", 100_001, None).await;
+    timed("one that names one target", 30_000, None).await;
+    timed("one that names 61, the first held", 20_000, Some(77)).await;
+    timed("one that names 61, none held", 20_002, None).await;
+    timed("one whose target was superseded", 20_001, None).await;
+    for (target, want) in [
+        (9001, true),
+        (9002, false),
+        (30_000, false),
+        (300_000, false),
+    ] {
+        let one = scope(&[repo]);
+        let from = std::time::Instant::now();
+        for _ in 0..20 {
+            let n = s
+                .quarantined_namer(&format!("{target:040}"), &one)
+                .await
+                .unwrap();
+            assert_eq!(n.is_some(), want, "{target}");
+        }
+        println!("the namers of {target}: {:?}", from.elapsed() / 20);
+    }
+}
+
+#[tokio::test]
+async fn sqlite_holds_are_read_by_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry.db");
+    let target = StoreTarget::Sqlite { path, readers: 2 };
+    holds_are_read_by_index(SqlStore::open(&target, T0).await.unwrap()).await;
+}
+
+#[tokio::test]
+async fn postgres_holds_are_read_by_index() {
+    let Some(base) = postgres_url() else {
+        eprintln!("REGISTRY_TEST_POSTGRES_URL is not set: skipped");
+        return;
+    };
+    let (url, _schema) = fresh_schema(&base).await;
+    holds_are_read_by_index(open_postgres(url).await).await;
+}
+
 /// E06 story 6.7: migration 0029 is additive: the decisions of a store at
 /// 0026 stay as they are, current and superseded by none. `s` is at the
 /// newest schema: 0029's column is dropped and its row removed, then

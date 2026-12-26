@@ -41,7 +41,7 @@ use registry_store::kinds;
 use registry_store::{
     Blob, NewJob, Outbox, Repository, SnapshotDay, SnapshotImport, Store, StoreError, ViewDoc,
 };
-use registry_types::id::RowId;
+use registry_types::id::{RepoId, RowId};
 use registry_types::{Digest, Error, RegistryCode, RepoKind, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,6 +86,10 @@ const UNSYNCED_VARIANT: &str = "@unsynced";
 pub(crate) struct Member {
     pub(crate) repo: Repository,
     pub(crate) settings: RepoSettings,
+}
+
+fn ids(members: &[Member]) -> Vec<RepoId> {
+    members.iter().map(|m| m.repo.id).collect()
 }
 
 /// A virtual as its dated views resolve it (see [`Repos::virtual_at`]).
@@ -898,7 +902,9 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     /// Downloads a file through a view: a dated path reads the membership
     /// open at the day's `last_seq`, a virtual path resolves the member
-    /// first; both end at the member's live gate (AD-30).
+    /// first; both end at the member's live gate (AD-30). What a file names
+    /// is judged in every member of the virtual (of that day, on a dated
+    /// path), whatever its allowlist says.
     #[allow(clippy::too_many_arguments)]
     pub async fn download_view(
         &self,
@@ -912,7 +918,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     ) -> Result<Served> {
         if *view == View::Live && repo.kind != RepoKind::Virtual {
             return self
-                .download(repo, package, version, filename, range, head)
+                .download(repo, package, version, filename, range, head, &[repo.id])
                 .await;
         }
         let t = self.repo_type(repo)?;
@@ -931,27 +937,35 @@ impl<S: Store + Send + Sync> Repos<S> {
                 if !picked {
                     return Err(no_file());
                 }
-                self.download(repo, &package, version, filename, range, head)
+                self.download(repo, &package, version, filename, range, head, &[repo.id])
                     .await
             }
             (View::Dated(d), RepoKind::Virtual) => {
                 let at = self.virtual_at(repo, d.last_seq).await?;
                 if at.settings.allows(&package) {
+                    let scope = ids(&at.members);
                     for m in at.members {
                         if self.dated_holds(&m, &package, d.last_seq).await? {
-                            return self.download_at(&m.repo, file, d.last_seq, range).await;
+                            return self
+                                .download_at(&m.repo, file, d.last_seq, range, &scope)
+                                .await;
                         }
                     }
                 }
                 Err(no_file())
             }
-            (View::Dated(d), _) => self.download_at(repo, file, d.last_seq, range).await,
+            (View::Dated(d), _) => {
+                self.download_at(repo, file, d.last_seq, range, &[repo.id])
+                    .await
+            }
             (View::Live, _) => {
                 let v = RepoSettings::parse(repo.kind, &repo.config)?;
                 if !v.allows(&package) {
                     return Err(no_file());
                 }
-                for m in &self.members(repo).await? {
+                let members = self.members(repo).await?;
+                let scope = ids(&members);
+                for m in &members {
                     // A member that cannot tell whether it holds the name
                     // (an unreachable upstream) ends the search: a later
                     // member must not win a name an earlier one may hold.
@@ -962,7 +976,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                         .await?
                     {
                         return self
-                            .download(&m.repo, &package, version, filename, range, head)
+                            .download(&m.repo, &package, version, filename, range, head, &scope)
                             .await;
                     }
                 }

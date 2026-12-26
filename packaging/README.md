@@ -378,9 +378,8 @@ again. Pkg would install some of these; a lenient upstream walk is planned.
 **What a package names is recorded.** When a Julia package is uploaded or
 fetched, the registry reads the artifacts its `Artifacts.toml` files (or
 `JuliaArtifacts.toml`) name, at the root and in every directory below, and
-stores them with it. This changes nothing that is served; a later version
-uses it to refuse a package whose artifact is quarantined. For some
-packages the answer is "cannot be known", and is stored as that:
+stores them with it. For some packages the answer is "cannot be known", and
+is stored as that:
 
 - a file that cannot be read: not TOML, a link, or beyond the bounds for a
   whole package (1 MiB and 64 files, 4,096 artifacts, and limits on the
@@ -401,6 +400,37 @@ stays unknown (`unreadable`, `dynamic`). `links.backfill_stuck` means that
 some could not be read, for example because their blob is missing: look at
 the dead `links.scan` jobs. They are tried again every hour, and the log
 says so again only when the number changes.
+
+**A quarantine reaches across what a package names.** Both directions answer
+`403 artifact.quarantined`, on live and dated paths, and the answer is worked
+out at each request: lifting the quarantine serves the file again, with
+nothing else to do.
+
+- While an artifact is quarantined, every package version that names it is
+  refused (reason `linked_artifact_quarantined`). Every entry counts, for
+  any platform, lazy or not, and in any directory of the package, its tests
+  included.
+- While a package version is quarantined, every artifact it names is refused
+  (reason `naming_package_quarantined`), also when another version names it.
+
+A repository's own path looks at that repository's quarantines, a virtual's
+path at those of all its members. It goes one step only: another artifact of
+a refused package is served. The refused file itself still reads `published`
+in the API, and there is no exemption for it: lift the quarantine, or exempt
+the finding behind it.
+
+What this does not do:
+
+- The registry still lists a refused version, so Pkg may choose it and fail
+  with `403` where an older version would do. This is unfinished: no release
+  may be made before the registry leaves such versions out.
+- What cannot be known, or is not read yet, refuses nothing. What is known of
+  such a package counts.
+- With `serve_then_scan`, a file's first download comes straight from the
+  upstream and is not refused for a link, in either direction.
+- It does not replace the egress rule above. A client with a manifest that
+  can reach other hosts can clone the package from its repository and take
+  the artifact from its download URLs.
 
 **Artifact identifiers.** An artifact is stored as the package
 `artifact-<tree hash>`, purl `pkg:julia/artifact-<tree hash>@<tree hash>`.

@@ -1,7 +1,9 @@
 //! What stored files name (E09 story 4; migration 0031).
 
 use super::{SqlStore, get, map_error, parsed};
-use crate::model::{FileLink, FileLinks, GapKind, LinkAnswer, LinkCoverage, LinkGap, Unknown};
+use crate::model::{
+    FileLink, FileLinks, GapKind, LinkAnswer, LinkCoverage, LinkGap, LinkScope, Namer, Unknown,
+};
 use crate::repo::{LinkRepo, StoreResult};
 use registry_types::Millis;
 use registry_types::event::kind;
@@ -91,6 +93,56 @@ fn link(row: &sqlx::any::AnyRow, kind: String) -> StoreResult<FileLink> {
     })
 }
 
+/// `$from` and the placeholders after it, one for each of `n` values.
+fn placeholders(from: usize, n: usize) -> String {
+    let all: Vec<String> = (from..from + n).map(|i| format!("${i}")).collect();
+    all.join(", ")
+}
+
+impl SqlStore {
+    /// The statement of `quarantined_link` for `repos` repositories, for the
+    /// test that explains it. What holds the name now is asked, here and in
+    /// [`Self::quarantined_namer_sql`]: only an R binary is ever superseded,
+    /// and no link points to one or comes from one.
+    ///
+    /// The gate runs it for each download, so for each link it must read the
+    /// decisions of that name and nothing else. `state <> 'rejected'` is
+    /// there for the partial index on the name (SQLite uses it only where
+    /// its condition is written out). The state is compared as an
+    /// expression, which no index has: SQLite, without statistics, would
+    /// read every quarantined decision of the repository for each link.
+    #[doc(hidden)]
+    pub fn quarantined_link_sql(repos: usize) -> String {
+        format!(
+            "SELECT l.kind AS kind, l.target AS target, l.meta AS meta FROM file_links l
+             WHERE l.artifact_id = $1 AND l.kind = $2 AND EXISTS (SELECT 1 FROM decisions d
+                WHERE d.repo_id IN ({}) AND d.package = $3 || l.target
+                    AND d.current = 1 AND d.state <> 'rejected'
+                    AND d.state || '' = 'quarantined')
+             ORDER BY l.target LIMIT 1",
+            placeholders(4, repos)
+        )
+    }
+
+    /// As [`Self::quarantined_link_sql`], of `quarantined_namer`: the
+    /// target's namers, and a decision for each (SQLite takes a `CROSS JOIN`
+    /// in the order written), or the quarantined decisions where Postgres
+    /// knows that they are fewer. The order is by expressions, which no
+    /// index has: Postgres would read the repository's decisions by name
+    /// until it met the first that fits, all of them when none does.
+    #[doc(hidden)]
+    pub fn quarantined_namer_sql(repos: usize) -> String {
+        format!(
+            "SELECT d.package AS package, d.version AS version, d.filename AS filename
+             FROM file_links l CROSS JOIN decisions d
+             WHERE l.kind = $1 AND l.target = $2 AND d.artifact_id = l.artifact_id
+                AND d.repo_id IN ({}) AND d.current = 1 AND d.state = 'quarantined'
+             ORDER BY d.package || '', d.version || '', d.filename || '' LIMIT 1",
+            placeholders(3, repos)
+        )
+    }
+}
+
 impl LinkRepo for SqlStore {
     async fn record_links(
         &self,
@@ -146,6 +198,52 @@ impl LinkRepo for SqlStore {
             }
         };
         Ok(LinkAnswer::Unknown { known, why })
+    }
+
+    async fn quarantined_link(
+        &self,
+        artifact: ArtifactId,
+        scope: &LinkScope,
+    ) -> StoreResult<Option<FileLink>> {
+        if scope.repos.is_empty() {
+            return Ok(None);
+        }
+        let sql = Self::quarantined_link_sql(scope.repos.len());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(artifact.to_string())
+            .bind(scope.names.kind)
+            .bind(scope.names.prefix);
+        for r in &scope.repos {
+            q = q.bind(r.to_string());
+        }
+        let row = q.fetch_optional(&self.readers).await.map_err(map_error)?;
+        row.map(|r| link(&r, get(&r, "kind")?)).transpose()
+    }
+
+    async fn quarantined_namer(
+        &self,
+        target: &str,
+        scope: &LinkScope,
+    ) -> StoreResult<Option<Namer>> {
+        if scope.repos.is_empty() {
+            return Ok(None);
+        }
+        let sql = Self::quarantined_namer_sql(scope.repos.len());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(scope.names.kind)
+            .bind(target.to_owned());
+        for r in &scope.repos {
+            q = q.bind(r.to_string());
+        }
+        let row = q.fetch_optional(&self.readers).await.map_err(map_error)?;
+        row.map(|r| {
+            Ok(Namer {
+                package: get(&r, "package")?,
+                version: get(&r, "version")?,
+                filename: get(&r, "filename")?,
+            })
+        })
+        .transpose()
     }
 
     async fn unread_files(

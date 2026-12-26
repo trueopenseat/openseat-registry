@@ -1717,7 +1717,9 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     /// Downloads a file through membership and the live gate. `head`: the
     /// caller wants no body (a fail-open proxy then reads nothing
-    /// upstream).
+    /// upstream). `scope`: the repositories whose quarantines hold the file
+    /// through its links, `repo` or every member of the virtual asked.
+    #[allow(clippy::too_many_arguments)]
     pub async fn download(
         &self,
         repo: &Repository,
@@ -1726,6 +1728,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         filename: &str,
         range: Option<ByteRange>,
         head: bool,
+        scope: &[RepoId],
     ) -> Result<Served> {
         let t = self.repo_type(repo)?;
         let package = t.normalise_name(package).map_err(|_| {
@@ -1734,6 +1737,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 "no such file in this repository",
             )
         })?;
+        let links = links::scope(t.as_ref(), scope);
         // E06 story 6.4 (code review 6.4 F2; ruling F451): a name with
         // alternates (a built binary's) is never an upstream file, so it is
         // resolved here only, with no first fetch: the key's binary (of it
@@ -1750,17 +1754,17 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .await?;
             return self
                 .lifecycle
-                .resolve_download(repo, &package, version, &name, range)
+                .resolve_download(repo, &package, version, &name, range, links.as_ref())
                 .await
                 .map(|d| Served::Blob(Box::new(d)));
         }
         if repo.kind == RepoKind::Proxy {
             return self
-                .proxy_download(repo, &t, &package, version, filename, range, head)
+                .proxy_download(repo, &t, &package, version, filename, range, head, scope)
                 .await;
         }
         self.lifecycle
-            .resolve_download(repo, &package, version, filename, range)
+            .resolve_download(repo, &package, version, filename, range, links.as_ref())
             .await
             .map(|d| Served::Blob(Box::new(d)))
     }
@@ -1776,8 +1780,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         (package, version, filename): (&str, &str, &str),
         seq: i64,
         range: Option<ByteRange>,
+        scope: &[RepoId],
     ) -> Result<Served> {
-        let alternates = self.repo_type(repo)?.alternates(filename);
+        let t = self.repo_type(repo)?;
+        let links = links::scope(t.as_ref(), scope);
+        let alternates = t.alternates(filename);
         let name = if alternates.is_empty() {
             filename.to_owned()
         } else {
@@ -1785,7 +1792,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .await?
         };
         self.lifecycle
-            .resolve_download_at(repo, (package, version, &name), seq, range)
+            .resolve_download_at(repo, (package, version, &name), seq, range, links.as_ref())
             .await
             .map(|dl| Served::Blob(Box::new(dl)))
     }

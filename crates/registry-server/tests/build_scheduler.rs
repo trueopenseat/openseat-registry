@@ -853,7 +853,7 @@ async fn a_dependency_hold_is_transitive_detailed_and_per_repository() {
             let (st, repo) = (st.clone(), repo.clone());
             async move {
                 st.lifecycle()
-                    .resolve_download(&repo, p, "1.0", &f, None)
+                    .resolve_download(&repo, p, "1.0", &f, None, None)
                     .await
                     .err()
                     .unwrap()

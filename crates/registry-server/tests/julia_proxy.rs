@@ -20,7 +20,7 @@
 mod common;
 
 use common::julia::{self, CORE, Registry, UTILS, core, utils};
-use common::julia_upstream::{DEP, EX, general};
+use common::julia_upstream::{DEP, EX, HELLO, general};
 use common::{Backend, Reg, backends};
 use registry_eco_julia::fixture::*;
 use registry_types::time::{OffsetClock, parse_utc_date};
@@ -1618,5 +1618,360 @@ async fn review_a_new_proxys_first_sync_reads_the_upstream_index_once() {
         })
         .await;
         assert_eq!(g.up.hits("/registries"), 1, "{b:?}");
+    }
+}
+
+/// The detail of the refusal of `package` 1.0.0 (or of an artifact) at the
+/// live path of `repo`: clients get the code and the message alone.
+async fn refusal(reg: &Reg, repo: &str, package: &str) -> serde_json::Value {
+    let r = repository(reg, repo).await;
+    let version = package.strip_prefix("artifact-").unwrap_or("1.0.0");
+    let file = match package.strip_prefix("artifact-") {
+        Some(h) => format!("{h}.tar.gz"),
+        None => format!("{package}-1.0.0.tar.gz"),
+    };
+    let live = registry_repo::views::View::Live;
+    let repos = &reg.state().repos;
+    let got = repos.download_view(&r, &live, package, version, &file, None, false);
+    let Err(e) = got.await else {
+        panic!("{package} is served by {repo}");
+    };
+    assert_eq!(e.code.as_str(), "artifact.quarantined", "{e:?}");
+    e.detail.unwrap()
+}
+
+/// Each of `paths` answers `403 artifact.quarantined` to a GET, a HEAD and a
+/// request for a part, in plain text that says `why`.
+async fn assert_refused(reg: &Reg, paths: &[String], why: &str) {
+    for p in paths {
+        let r = reg.get(p).await;
+        let body = String::from_utf8_lossy(&r.body).into_owned();
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{p}: {body}");
+        assert!(body.starts_with("artifact.quarantined: "), "{p}: {body}");
+        assert!(body.contains(why), "{p}: {body}");
+        assert_eq!(
+            julia::status_line(reg, p).await,
+            "HTTP/1.1 403 artifact.quarantined",
+            "{p}"
+        );
+        let part = reg.get_with(p, &[("range", "bytes=0-9")]).await;
+        assert_eq!(part.status, StatusCode::FORBIDDEN, "{p}");
+        let head = reqwest::Client::new()
+            .head(format!("{}{p}", reg.base))
+            .bearer_auth(&reg.token);
+        assert_eq!(reg.send(head).await.status, StatusCode::FORBIDDEN, "{p}");
+    }
+}
+
+async fn assert_served(reg: &Reg, paths: &[String]) {
+    for p in paths {
+        let r = get_settled(reg, p).await;
+        let body = String::from_utf8_lossy(&r.body).into_owned();
+        assert_eq!(r.status, StatusCode::OK, "{p}: {body}");
+    }
+}
+
+/// `path` on the proxy, on the virtual, and on both as of the day.
+fn everywhere(path: &str) -> Vec<String> {
+    let at = |r: &str| format!("/default/{r}/{path}");
+    vec![
+        at("general-proxy"),
+        at("julia"),
+        at(&format!("general-proxy@{DAY}")),
+        at(&format!("julia@{DAY}")),
+    ]
+}
+
+async fn move_to(reg: &Reg, id: &str, transition: &str) {
+    let r = reg.transition(id, transition).await;
+    assert!(r.status.is_success(), "{transition}: {}", r.json());
+}
+
+/// An upstream artifact holding `text`: its hash.
+fn serve_artifact(up: &common::julia_upstream::FakePkgServer, text: &str) -> String {
+    let (hash, bytes) = artifact(&[file("share/x.txt", text)]);
+    up.add_artifact(&hash, bytes);
+    hash
+}
+
+/// A package that names an artifact in the file at `path`, as `entry` says.
+fn naming(name: &str, uuid: &str, path: &str, entry: &str) -> Pkg {
+    Pkg::new(name, uuid, "1.0.0").with(file(path, entry))
+}
+
+/// The decision of an artifact, or of a package's 1.0.0, once it is
+/// published.
+async fn published(reg: &Reg, repo: &str, package: &str) -> String {
+    let version = package.strip_prefix("artifact-").unwrap_or("1.0.0");
+    let d = reg
+        .wait_file_state(repo, package, version, "published")
+        .await;
+    d["id"].as_str().unwrap().to_owned()
+}
+
+fn package_of(hash: &str) -> String {
+    registry_eco_julia::name::artifact_package(hash)
+}
+
+/// Story 4, criterion 2 (rulings 4B-F2 to F4, F7): while an artifact is
+/// quarantined, each package version that names it is refused on every path,
+/// whatever platform the entry is for, lazy or not, and wherever in the
+/// package it stands. A hosted package is, through a virtual whose proxy
+/// holds the quarantine, and not at its own path. One hop: another artifact
+/// of a refused package is served. Lifting the quarantine is all it takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quarantined_artifact_refuses_the_packages_that_name_it() {
+    const IDS: [&str; 6] = [
+        "a1b2c3d4-0001-4a3b-8c4d-5e6f7a8b9c0d",
+        "a1b2c3d4-0002-4a3b-8c4d-5e6f7a8b9c0d",
+        "a1b2c3d4-0003-4a3b-8c4d-5e6f7a8b9c0d",
+        "a1b2c3d4-0004-4a3b-8c4d-5e6f7a8b9c0d",
+        "a1b2c3d4-0005-4a3b-8c4d-5e6f7a8b9c0d",
+        "a1b2c3d4-0006-4a3b-8c4d-5e6f7a8b9c0d",
+    ];
+    for b in backends() {
+        let g = general().await;
+        let own = |t: &str| serve_artifact(&g.up, t);
+        let (nested, windows, lazy, beside) = (own("n"), own("w"), own("l"), own("b"));
+        let entry = |h: &str| format!("git-tree-sha1 = \"{h}\"\n");
+        let root = "Artifacts.toml";
+        let other = [
+            naming(
+                "Nested",
+                IDS[0],
+                "test/Artifacts.toml",
+                &format!("[x]\n{}", entry(&nested)),
+            ),
+            naming(
+                "Windows",
+                IDS[1],
+                root,
+                &format!(
+                    "[[x]]\narch = \"x86_64\"\nos = \"windows\"\n{}",
+                    entry(&windows)
+                ),
+            ),
+            naming(
+                "Lazy",
+                IDS[2],
+                root,
+                &format!("[x]\nlazy = true\n{}", entry(&lazy)),
+            ),
+        ];
+        let both = format!("[x]\n{}[y]\n{}", entry(&beside), entry(&g.artifact));
+        let shared = format!("[x]\n{}", entry(&g.artifact));
+        let trees: Vec<String> = other.iter().map(|p| g.up.add(p)).collect();
+        let both = g.up.add(&naming("Both", IDS[3], root, &both));
+        let late = g.up.add(&naming("Late", IDS[4], root, &shared));
+        let (reg, clock) = start(b, &julia::scanner(), midnight() + 22 * HOUR).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::repo(&reg, "internal-jl", "public").await;
+        let hosted = naming("Hosted", IDS[5], root, &shared);
+        julia::publish(&reg, "internal-jl", &hosted).await;
+        julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
+        julia::virtual_of(&reg, "julia", &["internal-jl", "general-proxy"]).await;
+        julia::wait_registries(&reg, "/default/julia", |r| r.len() == 2).await;
+
+        let hello = format!("package/{HELLO}/{}", g.tree("HelloArt", "1.0.0"));
+        let both = format!("package/{}/{both}", IDS[3]);
+        let mut all = vec![hello.clone(), both.clone()];
+        all.extend((0..3).map(|i| format!("package/{}/{}", IDS[i], trees[i])));
+        let artifacts = [&g.artifact, &nested, &windows, &lazy, &beside];
+        all.extend(artifacts.map(|h| format!("artifact/{h}")));
+        let first: Vec<String> = all.iter().map(|p| format!("/default/julia/{p}")).collect();
+        assert_served(&reg, &first).await;
+        reg.settle().await;
+        clock.set(midnight() + DAY_MS + HOUR);
+        reg.wait_closed(DAY).await;
+        for p in &all {
+            assert_served(&reg, &everywhere(p)).await;
+        }
+        let tree = tree_hash_of(&hosted.tarball());
+        let hosted = |repo: &str| {
+            let path = format!("package/{}/{tree}", IDS[5]);
+            let at = |r: String| format!("/default/{r}/{path}");
+            vec![at(repo.to_owned()), at(format!("{repo}@{DAY}"))]
+        };
+        assert_served(&reg, &hosted("julia")).await;
+
+        let bad = published(&reg, "general-proxy", &package_of(&g.artifact)).await;
+        move_to(&reg, &bad, "quarantine").await;
+        for p in [&hello, &both] {
+            assert_refused(&reg, &everywhere(p), &g.artifact).await;
+        }
+        assert_refused(&reg, &hosted("julia"), &g.artifact).await;
+        assert_served(&reg, &hosted("internal-jl")).await;
+        assert_served(&reg, &everywhere(&format!("artifact/{beside}"))).await;
+        for (repo, package) in [
+            ("general-proxy", "HelloArt"),
+            ("julia", "HelloArt"),
+            ("julia", "Both"),
+            ("julia", "Hosted"),
+        ] {
+            let d = refusal(&reg, repo, package).await;
+            assert_eq!(d["reason"], "linked_artifact_quarantined", "{d}");
+            assert_eq!(d["artifact"], g.artifact.as_str(), "{d}");
+            assert_eq!(d["file"], json!(null), "at the root: {d}");
+        }
+        // One fetched only now: refused at its first download.
+        let late = format!("/default/general-proxy/package/{}/{late}", IDS[4]);
+        let r = get_settled(&reg, &late).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{b:?}");
+        published(&reg, "general-proxy", "Late").await;
+
+        // An artifact of another platform, a lazy one, one of the tests.
+        for (i, (name, hash, at)) in [
+            ("Nested", &nested, json!("test/Artifacts.toml")),
+            ("Windows", &windows, json!(null)),
+            ("Lazy", &lazy, json!(null)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let paths = everywhere(&format!("package/{}/{}", IDS[i], trees[i]));
+            assert_served(&reg, &paths).await;
+            let id = published(&reg, "general-proxy", &package_of(hash)).await;
+            move_to(&reg, &id, "quarantine").await;
+            assert_refused(&reg, &paths, hash).await;
+            let d = refusal(&reg, "julia", name).await;
+            assert_eq!((&d["artifact"], &d["file"]), (&json!(hash), &at), "{d}");
+            move_to(&reg, &id, "clear").await;
+            assert_served(&reg, &paths).await;
+        }
+
+        // Its own quarantine is what a package answers with first.
+        let id = published(&reg, "general-proxy", "HelloArt").await;
+        move_to(&reg, &id, "quarantine").await;
+        let d = refusal(&reg, "general-proxy", "HelloArt").await;
+        assert_ne!(d["reason"], "linked_artifact_quarantined", "{d}");
+        move_to(&reg, &id, "clear").await;
+        assert_refused(&reg, &everywhere(&hello), &g.artifact).await;
+
+        move_to(&reg, &bad, "clear").await;
+        for p in &all {
+            assert_served(&reg, &everywhere(p)).await;
+        }
+        assert_served(&reg, &hosted("julia")).await;
+        assert_served(&reg, &[late]).await;
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// Story 4, criterion 4 (4B-F4): while a package version is quarantined, the
+/// artifacts it names are refused on every path, though a clean version names
+/// them too. Through a virtual a hosted version's quarantine counts; at the
+/// proxy's own path only the proxy's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quarantined_package_refuses_the_artifacts_it_names() {
+    for b in backends() {
+        let g = general().await;
+        let entry = format!("[x]\ngit-tree-sha1 = \"{}\"\n", g.artifact);
+        let mut newer = naming("HelloArt", HELLO, "Artifacts.toml", &entry);
+        newer.version = "1.1.0".to_owned();
+        let newer = g.up.add(&newer);
+        let (reg, clock) = start(b, &julia::scanner(), midnight() + 22 * HOUR).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::repo(&reg, "internal-jl", "public").await;
+        let hosted = naming(
+            "Hosted",
+            "a1b2c3d4-0006-4a3b-8c4d-5e6f7a8b9c0d",
+            "deps/Artifacts.toml",
+            &entry,
+        );
+        let hosted = julia::publish(&reg, "internal-jl", &hosted).await;
+        julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
+        julia::virtual_of(&reg, "julia", &["internal-jl", "general-proxy"]).await;
+        julia::wait_registries(&reg, "/default/julia", |r| r.len() == 2).await;
+        let package = |tree: &str| format!("package/{HELLO}/{tree}");
+        let older = package(g.tree("HelloArt", "1.0.0"));
+        let wanted = format!("artifact/{}", g.artifact);
+        let all = [older, package(&newer), wanted.clone()];
+        let first: Vec<String> = all.iter().map(|p| format!("/default/julia/{p}")).collect();
+        assert_served(&reg, &first).await;
+        reg.settle().await;
+        clock.set(midnight() + DAY_MS + HOUR);
+        reg.wait_closed(DAY).await;
+        for p in &all {
+            assert_served(&reg, &everywhere(p)).await;
+        }
+
+        let id = published(&reg, "general-proxy", "HelloArt").await;
+        move_to(&reg, &id, "quarantine").await;
+        assert_refused(&reg, &everywhere(&wanted), "`HelloArt` 1.0.0").await;
+        for repo in ["general-proxy", "julia"] {
+            let d = refusal(&reg, repo, &package_of(&g.artifact)).await;
+            assert_eq!(d["reason"], "naming_package_quarantined", "{d}");
+            assert_eq!(
+                (&d["package"], &d["version"], &d["file"]),
+                (
+                    &json!("HelloArt"),
+                    &json!("1.0.0"),
+                    &json!("HelloArt-1.0.0.tar.gz")
+                )
+            );
+        }
+        // The artifact is held, not quarantined: one hop.
+        assert_served(&reg, &everywhere(&all[1])).await;
+        move_to(&reg, &id, "clear").await;
+        assert_served(&reg, &everywhere(&wanted)).await;
+
+        move_to(&reg, &hosted, "quarantine").await;
+        let paths = everywhere(&wanted);
+        assert_served(&reg, &[paths[0].clone(), paths[2].clone()]).await;
+        assert_refused(
+            &reg,
+            &[paths[1].clone(), paths[3].clone()],
+            "`Hosted` 1.0.0",
+        )
+        .await;
+        move_to(&reg, &hosted, "clear").await;
+        assert_served(&reg, &paths).await;
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// 4B-F7: a type whose files name nothing asks the store nothing more. With
+/// the table of links gone its downloads go on; a Julia one then fails, which
+/// shows that asking would be noticed (and that a hold nobody can look up is
+/// not taken for none).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_type_without_links_does_not_ask_for_them() {
+    for b in backends() {
+        let scanner = julia::scanner().replace(
+            "media_types = [",
+            "media_types = [\"application/vnd.openseat.stub.archive\", ",
+        );
+        let (reg, _clock) = start(b, &scanner, registry_types::time::now_ms()).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::repo(&reg, "internal-jl", "public").await;
+        julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
+        reg.repo("plain").await;
+        let r = reg
+            .upload(
+                "plain",
+                "pkg",
+                "1.0.0",
+                registry_testkit::stub_archive("pkg", "1.0.0", None, None),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let id = r.json()["decision_id"].as_str().unwrap().to_owned();
+        reg.wait_state(&id, "published").await;
+        let tree = tree_hash_of(&core("0.1.0").tarball());
+        let jl = format!("/default/internal-jl/package/{CORE}/{tree}");
+        let plain = "/default/plain/files/pkg/1.0.0/pkg-1.0.0.tar.gz".to_owned();
+        assert_served(&reg, &[jl.clone(), plain.clone()]).await;
+        reg.settle().await;
+        let mut db = common::writable_db(&reg).await;
+        sqlx::query("DROP TABLE file_links")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(reg.get(&plain).await.status, StatusCode::OK, "{b:?}");
+        let r = reg.get(&jl).await;
+        assert!(r.status.is_server_error(), "{b:?}: {}", r.status);
+        reg.stop().await;
     }
 }
