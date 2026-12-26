@@ -14,8 +14,10 @@ name: load-build-scope
 # pass of one repository alone is due (F481).
 #
 # A workflow of its own because it takes hours: it runs on the paths that
-# decide its result, once a week and by hand. A push to a pull request
-# cancels the run before it; on one that is still changing, start it by hand.
+# decide its result, once a week and by hand. On a pull request it runs at a
+# tenth of the size, which holds the same gates and shows a change that
+# costs much; the label `full-scale` runs the whole there. Only a whole run
+# closes the release gate. A push cancels the pull request's run before it.
 on:
   push:
     branches: [main]
@@ -32,6 +34,7 @@ on:
       - crates/registry-store/src/sql/lifecycle.rs
       - crates/registry-store/src/sql/mod.rs
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - .github/workflows/load-build-scope.yml
       - crates/registry-build/**
@@ -52,7 +55,7 @@ on:
 # A newer push to a pull request replaces its run; every main commit keeps its
 # own.
 concurrency:
-  group: load-build-scope-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: load-build-scope-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'full-scale') && github.ref || github.run_id }}
   cancel-in-progress: true
 
 permissions:
@@ -65,6 +68,8 @@ env:
 jobs:
   # A machine for each backend: neither waits for the other's hours.
   scope-pass:
+    # Another label starts nothing.
+    if: github.event.action != 'labeled' || github.event.label.name == 'full-scale'
     runs-on: ubuntu-24.04
     # The harness gives the pass up after 4 h and the walk after 1 h, and
     # writes each figure once it has it; the job's own limit is the hosted
@@ -91,13 +96,14 @@ jobs:
       REGISTRY_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/registry_test
       # The gates are judged on this runner only.
       REGISTRY_LOAD_RUNNER: ubuntu-24.04
+      REGISTRY_LOAD_PACKAGES: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-scale')) && '20000' || '2000' }}
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - name: The harness
         run: cargo test --release -p registry-server --features test-fixtures --test load_build_scope --locked
-      - name: Full-scale scope pass
+      - name: Scope pass
         run: cargo test --release -p registry-server --features test-fixtures --test load_build_scope --locked -- --ignored --exact --nocapture full_scale_${{ matrix.backend }}
       - name: Summary
         if: always()
