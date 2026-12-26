@@ -139,6 +139,23 @@ async fn reread<S: Store>(s: &S, d: &Decision) -> Decision {
     s.decision(d.id).await.unwrap().unwrap()
 }
 
+/// E09 story 4: a superseded file can still be downloaded, by a dated view,
+/// so what it names is still wanted.
+pub async fn a_superseded_file_is_read_for_what_it_names<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "cran").await;
+    let (source, old) = source_and_binary(s, &r, 1).await;
+    let new = supersede(s, &by_new(&r, &old, digest(3)), T0).await;
+    assert_eq!(superseded(s, &r).await.len(), 1);
+    let mut all = [&source, &old, &new].map(|d| d.artifact_id).to_vec();
+    all.sort_by_key(ToString::to_string);
+    let unread = s.unread_files("stub", 1, T0, 10).await.unwrap();
+    assert_eq!(unread, all);
+    for repo in [None, Some(r.id)] {
+        let c = s.link_coverage("stub", 1, repo).await.unwrap();
+        assert_eq!(c.unread, 3, "{repo:?}");
+    }
+}
+
 /// The name moves whole: the old decision keeps its state and names its
 /// successor, the new one holds the name and the old one's place in its
 /// key, both membership events carry one time, and at no `seq` but the one

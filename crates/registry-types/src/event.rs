@@ -241,6 +241,9 @@ pub mod kind {
     /// E06 story 6.4: a proxy's binary import from the enabled upstream
     /// sources (the binaries of its published sources that have none).
     pub const BUILD_IMPORT: &str = "build.import";
+    /// E09 story 4: reads what one stored file names, for a file taken in
+    /// by a build that did not record it.
+    pub const LINKS_SCAN: &str = "links.scan";
     /// E06 story 6.5: plans the published sources again after the
     /// configuration came to build more (a target, R minor or image added
     /// or switched on again), page by page.

@@ -3005,6 +3005,7 @@ dependencies = [
  "registry-repo",
  "registry-types",
  "semver",
+ "serde",
  "serde_json",
  "sha1",
  "tar",

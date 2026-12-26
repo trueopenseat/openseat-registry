@@ -208,6 +208,11 @@
   one: this is logged and recorded, and the stored script is not tried
   again. See README.md, before "Workspace".
 
+- **Julia: the artifacts a package names are recorded.** Nothing served
+  changes. A hosted upload whose `Artifacts.toml` cannot be read is now
+  refused (`julia.bad_artifacts`). Packages stored before the upgrade are
+  read in the background. See README.md, "Julia proxies".
+
 ### Known limitations
 
 - **Enable one R build target. More than one is not supported yet.**

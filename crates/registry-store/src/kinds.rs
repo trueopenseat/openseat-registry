@@ -130,6 +130,13 @@ pub const KINDS: &[KindSpec] = &[
         dedupe: Dedupe::Forever,
         max_attempts: 3,
     },
+    // E09 story 4: one per file; asked for again while the file is unread.
+    KindSpec {
+        name: kind::LINKS_SCAN,
+        executor: Executor::Internal,
+        dedupe: Dedupe::Rearm,
+        max_attempts: 3,
+    },
     // E06 story 6.5: one, installation-wide; it re-arms itself for its next
     // page, its result holding the scope planned and the cursor.
     KindSpec {
@@ -661,6 +668,27 @@ pub fn build_import_job(repo: RepoId, slot: &str) -> NewJob {
         repo_id: Some(repo),
         subject_digest: None,
         timeout_ms: 1_800_000,
+        pool: None,
+        not_before: None,
+    }
+}
+
+/// What a [`links_scan_job`]'s key begins with; the artifact's id follows.
+pub const LINKS_SCAN_KEY: &str = "links.scan:";
+
+/// Reads what the stored file `artifact` names (E09 story 4).
+pub fn links_scan_job(artifact: ArtifactId) -> NewJob {
+    NewJob {
+        kind: kind::LINKS_SCAN.to_owned(),
+        idempotency_key: format!("{LINKS_SCAN_KEY}{artifact}"),
+        priority: priority::HOUSEKEEPING,
+        max_attempts: spec(kind::LINKS_SCAN).map_or(3, |s| s.max_attempts),
+        dedupe: Dedupe::Rearm,
+        capabilities_required: vec![],
+        payload: serde_json::json!({ "artifact_id": artifact.to_string() }),
+        repo_id: None,
+        subject_digest: None,
+        timeout_ms: 600_000,
         pool: None,
         not_before: None,
     }

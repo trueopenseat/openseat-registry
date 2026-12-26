@@ -375,6 +375,33 @@ rejected once (`artifact.invalid`; the `decision.rejected` event's
 `type_code` names the rule, such as `julia.bad_tarball`) and not fetched
 again. Pkg would install some of these; a lenient upstream walk is planned.
 
+**What a package names is recorded.** When a Julia package is uploaded or
+fetched, the registry reads the artifacts its `Artifacts.toml` files (or
+`JuliaArtifacts.toml`) name, at the root and in every directory below, and
+stores them with it. This changes nothing that is served; a later version
+uses it to refuse a package whose artifact is quarantined. For some
+packages the answer is "cannot be known", and is stored as that:
+
+- a file that cannot be read: not TOML, a link, or beyond the bounds for a
+  whole package (1 MiB and 64 files, 4,096 artifacts, and limits on the
+  number of values and entries);
+- a package with a `.pkg/select_artifacts.jl`, with which Pkg can choose
+  other artifacts. It is never run here.
+
+A **hosted upload** is refused (`julia.bad_artifacts`) when its root file
+cannot be read. That includes two forms Pkg accepts: a link in place of the
+file, and a carriage return alone inside a quoted string. A proxied package
+is served all the same. An artifact the package's code names in another way
+(a hash in the source, a file of another name) is not seen.
+
+After an upgrade the scheduler reads the packages stored before, one at a
+time in the background (`links.scan` jobs). The log says
+`links.backfill_done` at the end, with the number of files whose answer
+stays unknown (`unreadable`, `dynamic`). `links.backfill_stuck` means that
+some could not be read, for example because their blob is missing: look at
+the dead `links.scan` jobs. They are tried again every hour, and the log
+says so again only when the number changes.
+
 **Artifact identifiers.** An artifact is stored as the package
 `artifact-<tree hash>`, purl `pkg:julia/artifact-<tree hash>@<tree hash>`.
 That purl is a registry-internal identifier, not a purl-spec `julia` purl
