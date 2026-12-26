@@ -145,11 +145,11 @@
   minutes. One that cannot be (its source is not published, say) is named in
   the log at every pass, every 10 minutes (`build.binary_unpublished`).
 
-- **R build targets are switched by configuration; enable one.**
+- **R build targets are switched by configuration.**
   `[[build.targets]]` takes one of eight names: `ubuntu-24.04`,
-  `ubuntu-22.04`, `rhel-9` or `rhel-8`, each for `x86_64` or `arm64`. More
-  than one enabled target is not supported yet ("Known limitations" below).
-  Each target has `enabled` and an optional `max_concurrent`.
+  `ubuntu-22.04`, `rhel-9` or `rhel-8`, each for `x86_64` or `arm64`.
+  Several can be enabled; each multiplies the builds ("Known limitations"
+  below). Each target has `enabled` and an optional `max_concurrent`.
   An image digest used for two targets or R minors is now refused
   (`config.invalid`). Queued builds whose target, R minor or image leaves
   the configuration are cancelled instead of waiting for good. When the
@@ -251,16 +251,15 @@
 
 ### Known limitations
 
-- **Enable one R build target. More than one is not supported yet.**
-  Planning the builds of 20,000
-  packages on eight targets and three R minors, about 480,000 builds, was
-  measured on an earlier build of this version. It
-  did not end within the test's 5 hours: 124,200 builds were planned on
-  Postgres and 270,360 on SQLite, more slowly the more there were. The
-  longest commit took 4.7 s on Postgres and 1.6 s on SQLite, and a
-  publication waits for it. Planning has been made faster since, and the
-  test, which ran the scheduler's sweeps more often than the default
-  settings do, corrected; at that size it has not been measured again. Serving packages does not depend on it.
+- **Several R build targets: planning is measured, building is not.**
+  Planning the builds of 20,000 packages on eight targets and three R
+  minors, 480,000 builds, took 18 minutes on SQLite and 29 on Postgres on a
+  hosted CI runner (run 51949920702 of 2026-12-26). The longest commit took
+  0.11 s and 0.6 s, a publication meanwhile waited at most 0.2 s longer, and
+  one round of the scheduler's build sweeps took 18 s and 15 s. The builds
+  themselves were not run: how long they take depends on your runners, and
+  each target multiplies them. Enable one target after another, and set
+  `daily_cpu_hours`.
 - **A Starlark script can still end the server by the values it makes.** Two
   ways are known: a value nested tens of thousands deep that the script
   keeps or prints, and one very large allocation (`[0] * 2147483647`).

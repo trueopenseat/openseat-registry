@@ -882,10 +882,14 @@ its dependencies need. It is no reference build, and it says nothing
 about your own hosts: no arm64 host but GitHub's has built anything. Build a few of your packages on a new
 target before you enable it for users.
 
-**Enable one target.** More than one is not supported yet: planning the
-builds of 20,000 packages on eight targets and three R minors did not end
-within 5 hours, and a publication waits while it commits, which took up to
-4.7 s. The figures are in the release notes, under "Known limitations".
+**More than one target.** Each enabled target multiplies the builds: every
+package is built for it and for each R minor. Planning them is measured:
+20,000 packages on eight targets and three R minors, 480,000 builds, on a
+hosted CI runner (run 51949920702 of 2026-12-26; the builds
+themselves were not run). It took 18
+minutes on SQLite and 29 on Postgres, and a publication meanwhile waited at
+most 0.2 s longer. Building them is not measured: enable one target after
+another, and set `daily_cpu_hours`.
 
 ```toml
 [build]
