@@ -1155,6 +1155,27 @@ jobs:
           token="$(docker cp reg:/var/lib/openseat-registry/bootstrap-admin.token - | tar -xO)"
           scripts/smoke-julia.sh http://127.0.0.1:28470 "$token" || { docker logs reg; exit 1; }
           docker rm -f reg
+          # Nor does the scanner in it need one, for its feeds or for a file.
+          mkdir -p "$RUNNER_TEMP/feed" && scripts/smoke-scan.py feed "$RUNNER_TEMP/feed"
+          python3 -m http.server 28480 --bind 127.0.0.1 --directory "$RUNNER_TEMP/feed" &
+          cat >"$RUNNER_TEMP/scan.toml" <<'EOF'
+          [server]
+          listen = "127.0.0.1:28471"
+          [scanners.osv]
+          required = true
+          embedded = true
+          egress = "metadata"
+          media_types = ["application/vnd.openseat.pypi.wheel"]
+          [scanners.osv.settings]
+          feeds = ["http://127.0.0.1:28480/all.zip"]
+          EOF
+          docker run -d --name scan --network host -v "$RUNNER_TEMP/scan.toml:/etc/scan.toml:ro" \
+            "openseat-registry:$version" serve --config /etc/scan.toml --data /var/lib/openseat-registry
+          for i in $(seq 1 50); do curl -fsS http://127.0.0.1:28471/readyz && break; sleep 0.2; done
+          token="$(docker cp scan:/var/lib/openseat-registry/bootstrap-admin.token - | tar -xO)"
+          scripts/smoke-scan.py http://127.0.0.1:28471 "$token" || { docker logs scan; exit 1; }
+          docker rm -f scan
+          kill %1
       - uses: actions/upload-artifact@v4
         with:
           name: release-artefacts-unpublished

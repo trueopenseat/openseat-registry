@@ -280,7 +280,9 @@ pub fn fetch_within(source: &str, dest: &Path, budget: &mut Budget) -> Result<us
         if status >= 300 {
             return Err(format!("{source}: answered {status}"));
         }
-        let mut spool = tempfile::tempfile().map_err(|e| format!("spooling: {e}"))?;
+        // Beside what is unpacked of it: the system's `/tmp` need not be there.
+        let mut spool = tempfile::tempfile_in(dest)
+            .map_err(|e| format!("a temporary file in {}: {e}", dest.display()))?;
         let mut body = resp.body_mut().with_config().limit(MAX_ARCHIVE).reader();
         std::io::copy(&mut body, &mut spool).map_err(|e| format!("{source}: {e}"))?;
         spool

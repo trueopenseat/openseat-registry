@@ -181,6 +181,10 @@
 
 ### Fixed
 
+- **The OSV scanner in the server works in the OCI image.** The image has no
+  `/tmp`, which the scanner needed: it could not fetch its feeds, and every
+  scan failed. Nothing was published unscanned. It writes below the data
+  directory now, and a scan that cannot have its file says why.
 - **R packages over a system library now build.** A runner installs a
   package's dependencies from source, but was told only the package's own
   `SystemRequirements`. So a package failed when one of its dependencies
