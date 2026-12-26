@@ -18,7 +18,7 @@ pub mod sbom;
 pub mod search;
 pub mod settings;
 pub mod sysreqs;
-mod texts;
+pub mod texts;
 mod turn;
 pub mod types;
 pub mod upstream;
@@ -3564,10 +3564,14 @@ impl OnDisk {
     }
 }
 
-/// The directory a root's parts are kept in, which `e` names, cannot be
-/// used now.
+/// The directory a root's parts are kept in cannot be used now. `e` names
+/// it, which is for the log: a client can be anyone.
 pub(crate) fn on_disk(e: std::io::Error) -> Error {
-    Error::new(RegistryCode::DataUnavailable, e.to_string())
+    tracing::error!(error = %e, "a render cannot write below the data directory");
+    Error::new(
+        RegistryCode::DataUnavailable,
+        "the data directory cannot take a temporary file",
+    )
 }
 
 pub(crate) fn texts_of(members: &[types::MemberRoot]) -> Vec<Arc<texts::Texts>> {

@@ -32,7 +32,8 @@ every default applies (one process, SQLite and blobs under
 admin token, blob URL keys) must be readable by the dynamic user, so hand
 them over as systemd credentials in a drop-in. Every replica also needs a data
 directory it can write (`--data`), with Postgres and S3 too: renders keep
-temporary files in its `tmp`, and a start without it is refused.
+temporary files in its `tmp`. A start that cannot write there is refused; a full
+disk is only a warning in the log, and renders fail until there is space.
 
 ```ini
 # /etc/systemd/system/openseat-registry.service.d/secrets.conf

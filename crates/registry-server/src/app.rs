@@ -701,20 +701,28 @@ fn federation(
 
 /// Where renders keep temporary files: in the data directory, the one place
 /// every installation has (the OCI image has no `/tmp`). One that cannot be
-/// written is said here, not by the first render that needs it.
+/// written is said here, not by the first render that needs it. A full disk
+/// is a warning: what is rendered already is served without such a file.
 fn scratch_dir(data: &std::path::Path) -> Result<PathBuf, Error> {
     let dir = data.join("tmp");
-    std::fs::create_dir_all(&dir)
-        .and_then(|()| tempfile::tempfile_in(&dir))
-        .and_then(|mut file| std::io::Write::write_all(&mut file, b"x"))
-        .map_err(|e| {
-            Error::new(
-                RegistryCode::ConfigInvalid,
-                format!("cannot write temporary files in {}: {e}", dir.display()),
-            )
-            .with_detail(serde_json::json!({ "key": "data.dir", "problem": e.to_string() }))
-        })?;
+    let tried = registry_repo::texts::scratch_file(&dir)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, b"x"));
+    writable(&dir, tried)?;
     Ok(dir)
+}
+
+fn writable(dir: &std::path::Path, tried: std::io::Result<()>) -> Result<(), Error> {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    let Err(e) = tried else { return Ok(()) };
+    if matches!(e.kind(), StorageFull | QuotaExceeded) {
+        tracing::warn!(dir = %dir.display(), error = %e, "no space for temporary files: renders that need one fail until there is");
+        return Ok(());
+    }
+    Err(Error::new(
+        RegistryCode::ConfigInvalid,
+        format!("cannot write temporary files in {}: {e}", dir.display()),
+    )
+    .with_detail(serde_json::json!({ "key": "data.dir", "problem": e.to_string() })))
 }
 
 /// Starts the registry with `config` (already checked).
@@ -1265,4 +1273,22 @@ async fn hold_adapter_lease(
         .store
         .release_lease(&lease, &holder, state.clock.now())
         .await;
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    /// A start on a full disk serves what is rendered; any other reason
+    /// why nothing can be written refuses it.
+    #[test]
+    fn a_full_disk_alone_does_not_refuse_the_start() {
+        let dir = std::path::Path::new("/data/tmp");
+        // As the system reports them: ENOSPC, EDQUOT, EACCES, EROFS.
+        for (code, starts) in [(28, true), (122, true), (13, false), (30, false)] {
+            let tried = Err(std::io::Error::from_raw_os_error(code));
+            let done = writable(dir, tried);
+            assert_eq!(done.is_ok(), starts, "{code}: {done:?}");
+        }
+    }
 }

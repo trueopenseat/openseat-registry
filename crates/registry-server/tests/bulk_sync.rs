@@ -827,8 +827,9 @@ async fn a_julia_virtual_follows_its_members_roots_alone() {
 }
 
 /// A Julia root needs no place to write but the data directory. When that
-/// cannot take a file, the render says so, naming it, and the registry that
-/// is served stays. A start with such a directory is refused.
+/// cannot take a file, the render says so, and the registry that is served
+/// stays. A client is told that and not where it is. A start with such a
+/// directory is refused, naming it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_julia_root_needs_the_data_directory_alone() {
     let _turn = turn().await;
@@ -840,14 +841,30 @@ async fn a_julia_root_needs_the_data_directory_alone() {
         assert_eq!(first.status, StatusCode::OK, "{b:?}");
         let tmp = reg.state().config.data.dir.join("tmp");
         assert_eq!(tmp.read_dir().unwrap().count(), 0, "{b:?}: nothing is left");
+        // One that is gone is made again.
         std::fs::remove_dir(&tmp).unwrap();
+        reg.state().repos.render_root(&repo).await.unwrap();
+        std::fs::remove_dir(&tmp).unwrap();
+        std::fs::write(&tmp, "a file in its place").unwrap();
         let e = reg.state().repos.render_root(&repo).await.unwrap_err();
         assert_eq!(e.code.as_str(), "data.unavailable", "{b:?}: {e:?}");
-        assert!(e.message.contains(&*tmp.to_string_lossy()), "{}", e.message);
+        proxy(&reg, "never", "julia", &g.up.url).await;
+        for path in ["/default/never/registries", "/default/general/registries"] {
+            let r = reg.http.get(format!("{}{path}", reg.base)).send().await;
+            let r = r.unwrap();
+            let served = path.contains("general");
+            assert_eq!(r.status() == StatusCode::OK, served, "{b:?} {path}");
+            let all = format!("{:?} {}", r.headers().clone(), r.text().await.unwrap());
+            assert_eq!(all.contains("data.unavailable"), !served, "{b:?}: {all}");
+            let data = reg.dir.path().to_string_lossy();
+            assert!(
+                !all.contains(&*data) && !all.contains("tmp"),
+                "{b:?}: {all}"
+            );
+        }
         let after = reg.get("/default/general/registries").await;
         assert_eq!((after.status, after.body), (StatusCode::OK, first.body));
 
-        std::fs::write(&tmp, "a file in its place").unwrap();
         let config = registry_server::config::parse(&text).unwrap();
         let e = registry_server::start(config).await.err().unwrap();
         assert_eq!(e.code.as_str(), "config.invalid", "{b:?}");

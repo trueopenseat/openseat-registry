@@ -17,6 +17,17 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+/// A file without a name in `dir`, which is made when it is not there.
+pub fn scratch_file(dir: &Path) -> Result<File> {
+    match tempfile::tempfile_in(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir)?;
+            tempfile::tempfile_in(dir)
+        }
+        made => made,
+    }
+}
+
 /// Where a text lies in its [`Texts`].
 pub(crate) type Place = (u64, usize);
 
@@ -50,7 +61,7 @@ impl Texts {
         let mut write = || {
             let file = match &mut *file {
                 Some(f) => f,
-                none => none.insert(tempfile::tempfile_in(&self.dir)?),
+                none => none.insert(scratch_file(&self.dir)?),
             };
             file.seek(SeekFrom::Start(at))?;
             file.write_all(text)
@@ -313,10 +324,11 @@ mod tests {
     #[tokio::test]
     async fn a_failure_names_the_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let gone = dir.path().join("gone");
-        let mut parts = PartTexts::new(&gone);
+        let no_dir = dir.path().join("tmp");
+        std::fs::write(&no_dir, "a file in its place").unwrap();
+        let mut parts = PartTexts::new(&no_dir);
         let e = parts.keep("a".into(), vec![1]).await.unwrap_err();
-        assert!(e.to_string().contains(&*gone.to_string_lossy()), "{e}");
+        assert!(e.to_string().contains(&*no_dir.to_string_lossy()), "{e}");
         let again = parts.texts.failed().unwrap();
         assert_eq!(again.to_string(), e.to_string());
     }
