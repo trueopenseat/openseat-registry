@@ -202,10 +202,14 @@
   one: this is logged and recorded, and the stored script is not tried
   again. See README.md, before "Workspace".
 
-- **Julia: the artifacts a package names are recorded.** Nothing served
-  changes. A hosted upload whose `Artifacts.toml` cannot be read is now
-  refused (`julia.bad_artifacts`). Packages stored before the upgrade are
-  read in the background. See README.md, "Julia proxies".
+- **Julia: a quarantined artifact refuses the packages that name it.** So
+  does a quarantined package version the artifacts it names. Both answer
+  `403 artifact.quarantined`. For this, what a package names is recorded when
+  it is taken in; a hosted upload whose `Artifacts.toml` cannot be read is
+  now refused (`julia.bad_artifacts`). Packages stored before the upgrade are
+  read in the background and are held only once they are read. A node of an
+  earlier build refuses neither: upgrade every node. See README.md, "Julia
+  proxies".
 
 ### Known limitations
 

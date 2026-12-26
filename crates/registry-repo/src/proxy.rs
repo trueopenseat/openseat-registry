@@ -17,8 +17,8 @@ use registry_blob::ByteRange;
 use registry_lifecycle::Source;
 use registry_store::kinds::{fetch_job, seed_job, seed_package_job};
 use registry_store::{
-    Job, NewEvent, ObservedFile, Outbox, Repository, Seed, SeedItem, SeedOutcome, SeedProgress,
-    Store, StoreError, UpstreamFile,
+    Job, LinkScope, NewEvent, ObservedFile, Outbox, Repository, Seed, SeedItem, SeedOutcome,
+    SeedProgress, Store, StoreError, UpstreamFile,
 };
 use registry_types::event::{kind, priority};
 use registry_types::id::{RepoId, RowId};
@@ -2576,11 +2576,14 @@ impl<S: Store + Send + Sync> Repos<S> {
         filename: &str,
         range: Option<ByteRange>,
         head: bool,
+        scope: &[RepoId],
     ) -> Result<Served> {
+        let links = crate::links::scope(t.as_ref(), scope);
+        let links = links.as_ref();
         let arrived = Instant::now();
         match self
             .lifecycle
-            .resolve_download(repo, package, version, filename, range)
+            .resolve_download(repo, package, version, filename, range, links)
             .await
         {
             Ok(dl) => return Ok(Served::Blob(Box::new(dl))),
@@ -2598,7 +2601,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             .await?
         {
             Some(file) => {
-                self.first_fetch(repo, &s, &file, range, head, deadline)
+                self.first_fetch(repo, &s, &file, range, head, deadline, links)
                     .await
             }
             None => {
@@ -2628,7 +2631,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .await?
                 {
                     Some(file) => {
-                        self.first_fetch(repo, &s, &file, range, head, deadline)
+                        self.first_fetch(repo, &s, &file, range, head, deadline, links)
                             .await
                     }
                     None => return Err(not_found()),
@@ -2724,6 +2727,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn first_fetch(
         &self,
         repo: &Repository,
@@ -2732,6 +2736,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         range: Option<ByteRange>,
         head: bool,
         deadline: Instant,
+        links: Option<&LinkScope>,
     ) -> Result<Served> {
         let job = fetch_job(
             repo.id,
@@ -2797,7 +2802,14 @@ impl<S: Store + Send + Sync> Repos<S> {
             woken.as_mut().enable();
             match self
                 .lifecycle
-                .resolve_download(repo, &file.package, &file.version, &file.filename, range)
+                .resolve_download(
+                    repo,
+                    &file.package,
+                    &file.version,
+                    &file.filename,
+                    range,
+                    links,
+                )
                 .await
             {
                 Ok(dl) => return Ok(Served::Blob(Box::new(dl))),

@@ -115,24 +115,23 @@ fn folded(name: &str) -> String {
     name.nfc().collect::<String>().to_lowercase()
 }
 
-/// A short name as the file systems that ignore the most compare it: as
-/// [`folded`], with the long s folded to `s` (APFS folds case, which is more
-/// than lowercasing; no other letter outside ASCII folds to one of the
-/// names looked for) and without the characters HFS+ ignores (those git
-/// looks for in a disguised `.git`).
-fn loosely(name: &str) -> String {
-    folded(name)
-        .chars()
+/// Whether a file system may take `name` for `wanted` (lower case ASCII),
+/// compared as those that ignore the most do: as [`folded`], with the long s
+/// folded to `s` (APFS folds case, which is more than lowercasing; no other
+/// letter outside ASCII folds to one of the names looked for) and without the
+/// characters HFS+ ignores (those git looks for in a disguised `.git`). A
+/// spelling can be of any length, so it is read one character at a time, up
+/// to the first that differs.
+fn reads_as(name: &str, wanted: &str) -> bool {
+    name.nfc()
+        .flat_map(char::to_lowercase)
         .filter(|c| {
             !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
                 | '\u{206a}'..='\u{206f}' | '\u{feff}')
         })
         .map(|c| if c == 'ſ' { 's' } else { c })
-        .collect()
+        .eq(wanted.chars())
 }
-
-/// Longest name compared: none looked for is longer, however it is spelled.
-const MAX_NAME: usize = 128;
 
 impl ArtifactFiles {
     /// Whether `path` is an artifact file to keep, and which. Every spelling
@@ -140,14 +139,10 @@ impl ArtifactFiles {
     /// system it runs on, so what each names counts.
     fn wants(&mut self, path: &str) -> Option<bool> {
         let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
-        if name.len() > MAX_NAME {
+        let julia = reads_as(name, "juliaartifacts.toml");
+        if !julia && !reads_as(name, "artifacts.toml") {
             return None;
         }
-        let julia = match loosely(name).as_str() {
-            "juliaartifacts.toml" => true,
-            "artifacts.toml" => false,
-            _ => return None,
-        };
         if path.len() > MAX_ARTIFACT_PATH || self.files.len() == MAX_ARTIFACT_FILES {
             self.more = true;
             return None;
@@ -198,12 +193,8 @@ impl ArtifactFiles {
     /// Notes a file or a link at `path` that Pkg could take for the
     /// selector; `.pkg` itself may be a link to a directory that has it.
     fn note_selector(&mut self, path: &str, link: bool) {
-        self.selector |= path.len() <= MAX_NAME
-            && match loosely(path).as_str() {
-                ".pkg/select_artifacts.jl" => true,
-                ".pkg" => link,
-                _ => false,
-            };
+        self.selector |=
+            reads_as(path, ".pkg/select_artifacts.jl") || (link && reads_as(path, ".pkg"));
     }
 
     fn note_link(&mut self, path: &str) {

@@ -123,12 +123,12 @@ async fn held_for(reg: &Reg, path: &str, seq: Option<i64>, dep: Digest) {
     let got = match seq {
         None => {
             st.lifecycle()
-                .resolve_download(&repo, "appr", "1.0", &name, None)
+                .resolve_download(&repo, "appr", "1.0", &name, None, None)
                 .await
         }
         Some(seq) => {
             st.lifecycle()
-                .resolve_download_at(&repo, ("appr", "1.0", &name), seq, None)
+                .resolve_download_at(&repo, ("appr", "1.0", &name), seq, None, None)
                 .await
         }
     };
@@ -550,7 +550,7 @@ async fn a_yank_passes_to_the_rebuild() {
         let dated = async || {
             let st = reg.state();
             st.lifecycle()
-                .resolve_download_at(&repo, ("appr", "1.0", &name), then, None)
+                .resolve_download_at(&repo, ("appr", "1.0", &name), then, None, None)
                 .await
                 .map(|d| d.file.digest)
         };
@@ -849,7 +849,7 @@ async fn one_adapter_that_answered_is_enough() {
         let repo = repository(&reg, "cran").await;
         let name = file("appr");
         let dated = async || {
-            lc.resolve_download_at(&repo, ("appr", "1.0", &name), then, None)
+            lc.resolve_download_at(&repo, ("appr", "1.0", &name), then, None, None)
                 .await
                 .map(drop)
         };

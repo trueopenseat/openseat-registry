@@ -5,7 +5,7 @@
 //! (INV-7) and no type can run package code in the server (INV-2). E04
 //! puts a Starlark type behind the same trait.
 
-pub use registry_store::{FileLink, FileLinks, GapKind, LinkGap};
+pub use registry_store::{FileLink, FileLinks, GapKind, LinkGap, LinkNames};
 use registry_types::{Error, RegistryCode};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -1799,6 +1799,12 @@ pub trait RepoType: Send + Sync + 'static {
     /// they name nothing it records. The scheduler also reads the files
     /// taken in before that, and again those an earlier version read.
     fn links_reader(&self) -> Option<i64> {
+        None
+    }
+    /// Native only; needed with [`RepoType::links_reader`]: how the packages
+    /// its links point at are named. The gate judges a file by it (E09 story
+    /// 4), in both directions.
+    fn link_names(&self) -> Option<LinkNames> {
         None
     }
     /// Whether a file of `package` can name any: one that cannot is

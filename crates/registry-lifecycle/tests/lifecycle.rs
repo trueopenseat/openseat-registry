@@ -256,7 +256,7 @@ async fn admin_edges_move_membership_and_the_gate_follows() {
     lc.record_verdict(None, clean(a.digest)).await.unwrap();
     let d = lc.store().decision(d.id).await.unwrap().unwrap();
     assert!(
-        lc.resolve_download(&repo, "pkg", "1.0", "pkg-1.0.tar.gz", None)
+        lc.resolve_download(&repo, "pkg", "1.0", "pkg-1.0.tar.gz", None, None)
             .await
             .is_ok()
     );
@@ -271,7 +271,7 @@ async fn admin_edges_move_membership_and_the_gate_follows() {
         .unwrap();
     assert_eq!(y.state, DecisionState::Yanked);
     let dl = lc
-        .resolve_download(&repo, "pkg", "1.0", "pkg-1.0.tar.gz", None)
+        .resolve_download(&repo, "pkg", "1.0", "pkg-1.0.tar.gz", None, None)
         .await
         .unwrap();
     assert!(
@@ -296,7 +296,7 @@ async fn admin_edges_move_membership_and_the_gate_follows() {
     assert_eq!(q.reason.as_deref(), Some("lifecycle.admin_quarantine"));
     // Membership is closed, yet the live gate names the quarantine (INV-5).
     let e = lc
-        .resolve_download(&repo, "pkg", "1.0", "pkg-1.0.tar.gz", None)
+        .resolve_download(&repo, "pkg", "1.0", "pkg-1.0.tar.gz", None, None)
         .await
         .err()
         .unwrap();
@@ -307,7 +307,7 @@ async fn admin_edges_move_membership_and_the_gate_follows() {
     assert_eq!(detail["reason"], "lifecycle.admin_quarantine");
     // Another path of the package is still simply not found.
     let e = lc
-        .resolve_download(&repo, "pkg", "9.9", "pkg-9.9.tar.gz", None)
+        .resolve_download(&repo, "pkg", "9.9", "pkg-9.9.tar.gz", None, None)
         .await
         .err()
         .unwrap();
@@ -381,7 +381,7 @@ async fn an_undescribed_findings_verdict_is_held_for_review() {
         .unwrap();
     assert_eq!(out[0].state, DecisionState::AwaitingReview);
     let e = lc
-        .resolve_download(&repo, "pkg", "1.0", "pkg-1.0.tar.gz", None)
+        .resolve_download(&repo, "pkg", "1.0", "pkg-1.0.tar.gz", None, None)
         .await
         .err()
         .unwrap();
@@ -408,7 +408,7 @@ async fn a_malicious_first_scan_is_quarantined_with_policy_malicious() {
     assert_eq!(out[0].state, DecisionState::Quarantined);
     assert_eq!(out[0].reason.as_deref(), Some("policy.malicious"));
     let e = lc
-        .resolve_download(&repo, "pkg", "1.0", "pkg-1.0.tar.gz", None)
+        .resolve_download(&repo, "pkg", "1.0", "pkg-1.0.tar.gz", None, None)
         .await
         .err()
         .unwrap();
@@ -889,12 +889,12 @@ async fn dated_downloads_read_history_through_the_live_gate() {
     lc.record_verdict(None, clean(a2.digest)).await.unwrap();
     let file = ("pkg", "1.0", "pkg-1.0.tar.gz");
     let dl = lc
-        .resolve_download_at(&repo, file, then, None)
+        .resolve_download_at(&repo, file, then, None, None)
         .await
         .unwrap();
     assert_eq!(dl.file.digest, a.digest);
     let e = lc
-        .resolve_download_at(&repo, ("pkg", "2.0", "pkg-2.0.tar.gz"), then, None)
+        .resolve_download_at(&repo, ("pkg", "2.0", "pkg-2.0.tar.gz"), then, None, None)
         .await
         .err()
         .unwrap();
@@ -904,7 +904,7 @@ async fn dated_downloads_read_history_through_the_live_gate() {
         .await
         .unwrap();
     let e = lc
-        .resolve_download_at(&repo, file, then, None)
+        .resolve_download_at(&repo, file, then, None, None)
         .await
         .err()
         .unwrap();

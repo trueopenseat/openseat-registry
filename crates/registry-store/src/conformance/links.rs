@@ -1,10 +1,12 @@
 //! What stored files name (E09 story 4; migration 0031).
 
-use super::{T0, digest, org_and_repo, publish, stage_write, step};
+use super::{T0, digest, event, org_and_repo, outbox, publish, stage_write, step};
 use crate::model::*;
 use crate::repo::*;
 use registry_types::DecisionState;
+use registry_types::id::MembershipId;
 use serde_json::json;
+use std::future::Future;
 
 fn link(target: &str) -> FileLink {
     FileLink {
@@ -226,4 +228,177 @@ pub async fn unread_files_are_found_until_read<S: Store>(s: &S) {
         .unwrap();
     assert_eq!(unread(T0 + 10, 10).await.unwrap(), [c]);
     assert_eq!((left(None).await, left(Some(&r)).await), (1, 0));
+}
+
+/// The gate's two questions (story 4, pull request 4b-1).
+pub async fn holds<S, F, Fut>(open: &F)
+where
+    S: Store,
+    F: Fn() -> Fut,
+    Fut: Future<Output = S>,
+{
+    a_quarantined_target_holds_what_names_it(&open().await).await;
+    an_unknown_file_is_held_by_what_is_known(&open().await).await;
+    a_quarantined_namer_holds_its_targets(&open().await).await;
+}
+
+const NAMES: LinkNames = LinkNames {
+    kind: "julia_artifact",
+    prefix: "artifact-",
+};
+
+fn among(repos: &[&Repository]) -> LinkScope {
+    LinkScope {
+        names: NAMES,
+        repos: repos.iter().map(|r| r.id).collect(),
+    }
+}
+
+/// Publishes the target `t` in `r`.
+async fn target<S: Store>(s: &S, r: &Repository, t: &str, d: u8) -> Decision {
+    publish(s, r, &format!("artifact-{t}"), t, digest(d)).await
+}
+
+async fn go<S: Store>(s: &S, d: &Decision, from: DecisionState, to: DecisionState) {
+    let id = MembershipId::new();
+    let op = match to {
+        DecisionState::Quarantined => MembershipOp::Close { event: 0 },
+        DecisionState::Published => MembershipOp::Open {
+            id,
+            event: 0,
+            yanked: false,
+        },
+        _ => MembershipOp::None,
+    };
+    s.transition(&[step(d, from, to, op)], outbox(vec![event("m", d.id)]), T0)
+        .await
+        .unwrap();
+}
+
+async fn quarantine<S: Store>(s: &S, d: &Decision) {
+    go(s, d, DecisionState::Published, DecisionState::Quarantined).await;
+}
+
+/// A file is held by the current quarantine of what it names, in the
+/// repositories asked about and no other, for as long as it lasts. What else
+/// the file may name does not matter.
+async fn a_quarantined_target_holds_what_names_it<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "jl").await;
+    let (_, r2) = org_and_repo(s, "jl2").await;
+    let t: Vec<String> = (0..4).map(|i| format!("{i:040x}")).collect();
+    let id = publish(s, &r, "a", "1", digest(1)).await.artifact_id;
+    let held = async |repos: &[&Repository]| {
+        let l = s.quarantined_link(id, &among(repos)).await.unwrap();
+        l.map(|l| l.target)
+    };
+    s.record_links(id, 1, &these(&t[..3]), T0).await.unwrap();
+    let in_r = target(s, &r, &t[2], 2).await;
+    // The other repository has other bytes of that name.
+    target(s, &r2, &t[2], 22).await;
+    let unnamed = target(s, &r, &t[3], 3).await;
+    quarantine(s, &unnamed).await;
+    assert_eq!(held(&[&r, &r2]).await, None, "nothing it names");
+    quarantine(s, &in_r).await;
+    assert_eq!(held(&[&r]).await.as_ref(), Some(&t[2]));
+    assert_eq!(held(&[&r2, &r]).await.as_ref(), Some(&t[2]));
+    assert_eq!(held(&[&r2]).await, None, "another repository's");
+    assert_eq!(held(&[]).await, None);
+    // Another kind of link to the same text, and another package of a name
+    // that ends in it.
+    let mut other = among(&[&r]);
+    other.names.kind = "other";
+    assert_eq!(s.quarantined_link(id, &other).await.unwrap(), None);
+    other = among(&[&r]);
+    other.names.prefix = "x-";
+    assert_eq!(s.quarantined_link(id, &other).await.unwrap(), None);
+
+    // Of several the first by target, with what the file says of it.
+    let first = target(s, &r, &t[0], 4).await;
+    quarantine(s, &first).await;
+    let l = s.quarantined_link(id, &among(&[&r])).await.unwrap();
+    assert_eq!(l, Some(link(&t[0])));
+
+    // Published again: no other step is needed. A refused target is no
+    // quarantined one.
+    let was = DecisionState::Quarantined;
+    go(s, &first, was, DecisionState::Published).await;
+    assert_eq!(held(&[&r]).await.as_ref(), Some(&t[2]));
+    go(s, &in_r, was, DecisionState::Rejected).await;
+    assert_eq!(held(&[&r]).await, None, "lifted, and rejected");
+}
+
+/// What a file is known to name holds it, though it may name others: read by
+/// an older reader, or not to the end. Of a file nobody read nothing is known.
+async fn an_unknown_file_is_held_by_what_is_known<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "jl").await;
+    let t: Vec<String> = (0..2).map(|i| format!("{i:040x}")).collect();
+    let id = publish(s, &r, "a", "1", digest(1)).await.artifact_id;
+    let bad = target(s, &r, &t[0], 2).await;
+    quarantine(s, &bad).await;
+    let held = async || {
+        let l = s.quarantined_link(id, &among(&[&r])).await.unwrap();
+        l.map(|l| l.target)
+    };
+    assert_eq!(held().await, None, "not read");
+    s.record_links(id, 1, &some_of(&t[1..], GapKind::Dynamic), T0)
+        .await
+        .unwrap();
+    assert_eq!(held().await, None, "it may name it, and is not known to");
+    for kind in [GapKind::Unreadable, GapKind::Dynamic] {
+        s.record_links(id, 1, &some_of(&t[..1], kind), T0)
+            .await
+            .unwrap();
+        assert_eq!(held().await.as_ref(), Some(&t[0]), "{kind:?}");
+    }
+    s.record_links(id, 1, &these(&t), T0).await.unwrap();
+    let old = s.file_links(id, 2).await.unwrap();
+    assert!(matches!(old, LinkAnswer::Unknown { .. }));
+    assert_eq!(held().await.as_ref(), Some(&t[0]), "an older reader's");
+}
+
+/// A target is held by any quarantined file that names it in the
+/// repositories asked about; a clean one beside it changes nothing.
+async fn a_quarantined_namer_holds_its_targets<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "jl").await;
+    let (_, r2) = org_and_repo(s, "jl2").await;
+    let t: Vec<String> = (0..2).map(|i| format!("{i:040x}")).collect();
+    let mut files = Vec::new();
+    for (i, (repo, package, version)) in [
+        (&r, "a", "1"),
+        (&r, "a", "2"),
+        (&r, "b", "1"),
+        (&r2, "c", "1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let d = publish(s, repo, package, version, digest(i as u8 + 1)).await;
+        let named = if package == "b" { &t[..] } else { &t[..1] };
+        s.record_links(d.artifact_id, 1, &these(named), T0)
+            .await
+            .unwrap();
+        files.push(d);
+    }
+    let by =
+        async |t: &str, repos: &[&Repository]| s.quarantined_namer(t, &among(repos)).await.unwrap();
+    let namer = |package: &str, version: &str| {
+        Some(Namer {
+            package: package.to_owned(),
+            version: version.to_owned(),
+            filename: format!("{package}-{version}.tar.gz"),
+        })
+    };
+    assert_eq!(by(&t[0], &[&r, &r2]).await, None, "none is quarantined");
+    quarantine(s, &files[3]).await;
+    assert_eq!(by(&t[0], &[&r]).await, None, "another repository's");
+    assert_eq!(by(&t[0], &[&r, &r2]).await, namer("c", "1"));
+    quarantine(s, &files[2]).await;
+    assert_eq!(by(&t[0], &[&r2, &r]).await, namer("b", "1"));
+    quarantine(s, &files[1]).await;
+    assert_eq!(by(&t[0], &[&r, &r2]).await, namer("a", "2"), "the first");
+    assert_eq!(by(&t[1], &[&r, &r2]).await, namer("b", "1"));
+    assert_eq!(by(&t[0], &[]).await, None);
+    let mut other = among(&[&r]);
+    other.names.kind = "other";
+    assert_eq!(s.quarantined_namer(&t[0], &other).await.unwrap(), None);
 }

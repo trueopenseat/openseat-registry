@@ -27,8 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The version of this reader, stored with what it read: raised when it
 /// comes to see what it did not, so that the files read before are read
-/// again.
-pub const READER: i64 = 1;
+/// again. 2: file names of any length (1 missed those over 128 bytes).
+pub const READER: i64 = 2;
 
 /// Most distinct hashes read from one package.
 pub const MAX_LINKS: usize = 4096;
