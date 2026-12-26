@@ -18,11 +18,17 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-/// A file without a name in `dir`, which is made when it is not there.
+/// A file without a name in `dir`, which is made when it is not there, but
+/// not what it is in: a data directory that vanished (a lost mount) is not
+/// to come back empty and with other permissions.
 pub fn scratch_file(dir: &Path) -> Result<File> {
     match tempfile::tempfile_in(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(dir)?;
+            match std::fs::create_dir(dir) {
+                // Another made it meanwhile.
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+                _ => {}
+            }
             tempfile::tempfile_in(dir)
         }
         made => made,
@@ -356,6 +362,17 @@ mod tests {
         assert!(sent.len() > 1, "not at once");
         assert!(sent.concat() == body);
         assert_eq!(dir.path().read_dir().unwrap().count(), 0, "without a name");
+    }
+
+    #[test]
+    fn a_vanished_data_directory_is_not_made_again() {
+        let data = tempfile::tempdir().unwrap();
+        scratch_file(&data.path().join("tmp")).unwrap();
+        scratch_file(&data.path().join("tmp")).unwrap();
+        let gone = data.path().join("gone");
+        let e = scratch_file(&gone.join("tmp")).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        assert!(!gone.exists());
     }
 
     /// A directory that cannot be written is named, also by who asks later.

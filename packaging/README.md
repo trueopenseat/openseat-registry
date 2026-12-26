@@ -187,6 +187,23 @@ it once a minute.
 
 An automatic TUF refresh is deferred (it would never run at upload time).
 
+## Scanners: where they write
+
+The OSV scanner in the server (`embedded = true`) keeps a copy of the file it
+scans in `tmp` below the data directory, and unpacks its feeds under its
+`db_dir`. It needs no `/tmp`. When it cannot write there, it scans nothing and
+nothing is published unscanned: after five tries the job is dead, what waited
+on it is quarantined with `lifecycle.scanner_unavailable`, and a file that
+`serve_then_scan` had already served is served no more. The job's `last_error`
+(`/api/v1/jobs`) and the log name the directory. A feed that cannot be fetched
+is a warning in the log; with no data at all no scan starts, and the jobs wait.
+
+An adapter that runs as a process of its own (`openseat-registry-adapter-osv`,
+the GuardDog and SkillSpector adapters, the push bridge) keeps its copy in the
+system's temporary directory. Give it a `/tmp` it can write, or name another
+directory in `TMPDIR`, with room for the largest file. A container image
+without one needs a volume or a tmpfs there.
+
 ## The scheduler: the lease, slow stores and stuck work
 
 One process at a time is the scheduler: it holds a lease in the database
