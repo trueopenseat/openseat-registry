@@ -819,6 +819,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         // Every document listing the package, merged; a file listed twice
         // keeps its first listing.
         let mut files: Vec<ObservedFile> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for url in codec.package_urls(base, package) {
             if index_urls.contains(&url) {
                 continue;
@@ -835,14 +836,16 @@ impl<S: Store + Send + Sync> Repos<S> {
             else {
                 continue;
             };
-            let entries = codec
-                .parse_package(package, &body)
-                .map_err(|e| unreachable(&url, format!("{}: {}", e.code, e.message)))?;
+            // Off the async runtime: a page can be tens of megabytes.
+            let (pt, name) = (t.clone(), package.to_owned());
+            let entries = tokio::task::spawn_blocking(move || {
+                crate::proxy::codec(&pt).map(|c| c.parse_package(&name, &body))
+            })
+            .await
+            .map_err(|e| unreachable(&url, e))??
+            .map_err(|e| unreachable(&url, format!("{}: {}", e.code, e.message)))?;
             for e in entries {
-                if files
-                    .iter()
-                    .any(|f| f.version == e.version && f.filename == e.filename)
-                {
+                if !seen.insert((e.version.clone(), e.filename.clone())) {
                     continue;
                 }
                 if !file_url_allowed(base, &resolve(&url, &e.url)) {

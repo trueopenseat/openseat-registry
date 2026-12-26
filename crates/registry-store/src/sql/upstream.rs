@@ -60,11 +60,15 @@ const NAMED: usize = 500;
 
 /// The files of `packages` as [`NEW_FILE_COLS`]; the last of two with one
 /// key, as when each is written in turn.
-fn new_file_rows(repo: RepoId, packages: &[&NewUpstream], now: Millis) -> Vec<Vec<Cell>> {
+fn new_file_rows<'a>(
+    repo: RepoId,
+    packages: impl Iterator<Item = (&'a str, &'a [ObservedFile])>,
+    now: Millis,
+) -> Vec<Vec<Cell>> {
     let mut files = BTreeMap::new();
-    for p in packages {
-        for f in &p.files {
-            files.insert((p.package.as_str(), f.version.as_str(), &f.filename), f);
+    for (package, observed) in packages {
+        for f in observed {
+            files.insert((package, f.version.as_str(), &f.filename), f);
         }
     }
     let repo = repo.to_string();
@@ -165,6 +169,14 @@ impl SqlStore {
         now: Millis,
         what: Observation,
     ) -> StoreResult<bool> {
+        // Laid out first: from here to the commit every other writer waits,
+        // and a package can have tens of thousands of files.
+        let listed: std::collections::HashSet<(&str, &str)> = files
+            .iter()
+            .map(|f| (f.version.as_str(), f.filename.as_str()))
+            .collect();
+        let rows = new_file_rows(repo, std::iter::once((package, files)), now);
+        let rows = Rows::of(self, rows);
         let mut tx = self.begin_write().await?;
         let known = sqlx::query(
             "SELECT version, filename FROM upstream_files WHERE repo_id = $1 AND package = $2",
@@ -180,10 +192,7 @@ impl SqlStore {
         for row in known.iter().filter(|_| !kept) {
             let (version, filename): (String, String) =
                 (get(row, "version")?, get(row, "filename")?);
-            if files
-                .iter()
-                .any(|f| f.version == version && f.filename == filename)
-            {
+            if listed.contains(&(version.as_str(), filename.as_str())) {
                 continue;
             }
             sqlx::query(
@@ -212,36 +221,14 @@ impl SqlStore {
         .await
         .map_err(map_error)?;
         }
-        for f in files {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "INSERT INTO upstream_files (id, repo_id, package, version, filename, url,
-                    upstream_sha256, observed_at, refreshed_at, meta, size, yanked, yank_reason,
-                    upload_time, prerelease, facts_extra)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, $11, $12, $13, $14, $15)
-                 {UPSTREAM_CONFLICT}"
-            )))
-            .bind(RowId::new().to_string())
-            .bind(repo.to_string())
-            .bind(package.to_owned())
-            .bind(f.version.clone())
-            .bind(f.filename.clone())
-            .bind(f.url.clone())
-            .bind(f.upstream_sha256.clone())
-            .bind(now)
-            .bind((!f.meta.is_null()).then(|| f.meta.to_string()))
-            .bind(f.announced.size)
-            .bind(i64::from(f.announced.yanked.is_some()))
-            .bind(f.announced.yanked.clone().filter(|r| !r.is_empty()))
-            .bind(f.announced.upload_time)
-            .bind(i64::from(f.announced.prerelease))
-            .bind(
-                (!f.announced.facts_extra.is_empty())
-                    .then(|| serde_json::to_string(&f.announced.facts_extra).unwrap_or_default()),
-            )
-            .execute(&mut *tx)
-            .await
-            .map_err(map_error)?;
-        }
+        bulk::insert(
+            &mut tx,
+            "upstream_files",
+            &NEW_FILE_COLS,
+            rows,
+            UPSTREAM_CONFLICT,
+        )
+        .await?;
         if !files.is_empty() {
             Self::observed_from(&mut tx, repo, now).await?;
         }
@@ -374,7 +361,8 @@ impl UpstreamRepo for SqlStore {
         while !new.is_empty() {
             // Laid out first: from here to the commit every other writer
             // waits.
-            let rows = new_file_rows(repo, &new, now);
+            let packages = new.iter().map(|p| (p.package.as_str(), p.files.as_slice()));
+            let rows = new_file_rows(repo, packages, now);
             let files = !rows.is_empty();
             let rows = Rows::of(self, rows);
             let (queue, one_by_one) = jobs::rearm_rows(self, new.iter().flat_map(|p| &p.jobs), now);

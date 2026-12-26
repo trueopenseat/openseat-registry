@@ -278,6 +278,8 @@ struct Inner {
     /// filename → what its page entry says besides name, URL and hash
     /// (`yanked`, `requires-python`, `size`, `upload-time`).
     meta: Mutex<BTreeMap<String, Value>>,
+    /// project → a page served as it is, and its content type.
+    pages: Mutex<BTreeMap<String, (&'static str, bytes::Bytes)>>,
 }
 
 /// A PyPI-shaped upstream on 127.0.0.1: `/simple/{project}/` (PEP 691
@@ -303,6 +305,9 @@ async fn page(
         accept.contains("application/vnd.pypi.simple.v1+json"),
         "the proxy asks for JSON first: {accept}"
     );
+    if let Some((kind, page)) = i.pages.lock().unwrap().get(&project) {
+        return ([(header::CONTENT_TYPE, *kind)], page.clone()).into_response();
+    }
     let projects = i.projects.lock().unwrap();
     let Some(files) = projects.get(&project) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -404,6 +409,12 @@ impl FakePypi {
             .lock()
             .unwrap()
             .insert(filename.to_owned(), meta);
+    }
+
+    /// Serves `page` for `project` from now on.
+    pub fn set_page(&self, project: &str, kind: &'static str, page: Vec<u8>) {
+        let mut pages = self.inner.pages.lock().unwrap();
+        pages.insert(project.to_owned(), (kind, page.into()));
     }
 
     /// From now on, answers project pages in HTML only.

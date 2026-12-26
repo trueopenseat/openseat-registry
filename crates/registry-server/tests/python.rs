@@ -1231,3 +1231,59 @@ async fn review_fresh_observations_without_a_document_are_rendered() {
         up.stop();
     }
 }
+
+/// `ddtrace` has 48,000 files on PyPI, on a page of 31 MB (December 2026):
+/// a proxy lists such a project, and so do a virtual over it and a proxy
+/// of that OpenSeat.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_of_very_many_files_is_listed() {
+    const FILES: usize = 48_000;
+    let name = |i: usize| {
+        let (version, tag) = (i / 48, i % 48);
+        format!(
+            "large-1.{version}.0-cp3{tag}-cp3{tag}-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+        )
+    };
+    let url = |i: usize| format!("/files/{:0>120}/{}", i, name(i));
+    let hash = |i: usize| format!("{i:064x}");
+    let json = (0..FILES).map(|i| {
+        format!(
+            r#"{{"core-metadata":{{"sha256":"{0}"}},"dist-info-metadata":{{"sha256":"{0}"}},"filename":"{1}","hashes":{{"sha256":"{0}"}},"provenance":null,"requires-python":">=3.8","size":{i},"upload-time":"2026-01-02T03:04:05.678901Z","url":"{2}","yanked":false}}"#,
+            hash(i),
+            name(i),
+            url(i)
+        )
+    });
+    let json = format!(
+        r#"{{"files":[{}],"meta":{{"api-version":"1.4"}},"name":"large"}}"#,
+        json.collect::<Vec<_>>().join(",")
+    );
+    assert!(json.len() > 28 << 20, "{} bytes", json.len());
+    for b in backends() {
+        let up = FakePypi::start().await;
+        up.set_page(
+            "large",
+            "application/vnd.pypi.simple.v1+json",
+            json.clone().into(),
+        );
+        let (reg, _) = pypi::start(b, false, "").await;
+        proxy(&reg, "first", &up, json!({ "allow_unscanned": true })).await;
+        let listed = async |repo: &str| {
+            let page = pypi::json_page(&reg, &format!("/default/{repo}/simple/large/")).await;
+            assert_eq!(page.status, StatusCode::OK, "{b:?} {repo}: {}", page.json());
+            pypi::filenames(&page.json()).len()
+        };
+        assert_eq!(listed("first").await, FILES);
+        let over = json!({ "members": ["first"] });
+        pypi::repo(&reg, "over", "virtual", "public", over).await;
+        assert_eq!(listed("over").await, FILES);
+        let config = json!({
+            "upstream": { "url": format!("{}/default/over/simple", reg.base) },
+            "allow_unscanned": true,
+        });
+        pypi::repo(&reg, "second", "proxy", "public", config).await;
+        assert_eq!(listed("second").await, FILES);
+        reg.stop().await;
+        up.stop();
+    }
+}

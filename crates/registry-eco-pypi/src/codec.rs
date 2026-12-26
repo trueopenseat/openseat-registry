@@ -10,6 +10,10 @@ use serde::Deserialize;
 /// The `Accept` of upstream reads: JSON first, HTML for older indexes.
 pub const UPSTREAM_ACCEPT: &str = "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html;q=0.2, text/html;q=0.01";
 
+/// The largest project page read: `ddtrace` has 48,000 files in 31 MB of
+/// JSON (December 2026).
+pub const MAX_PAGE: u64 = 96 << 20;
+
 pub struct PypiCodec;
 
 #[derive(Deserialize)]
@@ -242,6 +246,10 @@ impl UpstreamCodec for PypiCodec {
         });
         out.dedup_by(|a, b| a.filename == b.filename);
         Ok(out)
+    }
+
+    fn max_doc(&self) -> Option<u64> {
+        Some(MAX_PAGE)
     }
 
     /// PyPI publishes no ranking: `seed --from top-N` is refused for it.
