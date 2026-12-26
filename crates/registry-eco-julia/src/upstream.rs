@@ -94,7 +94,7 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// The limits for `[proxy] max_index`, the memory a sync may take,
+    /// The limits for `[proxy] max_index`, what the entries may come to,
     /// about: `kept` is as much, `package` and `held` are in proportion.
     /// The others grow with it past the default, and never get smaller.
     pub fn within(kept: u64) -> Self {

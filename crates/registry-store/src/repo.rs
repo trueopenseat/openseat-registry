@@ -661,11 +661,11 @@ pub trait BuildRepo: Send + Sync {
     fn build_examinations(
         &self,
     ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildExamination>>> + Send;
-    /// The built key whose binary is `digest`, if any.
-    fn build_by_binary(
+    /// The built keys whose binary is `digest`, by cache key.
+    fn builds_by_binary(
         &self,
         digest: Digest,
-    ) -> impl Future<Output = StoreResult<Option<BuildKey>>> + Send;
+    ) -> impl Future<Output = StoreResult<Vec<BuildKey>>> + Send;
     /// Every key of a source, by cache key.
     fn builds_of_source(
         &self,
@@ -694,6 +694,13 @@ pub trait BuildRepo: Send + Sync {
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Vec<BuildRequest>>> + Send;
+    /// How many on-demand build requests of `repo` were first recorded at
+    /// `since` or later (story 6.5: a Bioconductor proxy's daily bound).
+    fn build_requests_since(
+        &self,
+        repo: RepoId,
+        since: Millis,
+    ) -> impl Future<Output = StoreResult<i64>> + Send;
     /// The published sources of `repo` a request names, as (version
     /// requested, package, version, decision): of `package`'s requests, or
     /// of every request of any version (`*`) when `None`. One statement.
@@ -709,6 +716,18 @@ pub trait BuildRepo: Send + Sync {
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Vec<DecisionId>>> + Send;
+    /// The current published sources of `repo` (only `decision` when given)
+    /// that wait for a package `repo` holds no source of, one row per
+    /// missing package, by name (story 6.5). `binaries` has what the name
+    /// of each wanted binary begins with, before
+    /// `<package>_<version>.tar.gz`: a source with all of them waits for
+    /// nothing, although a dependency it was built with may be gone since.
+    fn missing_sources(
+        &self,
+        repo: RepoId,
+        decision: Option<DecisionId>,
+        binaries: &[String],
+    ) -> impl Future<Output = StoreResult<Vec<MissingSource>>> + Send;
     /// A lease of build job `job` under `fencing` began at `now` (the
     /// job's earlier attempts end now): the daily CPU-hour budget.
     fn start_build_attempt(
@@ -807,12 +826,13 @@ pub trait BuildRepo: Send + Sync {
         now: Millis,
     ) -> impl Future<Output = StoreResult<crate::model::ScopeEntered>> + Send;
     /// E06 story 6.5: the current published source decisions that builds may
-    /// be planned for, in id order after `after`, at most `limit`: every one
-    /// of an active hosted `repo_type` repository, and in an active proxy
-    /// those a build request names.
+    /// be planned for, in id order after `after`, at most `limit`: of the
+    /// repositories and files `of` names, every one of an active hosted
+    /// repository, and in an active proxy those a build request names (or
+    /// every one, where `of` says so).
     fn plannable_sources(
         &self,
-        repo_type: &str,
+        of: &[crate::model::PlannedSources],
         after: Option<DecisionId>,
         limit: i64,
     ) -> impl Future<Output = StoreResult<Vec<DecisionId>>> + Send;

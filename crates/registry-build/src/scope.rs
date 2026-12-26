@@ -9,12 +9,16 @@
 //! wanted (the planner, the demand job, the ranking): a tier taken out of
 //! the policy plans nothing more, but what it queued already is not
 //! cancelled (a queued build does not say which tier wants it), and one
-//! added plans nothing published before by itself. The R-minor window as a
-//! switch and the repository types are later parts of the story and belong
+//! added plans nothing published before by itself. It also knows the
+//! repository types: `[build] bioconductor` switches the builds of every
+//! Bioconductor release, in the recorded scope as an entry of its own (a
+//! release's builds use the targets' images as `cran` ones do). The
+//! R-minor window as a switch is a later part of the story and belongs
 //! here too.
 
 use crate::target::{Image, Target};
-use crate::{BuildConfig, Tier};
+use crate::{BuildConfig, Family, Tier};
+use registry_store::BIOCONDUCTOR_SCOPE;
 use registry_worker_kit::build::capability;
 use std::collections::BTreeMap;
 
@@ -35,9 +39,19 @@ impl InScope<'_> {
 }
 
 impl BuildConfig {
-    /// Whether a build of `r_minor` on `target`, wanted by `tier` (`None`
-    /// when no tier is in question), is in scope now, and where.
-    pub fn in_scope(&self, target: &str, r_minor: &str, tier: Option<Tier>) -> Option<InScope<'_>> {
+    /// Whether a build of `r_minor` on `target` for a repository of
+    /// `family`, wanted by `tier` (`None` when no tier is in question), is
+    /// in scope now, and where.
+    pub fn in_scope(
+        &self,
+        family: Family,
+        target: &str,
+        r_minor: &str,
+        tier: Option<Tier>,
+    ) -> Option<InScope<'_>> {
+        if family == Family::Bioconductor && !self.bioconductor {
+            return None;
+        }
         if tier.is_some_and(|t| !self.policy.contains(&t)) {
             return None;
         }
@@ -50,12 +64,13 @@ impl BuildConfig {
         })
     }
 
-    /// Every (target, R minor) in scope, in the order configured.
+    /// Every (target, R minor) in scope for `cran` repositories, in the
+    /// order configured: a configured image is one.
     pub fn scope(&self) -> impl Iterator<Item = InScope<'_>> {
         self.targets.iter().flat_map(|t| {
             t.images
                 .keys()
-                .filter_map(|m| self.in_scope(&t.name, m, None))
+                .filter_map(|m| self.in_scope(Family::Cran, &t.name, m, None))
         })
     }
 
@@ -64,9 +79,20 @@ impl BuildConfig {
         self.scope().next().is_some()
     }
 
+    /// Whether anything is built for the repositories of `family`.
+    pub fn builds_for(&self, family: Family) -> bool {
+        self.builds() && (family == Family::Cran || self.bioconductor)
+    }
+
     /// Whether a build planned with `image_digest` could still be leased.
-    pub fn image_in_scope(&self, target: &str, r_minor: &str, image_digest: &str) -> bool {
-        self.in_scope(target, r_minor, None)
+    pub fn image_in_scope(
+        &self,
+        family: Family,
+        target: &str,
+        r_minor: &str,
+        image_digest: &str,
+    ) -> bool {
+        self.in_scope(family, target, r_minor, None)
             .is_some_and(|s| s.image.digest == image_digest)
     }
 
@@ -74,6 +100,9 @@ impl BuildConfig {
     /// planned for.
     pub(crate) fn scope_text(&self) -> Vec<String> {
         let mut out: Vec<String> = self.scope().map(|s| s.capability()).collect();
+        if self.builds_for(Family::Bioconductor) {
+            out.push(BIOCONDUCTOR_SCOPE.to_owned());
+        }
         out.sort();
         out
     }
@@ -121,24 +150,51 @@ mod tests {
             ..BuildConfig::default()
         };
         let s = cfg
-            .in_scope("rhel-8-arm64", "4.5", Some(Tier::Hosted))
+            .in_scope(Family::Cran, "rhel-8-arm64", "4.5", Some(Tier::Hosted))
             .unwrap();
         assert_eq!((s.target.arch.as_str(), s.r_minor), ("arm64", "4.5"));
         assert_eq!(
             s.capability(),
             format!("build:rhel-8-arm64:4.5:{}", digest('a'))
         );
-        assert!(cfg.in_scope("rhel-8-arm64", "4.5", None).is_some());
-        assert!(cfg.in_scope("rhel-8-arm64", "4.4", None).is_none());
-        assert!(cfg.in_scope("rhel-8-x86_64", "4.5", None).is_none());
         assert!(
-            cfg.in_scope("rhel-8-arm64", "4.5", Some(Tier::Ranked))
+            cfg.in_scope(Family::Cran, "rhel-8-arm64", "4.5", None)
+                .is_some()
+        );
+        assert!(
+            cfg.in_scope(Family::Cran, "rhel-8-arm64", "4.4", None)
+                .is_none()
+        );
+        assert!(
+            cfg.in_scope(Family::Cran, "rhel-8-x86_64", "4.5", None)
+                .is_none()
+        );
+        assert!(
+            cfg.in_scope(Family::Cran, "rhel-8-arm64", "4.5", Some(Tier::Ranked))
                 .is_none(),
             "a tier the policy leaves out"
         );
-        assert!(cfg.image_in_scope("rhel-8-arm64", "4.5", &digest('a')));
-        assert!(!cfg.image_in_scope("rhel-8-arm64", "4.5", &digest('b')));
+        assert!(cfg.image_in_scope(Family::Cran, "rhel-8-arm64", "4.5", &digest('a')));
+        assert!(!cfg.image_in_scope(Family::Cran, "rhel-8-arm64", "4.5", &digest('b')));
         assert_eq!(cfg.scope().count(), 1);
         assert!(!BuildConfig::default().builds());
+
+        // The Bioconductor switch: off for its releases alone.
+        let bioc = |c: &BuildConfig| {
+            c.in_scope(Family::Bioconductor, "rhel-8-arm64", "4.5", None)
+                .is_some()
+        };
+        let off = cfg.clone();
+        let mut on = cfg.clone();
+        on.bioconductor = true;
+        assert!(bioc(&on) && on.builds_for(Family::Bioconductor));
+        assert!(!bioc(&off) && !off.builds_for(Family::Bioconductor));
+        assert!(off.builds() && off.builds_for(Family::Cran));
+        let cap = s.capability();
+        assert_eq!(on.scope_text(), [BIOCONDUCTOR_SCOPE, &cap]);
+        assert_eq!(off.scope_text(), [cap]);
+        let none = BuildConfig::default();
+        assert!(!none.bioconductor, "off by default");
+        assert!(none.scope_text().is_empty(), "nothing is built");
     }
 }

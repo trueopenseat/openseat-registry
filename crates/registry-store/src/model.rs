@@ -464,11 +464,64 @@ pub struct BuildScope {
     pub complete: bool,
 }
 
+/// The entry of a recorded scope that says that the software trees of the
+/// Bioconductor release repositories are built too (`[build]
+/// bioconductor`; story 6.5 crit 2). Never alone: with no target nothing
+/// is built.
+pub const BIOCONDUCTOR_SCOPE: &str = "bioconductor";
+
+/// What the key of a Bioconductor release's build holds after its inputs,
+/// before the release (registry-build `Home::key`).
+pub const BIOCONDUCTOR_KEY: &str = ":bioc-";
+
+/// The directories an R source package is stored under: none in a `cran`
+/// repository, its tree in a Bioconductor release (registry-build asserts
+/// that these are the type's trees).
+pub const SOURCE_DIRS: &[&str] = &[
+    "",
+    "bioc/",
+    "data/annotation/",
+    "data/experiment/",
+    "workflows/",
+    "books/",
+];
+
+/// A published source that waits for a package its repository holds no
+/// source of (story 6.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingSource {
+    pub package: String,
+    pub version: String,
+    /// The missing package.
+    pub missing: String,
+}
+
+/// Which sources a `build.scope` pass plans
+/// ([`crate::BuildRepo::plannable_sources`]): of the active repositories
+/// of a type, the files under `dir`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedSources {
+    pub repo_type: String,
+    /// One of [`SOURCE_DIRS`].
+    pub dir: String,
+    /// Every published source of a proxy, not only those a build request
+    /// names.
+    pub all_of_proxies: bool,
+}
+
 impl BuildScope {
+    /// `scope` with its [`BIOCONDUCTOR_SCOPE`] entry apart: a node that
+    /// does not know the switch reads and compares targets only.
     pub fn to_json(&self) -> Value {
+        let builds: Vec<&String> = self
+            .scope
+            .iter()
+            .filter(|s| *s != BIOCONDUCTOR_SCOPE)
+            .collect();
         serde_json::json!({
             "generation": self.generation,
-            "scope": self.scope,
+            "scope": builds,
+            "bioconductor": builds.len() != self.scope.len(),
             "after": self.after.map(|a| a.to_string()),
             "complete": self.complete,
         })
@@ -478,10 +531,16 @@ impl BuildScope {
         let r = result?;
         Some(Self {
             generation: r["generation"].as_i64().unwrap_or(0),
-            scope: r["scope"]
-                .as_array()?
-                .iter()
-                .filter_map(|s| s.as_str().map(str::to_owned))
+            // As the configuration writes it: sorted, this entry first.
+            scope: (r["bioconductor"] == true)
+                .then(|| BIOCONDUCTOR_SCOPE.to_owned())
+                .into_iter()
+                .chain(
+                    r["scope"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|s| s.as_str().map(str::to_owned)),
+                )
                 .collect(),
             after: r["after"].as_str().and_then(|a| a.parse().ok()),
             complete: r["complete"].as_bool()?,
@@ -548,14 +607,19 @@ pub enum BuildWrite {
     /// scope ([`BuildScope`]) is not empty, read in this transaction: a
     /// node that builds nothing itself published it, and the node that
     /// schedules may (E06 story 6.5, ruling F484). Nothing is written
-    /// where nothing is built.
-    PlanIfScoped { repo: RepoId, decision: DecisionId },
+    /// where nothing is built, nor where the scope lacks what it `needs`
+    /// ([`BIOCONDUCTOR_SCOPE`]).
+    PlanIfScoped {
+        repo: RepoId,
+        decision: DecisionId,
+        needs: Option<String>,
+    },
     /// The `build.scope` pass starts again from the first source, for the
     /// scope recorded, as a new generation (a run in flight is dropped
     /// when it completes). Nothing where no scope, or an empty one, is
     /// recorded. A repository set active again (story 6.5, ruling F481):
-    /// a pass skipped its sources while it was not.
-    RestartScope,
+    /// a pass skipped its sources while it was not. `needs` as above.
+    RestartScope { needs: Option<String> },
     /// Plan `decision` again when a source of `package` newer than `seen`
     /// is published in `repo` (ruling F516: a dependency of a build left
     /// failed). `seen` is the repository's `head_seq` from before the plan
