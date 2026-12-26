@@ -148,6 +148,20 @@ fn deps(n: usize) -> String {
     format!("[\"*\"]\n{all}")
 }
 
+/// `n` packages of 5,400 versions, each with `deps` dependencies whose
+/// compat is `compat`.
+fn every_version_of(n: usize, deps: usize, compat: &str) -> Vec<u8> {
+    let all: Vec<_> = (0..n).map(|i| (format!("P{i}"), "X".into())).collect();
+    let lines: String = (0..deps)
+        .map(|i| format!("D{i} = \"{compat}\"\n"))
+        .collect();
+    let files = vec![
+        ("X/Versions.toml".to_owned(), versions(5_400)),
+        ("X/Compat.toml".to_owned(), format!("[\"*\"]\n{lines}")),
+    ];
+    registry(&all, files)
+}
+
 /// Tables in tables: `k0.a.a.a… = 1`.
 fn deep_keys(lines: usize) -> String {
     let deep = ".a".repeat(70);
@@ -438,6 +452,23 @@ const CASES: &[Case] = &[
             read_registry(&registry(&all, files))
         },
     ),
+    // Few entries of much text: a render holds each version's several times.
+    ("one long text in every version", 64, "rendered to", || {
+        read_registry(&every_version_of(6, 1, &"1".repeat(21_000)))
+    }),
+    (
+        "many dependencies in every version",
+        64,
+        "rendered to",
+        || read_registry(&every_version_of(15, 130, U)),
+    ),
+    // Signs that a render writes as several bytes each.
+    (
+        "text to be escaped in every version",
+        64,
+        "rendered to",
+        || read_registry(&every_version_of(3, 1, &"\\u0001".repeat(6_000))),
+    ),
     ("versions of one package", 64, "more than", || {
         read_registry(&one_package(vec![("Versions.toml", versions(60_000))]))
     }),
@@ -625,6 +656,9 @@ const LIMITS: &[Limit] = &[
     }),
     ("every version of P", 8_800_000, |l| &mut l.package),
     ("the memory it takes to hold", 512_000_000, |l| &mut l.held),
+    ("the text it is rendered to", 187_688_996, |l| {
+        &mut l.written
+    }),
     ("members", 79_741, |l| &mut l.members),
     ("paths", 1_373_216, |l| &mut l.paths),
     ("Registry.toml is of more than", 1_417_698, |l| {
@@ -667,6 +701,7 @@ fn every_limit_of_a_registry_holds() {
         let memory = [
             "every version of its packages",
             "the memory it takes to hold",
+            "the text it is rendered to",
         ];
         let room = if memory.contains(what) { 2 } else { 4 };
         assert!(default >= general * room, "{what}: {default} for {general}");
@@ -704,11 +739,12 @@ fn one_setting_raises_every_limit() {
     let (mut four, mut small) = (Limits::within(8 << 30), Limits::within(1 << 20));
     for (what, _, field) in LIMITS {
         let default = *field(&mut Limits::default());
-        assert_eq!(*field(&mut four), default * 4, "{what}");
+        assert_eq!(*field(&mut four) / 4, default, "{what}");
         let want = match *what {
             "every version of its packages" => 1 << 20,
             "every version of P" => 1 << 16,
             "the memory it takes to hold" => 1 << 19,
+            "the text it is rendered to" => (1 << 20) / 5,
             _ => default,
         };
         assert_eq!(*field(&mut small), want, "{what}");

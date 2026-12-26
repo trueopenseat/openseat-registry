@@ -380,19 +380,21 @@ pub fn parse_parts(parts: &[u8]) -> Result<Vec<Value>, String> {
 /// under `<L>/<Name>/`. A package whose UUID an earlier-published package
 /// holds is left out (the earliest claim wins; then by name).
 pub fn registry_files(ctx: &RenderCtx, parts: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let pkgs = parse_parts(parts)?;
+    let mut pkgs = parse_parts(parts)?;
     let id = Identity::of(ctx).ok_or("a proxy that never synced has no registry")?;
-    files_of(&id, pkgs.iter())
+    files_of(&id, pkgs.iter_mut())
 }
 
-/// A registry of identity `id` listing `pkgs` (in claim order).
+/// A registry of identity `id` listing `pkgs` (in claim order), whose text
+/// it takes out of them.
 fn files_of<'a>(
     id: &Identity,
-    pkgs: impl Iterator<Item = &'a Value>,
+    pkgs: impl Iterator<Item = &'a mut Value>,
 ) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut files = BTreeMap::new();
     let mut listed: BTreeMap<String, (String, String)> = BTreeMap::new();
     for p in pkgs {
+        let of = p["files"].take();
         let (Some(n), Some(u)) = (p["name"].as_str(), p["uuid"].as_str()) else {
             return Err("a registry part without name or uuid".to_owned());
         };
@@ -400,11 +402,14 @@ fn files_of<'a>(
             continue;
         }
         let dir = name::registry_path(n);
-        for (f, text) in p["files"].as_object().into_iter().flatten() {
-            files.insert(
-                format!("{dir}/{f}"),
-                text.as_str().unwrap_or_default().as_bytes().to_vec(),
-            );
+        if let Value::Object(of) = of {
+            for (f, text) in of {
+                let text = match text {
+                    Value::String(text) => text.into_bytes(),
+                    _ => Vec::new(),
+                };
+                files.insert(format!("{dir}/{f}"), text);
+            }
         }
         listed.insert(u.to_owned(), (n.to_owned(), dir));
     }
@@ -461,11 +466,11 @@ fn parts_of(assembled: &[Doc]) -> &[u8] {
 /// F370): its `registries` names none (a read of it is held for the first
 /// sync, then answers that sync's error, before any of this is served).
 pub fn derive(ctx: &RenderCtx, assembled: &[Doc]) -> Result<Vec<Doc>, String> {
-    let pkgs = parse_parts(parts_of(assembled))?;
+    let mut pkgs = parse_parts(parts_of(assembled))?;
     let Some(id) = Identity::of(ctx) else {
         return Ok(vec![registries_doc("")]);
     };
-    let files = files_of(&id, pkgs.iter())?;
+    let files = files_of(&id, pkgs.iter_mut())?;
     let (doc, line) = tarball_doc(&id, &files)?;
     Ok(vec![doc, registries_doc(&line)])
 }
@@ -491,7 +496,7 @@ pub fn derive_virtual(_ctx: &RenderCtx, members: &[MemberRoot]) -> Result<Vec<Do
     let mut uuids: BTreeSet<String> = BTreeSet::new();
     let mut registries: BTreeSet<String> = BTreeSet::new();
     for m in members {
-        let pkgs = parse_parts(parts_of(&m.assembled))?;
+        let mut pkgs = parse_parts(parts_of(&m.assembled))?;
         // A proxy member's identity is its sync record's; a proxy member
         // without one (never synced) is no registry to list.
         let id = if m.proxy && m.ctx.upstream_index.is_none() {
@@ -499,8 +504,8 @@ pub fn derive_virtual(_ctx: &RenderCtx, members: &[MemberRoot]) -> Result<Vec<Do
         } else {
             Identity::of(&m.ctx)
         };
-        let kept: Vec<&Value> = pkgs
-            .iter()
+        let kept: Vec<&mut Value> = pkgs
+            .iter_mut()
             .filter(|p| {
                 let n = p["name"].as_str().unwrap_or_default();
                 let u = p["uuid"].as_str().unwrap_or_default();

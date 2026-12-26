@@ -2073,7 +2073,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .await
                     .map_err(types::TypeError::into_render_error)?;
                 phases.end("list", &self.blobs);
-                let assembled = self
+                let mut assembled = self
                     .assemble_live(repo, &t, &ctx, &names, render, phases)
                     .await?;
                 phases.end("assemble", &self.blobs);
@@ -2090,10 +2090,17 @@ impl<S: Store + Send + Sync> Repos<S> {
                         .await
                         .map_err(types::TypeError::into_render_error)?
                 } else {
-                    let (call_ctx, call_docs) = (ctx.clone(), assembled.clone());
-                    self.with_type(&t, move |t| t.derive_root(&call_ctx, &call_docs))
+                    // Lent, not copied: they can be hundreds of megabytes.
+                    let call_ctx = ctx.clone();
+                    let (derived, lent) = self
+                        .with_type(&t, move |t| {
+                            let derived = t.derive_root(&call_ctx, &assembled)?;
+                            Ok((derived, assembled))
+                        })
                         .await
-                        .map_err(types::TypeError::into_render_error)?
+                        .map_err(types::TypeError::into_render_error)?;
+                    assembled = lent;
+                    derived
                 };
                 phases.end("derive", &self.blobs);
                 docs.extend(assembled);
