@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashSet};
 
 /// The `last_error` prefix of a build job whose inputs left `published`
 /// (story 6.1 review F69): planned again, not a failure.
-const INPUTS_UNPUBLISHED: &str = "build.inputs_unpublished";
+const INPUTS_UNPUBLISHED: &str = registry_store::BUILD_INPUTS_UNPUBLISHED;
 
 /// A failed build's class (E06 R8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

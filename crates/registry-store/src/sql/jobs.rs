@@ -6,13 +6,18 @@ use super::{
     Backend, SqlStore, dead_event, get, json, json_opt, map_error, parsed, parsed_opt, word,
     write_outbox,
 };
-use crate::model::{BuildScope, Completion, Dedupe, Job, LeaseCap, LeaseQuery, NewJob, Outbox};
+use crate::model::{
+    BUILD_BLOCKED_BY, BUILD_INPUTS_UNPUBLISHED, BUILD_OUT_OF_SCOPE, BuildScope, Completion, Dedupe,
+    Job, LeaseCap, LeaseQuery, NewJob, Outbox,
+};
 use crate::repo::{JobRepo, StoreError, StoreResult};
+use registry_types::event::kind;
 use registry_types::id::JobId;
 use registry_types::{JobState, Millis};
 use serde_json::Value;
 use sqlx::any::AnyRow;
 use sqlx::{Any, Transaction};
+use std::collections::HashSet;
 
 const JOB_COLS: &str = "id, created_at, updated_at, revision, kind, idempotency_key, priority, \
     state, attempts, max_attempts, not_before, capabilities_required, payload, repo_id, \
@@ -127,7 +132,16 @@ pub(crate) async fn enqueue(
     let requeue_from: &[&str] = match job.dedupe {
         Dedupe::Forever => &[],
         Dedupe::Rearm => &["done", "dead"],
-        Dedupe::RearmOnDead => &["dead"],
+        Dedupe::RearmOnDead | Dedupe::RearmOnPlanDead => &["dead"],
+    };
+    // Constants, never input.
+    let why = if job.dedupe == Dedupe::RearmOnPlanDead {
+        format!(
+            " AND (last_error LIKE '{BUILD_BLOCKED_BY}%' OR last_error LIKE '{BUILD_OUT_OF_SCOPE}%'
+                OR last_error LIKE '{BUILD_INPUTS_UNPUBLISHED}%')"
+        )
+    } else {
+        String::new()
     };
     // It is the job asked for now: who may lease it and for how long too
     // (code review 6.5 E4: a build queued again after its target's pool
@@ -136,13 +150,13 @@ pub(crate) async fn enqueue(
     // root render), never less than now.
     let not_before = job.not_before.map_or(now, |t| t.max(now));
     for from in requeue_from {
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE jobs SET state = 'queued', attempts = 0, not_before = $6, payload = $2,
                 pool = $7, capabilities_required = $8, timeout_ms = $9,
                 lease_holder = NULL, lease_expires_at = NULL, finished_at = NULL,
                 last_error = NULL, updated_at = $1, revision = revision + 1
-             WHERE kind = $3 AND idempotency_key = $4 AND state = $5",
-        )
+             WHERE kind = $3 AND idempotency_key = $4 AND state = $5{why}"
+        )))
         .bind(now)
         .bind(job.payload.to_string())
         .bind(job.kind.clone())
@@ -292,14 +306,161 @@ pub(crate) async fn enqueue_all(tx: &mut Transaction<'static, Any>, rows: Rows) 
     bulk::insert(tx, "jobs", &NEW_JOB_COLS, rows, &on_conflict).await
 }
 
+/// Whether [`enqueue_builds`] takes `job`: a build that is queued again only
+/// once dead, as every plan asks for it.
+pub(crate) fn in_sets(job: &NewJob) -> bool {
+    job.kind == kind::BUILD
+        && matches!(
+            job.dedupe,
+            Dedupe::RearmOnDead | Dedupe::RearmOnPlanDead | Dedupe::Forever
+        )
+}
+
+/// The most rows one statement of [`enqueue_builds`] names.
+const ROWS: usize = 200;
+
+/// [`enqueue`] for many jobs of [`in_sets`], in a few statements for each two
+/// hundred: the new ones are inserted together, the others raised to their
+/// band together, and only those found dead go through [`enqueue`] one by
+/// one. The keys of those inserted. Every writer that ends a build runs in
+/// a `begin_write` transaction, as this does, so none dies meanwhile.
+pub(crate) async fn enqueue_builds(
+    tx: &mut Transaction<'static, Any>,
+    jobs: &[&NewJob],
+    now: Millis,
+) -> StoreResult<HashSet<String>> {
+    let mut new = HashSet::new();
+    let mut seen = HashSet::new();
+    if !jobs.iter().all(|j| seen.insert(j.idempotency_key.as_str())) {
+        // A key asked for twice, not alike: in order, as they were asked.
+        for j in jobs {
+            enqueue(tx, j, now).await?;
+        }
+        return Ok(new);
+    }
+    let list = |n: usize, from: usize| -> String {
+        let at: Vec<String> = (from..from + n).map(|i| format!("${i}")).collect();
+        at.join(", ")
+    };
+    for part in jobs.chunks(ROWS) {
+        let rows: Vec<String> = (0..part.len())
+            .map(|i| {
+                let c = |n: usize| 2 + i * 11 + n;
+                format!(
+                    "(${}, $1, $1, 1, $2, ${}, ${}, 'queued', 0, ${}, ${}, ${}, ${}, ${}, ${},
+                        0, NULL, NULL, ${}, 0, NULL, NULL, NULL, ${})",
+                    c(1),
+                    c(2),
+                    c(3),
+                    c(4),
+                    c(5),
+                    c(6),
+                    c(7),
+                    c(8),
+                    c(9),
+                    c(10),
+                    c(11)
+                )
+            })
+            .collect();
+        let sql = format!(
+            "INSERT INTO jobs (id, created_at, updated_at, revision, kind, idempotency_key,
+                priority, state, attempts, max_attempts, not_before, capabilities_required,
+                payload, repo_id, subject_digest, fencing, lease_holder, lease_expires_at,
+                timeout_ms, rearm, result, last_error, finished_at, pool)
+             VALUES {}
+             ON CONFLICT (kind, idempotency_key) DO NOTHING RETURNING idempotency_key",
+            rows.join(", ")
+        );
+        let mut q = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(now)
+            .bind(kind::BUILD);
+        for j in part {
+            q = q
+                .bind(JobId::new().to_string())
+                .bind(j.idempotency_key.clone())
+                .bind(j.priority)
+                .bind(j.max_attempts)
+                .bind(j.not_before.map_or(now, |t| t.max(now)))
+                .bind(Value::from(j.capabilities_required.clone()).to_string())
+                .bind(j.payload.to_string())
+                .bind(j.repo_id.map(|r| r.to_string()))
+                .bind(j.subject_digest.map(|d| d.to_string()))
+                .bind(j.timeout_ms)
+                .bind(j.pool.clone());
+        }
+        let inserted: Vec<String> = q.fetch_all(&mut **tx).await.map_err(map_error)?;
+        new.extend(inserted);
+        let there: Vec<&&NewJob> = part
+            .iter()
+            .filter(|j| !new.contains(&j.idempotency_key))
+            .collect();
+        let mut bands: std::collections::BTreeMap<i64, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for j in &there {
+            bands
+                .entry(j.priority)
+                .or_default()
+                .push(&j.idempotency_key);
+        }
+        for (band, keys) in &bands {
+            let sql = format!(
+                "UPDATE jobs SET priority = $1, updated_at = $2, revision = revision + 1
+                 WHERE kind = $3 AND priority > $1 AND idempotency_key IN ({})",
+                list(keys.len(), 4)
+            );
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(*band)
+                .bind(now)
+                .bind(kind::BUILD);
+            for k in keys {
+                q = q.bind((*k).to_owned());
+            }
+            q.execute(&mut **tx).await.map_err(map_error)?;
+        }
+        if there.is_empty() {
+            continue;
+        }
+        let sql = format!(
+            "SELECT idempotency_key FROM jobs WHERE kind = $1 AND state = 'dead'
+                AND idempotency_key IN ({})",
+            list(there.len(), 2)
+        );
+        let mut q = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(kind::BUILD);
+        for j in &there {
+            q = q.bind(j.idempotency_key.clone());
+        }
+        let dead: Vec<String> = q.fetch_all(&mut **tx).await.map_err(map_error)?;
+        for j in there {
+            if dead.contains(&j.idempotency_key) {
+                enqueue(tx, j, now).await?;
+            }
+        }
+    }
+    Ok(new)
+}
+
 /// Whether `result` is of a `build.scope` run that read an older scope than
 /// the one `job` holds now (E06 story 6.5, code review E1). Written, it
 /// would put the older scope and its cursor over the newer one, and what
 /// the newer one cancelled would count as planned for good.
 fn outlived_scope(job: &Job, result: Option<&Value>) -> bool {
     let generation = |r: Option<&Value>| BuildScope::of(r).map(|s| s.generation);
-    job.kind == registry_types::event::kind::BUILD_SCOPE
-        && generation(job.result.as_ref()) != generation(result)
+    job.kind == kind::BUILD_SCOPE && generation(job.result.as_ref()) != generation(result)
+}
+
+/// The highest priority number of `cap`'s kind leased now, with `leased` of
+/// it leased: `max_priority`, and below `spare_from` while no more than one
+/// place is free (E06 story 6.5).
+fn band_of(cap: &LeaseCap, leased: usize) -> Option<i64> {
+    let spare = cap
+        .spare_from
+        .filter(|_| cap.max_leased.is_some_and(|m| m > 1 && leased + 1 >= m))
+        .map(|p| p - 1);
+    match (cap.max_priority, spare) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Which of `cap`'s capability prefixes a job requiring `caps` counts in.
@@ -413,6 +574,21 @@ impl SqlStore {
     }
 }
 
+/// What the leased jobs of a kind require, read by `jobs_reap`. Every lease
+/// of a capped kind asks, in its write transaction; with `kind` as it is,
+/// SQLite read every job of the kind (story 6.5).
+pub(crate) const LEASED_OF_KIND: &str = "SELECT capabilities_required FROM jobs
+     WHERE kind || '' = $1 AND state = 'leased' AND lease_expires_at > $2";
+
+/// The leases that ran out, the oldest first: in the order of `jobs_reap`.
+/// Asked in the order of their ids, SQLite read every job (story 6.5).
+pub(crate) fn expired_sql() -> String {
+    format!(
+        "SELECT {JOB_COLS} FROM jobs WHERE state = 'leased' AND lease_expires_at <= $1
+         ORDER BY lease_expires_at, id LIMIT 500"
+    )
+}
+
 impl JobRepo for SqlStore {
     async fn lease_jobs(&self, q: &LeaseQuery, now: Millis) -> StoreResult<Vec<Job>> {
         if q.kinds.is_empty() || q.max == 0 || q.pools.as_ref().is_some_and(Vec::is_empty) {
@@ -506,15 +682,12 @@ impl JobRepo for SqlStore {
                     .await
                     .map_err(map_error)?;
             }
-            let rows = sqlx::query(
-                "SELECT capabilities_required FROM jobs
-                 WHERE kind = $1 AND state = 'leased' AND lease_expires_at > $2",
-            )
-            .bind(cap.kind.clone())
-            .bind(now)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(map_error)?;
+            let rows = sqlx::query(LEASED_OF_KIND)
+                .bind(cap.kind.clone())
+                .bind(now)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(map_error)?;
             capped_leased = rows.len();
             for r in &rows {
                 if let Some(i) = prefix_of(cap, &json(r, "capabilities_required")?) {
@@ -528,7 +701,8 @@ impl JobRepo for SqlStore {
             let (p, nb, id) = after.clone().unwrap_or((0, 0, String::new()));
             let cap = q.cap.as_ref();
             let full = cap.is_some_and(|c| c.max_leased.is_some_and(|m| capped_leased >= m));
-            let banded = cap.is_some_and(|c| c.max_priority.is_some());
+            let band = cap.and_then(|c| band_of(c, capped_leased));
+            let banded = band.is_some();
             if full && q.kinds.iter().all(|k| cap.is_some_and(|c| &c.kind == k)) {
                 break;
             }
@@ -554,7 +728,7 @@ impl JobRepo for SqlStore {
             if let Some(c) = cap.filter(|_| full || banded || !full_prefixes.is_empty()) {
                 query = query.bind(c.kind.clone());
                 if !full {
-                    if let Some(m) = c.max_priority {
+                    if let Some(m) = band {
                         query = query.bind(m);
                     }
                     for p in full_prefixes {
@@ -573,7 +747,7 @@ impl JobRepo for SqlStore {
                 let kind: String = get(row, "kind")?;
                 let capped = q.cap.as_ref().filter(|c| c.kind == kind);
                 if let Some(cap) = capped
-                    && (cap.max_priority.is_some_and(|m| priority > m)
+                    && (band_of(cap, capped_leased).is_some_and(|m| priority > m)
                         || cap.max_leased.is_some_and(|m| capped_leased >= m))
                 {
                     continue;
@@ -740,14 +914,11 @@ impl JobRepo for SqlStore {
         if let Some(f) = fence {
             self.check_fence(&mut tx, f, now).await?;
         }
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {JOB_COLS} FROM jobs WHERE state = 'leased' AND lease_expires_at <= $1
-             ORDER BY id LIMIT 500"
-        )))
-        .bind(now)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(map_error)?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(expired_sql()))
+            .bind(now)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_error)?;
         let expired: Vec<Job> = rows.iter().map(job_from).collect::<StoreResult<_>>()?;
         let mut out = Vec::with_capacity(expired.len());
         for job in &expired {

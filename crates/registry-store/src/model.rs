@@ -294,6 +294,11 @@ pub enum Dedupe {
     Rearm,
     /// Only a dead job is queued again.
     RearmOnDead,
+    /// E06 story 6.5: a build a plan needs only as a dependency. Requeued
+    /// when it is dead for a reason a plan ends: blocked by another build,
+    /// out of the scope, its inputs not published. One dead for any other
+    /// (infrastructure) keeps its backoff: the retry sweep requeues it.
+    RearmOnPlanDead,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -371,6 +376,10 @@ pub struct LeaseCap {
     pub max_leased: Option<usize>,
     /// Only jobs of the kind at this priority or a lower number.
     pub max_priority: Option<i64>,
+    /// E06 story 6.5: jobs of the kind at this priority or a higher number
+    /// leave one of `max_leased` free for the others (none is left where it
+    /// is 1).
+    pub spare_from: Option<i64>,
     /// E06 story 6.5 (`[[build.targets]] max_concurrent`): under
     /// `max_leased`, at most this many jobs of the kind leased at once
     /// among those whose first required capability starts with the prefix
@@ -557,6 +566,10 @@ pub const BUILD_BLOCKED_BY: &str = "build.blocked_by";
 /// again when it is planned again.
 pub const BUILD_OUT_OF_SCOPE: &str = "build.out_of_scope";
 
+/// The prefix of the `last_error` of a build whose source or a dependency
+/// was not published any more when its result came (story 6.1 review F69).
+pub const BUILD_INPUTS_UNPUBLISHED: &str = "build.inputs_unpublished";
+
 /// The state of the installation's `build.scope` pass (E06 story 6.5),
 /// kept as its job's result: which builds the configuration of the acting
 /// scheduler wants, and how far the published sources were planned for
@@ -572,6 +585,10 @@ pub struct BuildScope {
     pub scope: Vec<String>,
     /// The last source decision planned, while unfinished.
     pub after: Option<DecisionId>,
+    /// The source a run stopped inside, with the (target, R minor) it is
+    /// planned up to. It counts for that source only: by the next run it may
+    /// be gone, or have another before it.
+    pub at: Option<(DecisionId, (String, String))>,
     /// Every published source was planned for `scope` or a wider one.
     pub complete: bool,
 }
@@ -635,6 +652,7 @@ impl BuildScope {
             "scope": builds,
             "bioconductor": builds.len() != self.scope.len(),
             "after": self.after.map(|a| a.to_string()),
+            "at": self.at.as_ref().map(|(d, pair)| (d.to_string(), pair)),
             "complete": self.complete,
         })
     }
@@ -655,6 +673,9 @@ impl BuildScope {
                 )
                 .collect(),
             after: r["after"].as_str().and_then(|a| a.parse().ok()),
+            at: serde_json::from_value(r["at"].clone())
+                .ok()
+                .and_then(|(d, pair): (String, _)| Some((d.parse().ok()?, pair))),
             complete: r["complete"].as_bool()?,
         })
     }
@@ -869,12 +890,24 @@ impl Outbox {
             let key = (j.kind.clone(), j.idempotency_key.clone());
             if let Some(kept) = at.get(&key).and_then(|i| jobs.get_mut(*i)) {
                 let best = kept.priority.min(j.priority);
+                // A build one plan wants itself and another as a dependency
+                // is requeued as the first says.
+                let dedupe = match (kept.dedupe, j.dedupe) {
+                    (Dedupe::RearmOnPlanDead, Dedupe::RearmOnDead) => j.dedupe,
+                    (Dedupe::RearmOnDead, Dedupe::RearmOnPlanDead) => kept.dedupe,
+                    (_, other) => other,
+                };
                 let same = NewJob {
                     priority: kept.priority,
+                    dedupe: match (kept.dedupe, dedupe) {
+                        (Dedupe::RearmOnPlanDead, Dedupe::RearmOnDead) => kept.dedupe,
+                        _ => dedupe,
+                    },
                     ..j.clone()
                 } == *kept;
                 if same {
                     kept.priority = best;
+                    kept.dedupe = dedupe;
                     continue;
                 }
             }

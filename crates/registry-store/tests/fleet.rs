@@ -1036,6 +1036,7 @@ async fn in_mid_pass(s: &SqlStore) {
         generation: 1,
         scope: scope.to_vec(),
         after: Some(after),
+        at: None,
         complete: false,
     };
     sqlx::query("UPDATE jobs SET result = $1 WHERE kind = 'build.scope'")

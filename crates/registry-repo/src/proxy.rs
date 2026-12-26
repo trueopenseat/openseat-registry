@@ -608,6 +608,18 @@ fn seed_payload(job: &Job) -> Result<(RowId, Option<i64>)> {
 /// read it for a version the upstream's index gives no time.
 pub const PUBLISHED_FACT: &str = "published_ms";
 
+/// What the full sweep finds of a package ([`Repos::swept_file`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SweptFile {
+    /// The upstream lists no version of it now.
+    NotListed,
+    /// Listed, and nothing here has decided on it: the job that would fetch
+    /// it, at pre-scan priority.
+    Missing(Box<registry_store::NewJob>),
+    /// The current decision of the listed file, in whatever state.
+    Held(registry_types::id::DecisionId),
+}
+
 impl<S: Store + Send + Sync> Repos<S> {
     /// `Retry-After` seconds of `proxy.first_fetch_pending`.
     pub fn retry_after_secs(&self) -> u64 {
@@ -2606,6 +2618,44 @@ impl<S: Store + Send + Sync> Repos<S> {
             ob.extend(fetches);
         }
         Ok(ob)
+    }
+
+    /// E06 story 6.5: whether a sync of the proxy's upstream index ever
+    /// ended: before, what is recorded of it may be a part.
+    pub async fn index_synced(&self, repo: &Repository) -> Result<bool> {
+        Ok(self
+            .store
+            .upstream_checked_at(repo.id, SYNC_KEY)
+            .await?
+            .is_some())
+    }
+
+    /// E06 story 6.5: the file the full sweep wants of `package`: the newest
+    /// version the proxy's last read of its upstream index lists (never one
+    /// moved to an archive), and whether the proxy has a decision on it.
+    /// It reads what the proxy recorded and asks the upstream nothing.
+    pub async fn swept_file(&self, repo: &Repository, package: &str) -> Result<SweptFile> {
+        let t = self.repo_type(repo)?;
+        let mut files = self.store.upstream_files(repo.id, package).await?;
+        files.retain(|f| f.meta["archived"] != true);
+        let Some(f) = self.newest(&t, &files, 1).into_iter().next() else {
+            return Ok(SweptFile::NotListed);
+        };
+        let held = self
+            .store
+            .current_decision_for_file(repo.id, &f.package, &f.version, &f.filename)
+            .await?;
+        Ok(match held {
+            Some(d) => SweptFile::Held(d.id),
+            None => SweptFile::Missing(Box::new(fetch_job(
+                repo.id,
+                &f.package,
+                &f.version,
+                &f.filename,
+                priority::PRESCAN,
+                Source::Prescan.as_str(),
+            ))),
+        })
     }
 
     /// E06 story 6.2: the operator's ranking of `repo`'s type (`[<type>.proxy]

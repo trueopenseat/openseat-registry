@@ -415,6 +415,45 @@ async fn insert_decision(
     Ok(())
 }
 
+/// A page of the current decisions of a repository, or of one package of
+/// it: each package render asks for those, so they are read by an index, in
+/// the two parts of [`current_file_sql`], and not among all of the
+/// repository's.
+pub(crate) fn decisions_sql(of_package: bool) -> String {
+    let of = "SELECT * FROM decisions
+         WHERE repo_id = $1 AND current = 1 AND id > $2
+           AND ($4 = '' OR state = $4)";
+    let from = if of_package {
+        format!(
+            "({of} AND package = $3 AND state <> 'rejected'
+              UNION ALL {of} AND package = $3 AND state = 'rejected') AS found"
+        )
+    } else {
+        format!("({of} AND $3 = '') AS found")
+    };
+    format!("SELECT {DECISION_COLS} FROM {from} ORDER BY id LIMIT $5")
+}
+
+/// The current decision for a file: the claim holder (at most one,
+/// `decisions_file_claim`), else the latest rejected one. A part for each,
+/// served by its own index: asked in one, both backends read every current
+/// decision of the repository, on each file a build plan looks up (story
+/// 6.5). One statement still, as a decision may move from one to the other.
+pub(crate) fn current_file_sql() -> String {
+    let of = "SELECT * FROM decisions
+         WHERE repo_id = $1 AND package = $2 AND version = $3 AND filename = $4
+           AND current = 1";
+    format!(
+        "SELECT {DECISION_COLS} FROM (
+            SELECT * FROM ({of} AND state <> 'rejected') AS claimed
+            UNION ALL
+            SELECT * FROM ({of} AND state = 'rejected'
+                ORDER BY updated_at DESC, id DESC LIMIT 1) AS refused) AS found
+         ORDER BY CASE WHEN state = 'rejected' THEN 1 ELSE 0 END
+         LIMIT 1"
+    )
+}
+
 /// Of a digest's decisions that count, all: current, or superseded and still
 /// served by dated views.
 const SERVED: &str = "";
@@ -717,20 +756,15 @@ impl LifecycleRepo for SqlStore {
         after: Option<DecisionId>,
         limit: i64,
     ) -> StoreResult<Vec<Decision>> {
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {DECISION_COLS} FROM decisions
-             WHERE repo_id = $1 AND current = 1 AND id > $2
-               AND ($3 = '' OR package = $3) AND ($4 = '' OR state = $4)
-             ORDER BY id LIMIT $5"
-        )))
-        .bind(repo.to_string())
-        .bind(after.map(|a| a.to_string()).unwrap_or_default())
-        .bind(package.unwrap_or("").to_owned())
-        .bind(state.map(|s| s.as_str()).unwrap_or(""))
-        .bind(limit)
-        .fetch_all(&self.readers)
-        .await
-        .map_err(map_error)?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(decisions_sql(package.is_some())))
+            .bind(repo.to_string())
+            .bind(after.map(|a| a.to_string()).unwrap_or_default())
+            .bind(package.unwrap_or("").to_owned())
+            .bind(state.map(|s| s.as_str()).unwrap_or(""))
+            .bind(limit)
+            .fetch_all(&self.readers)
+            .await
+            .map_err(map_error)?;
         rows.iter().map(decision_from).collect()
     }
 
@@ -1330,22 +1364,14 @@ impl LifecycleRepo for SqlStore {
         version: &str,
         filename: &str,
     ) -> StoreResult<Option<Decision>> {
-        // The claim holder first (at most one, `decisions_file_claim`),
-        // then the latest rejected one.
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {DECISION_COLS} FROM decisions
-             WHERE repo_id = $1 AND package = $2 AND version = $3 AND filename = $4
-               AND current = 1
-             ORDER BY CASE WHEN state = 'rejected' THEN 1 ELSE 0 END, updated_at DESC, id DESC
-             LIMIT 1"
-        )))
-        .bind(repo.to_string())
-        .bind(package.to_owned())
-        .bind(version.to_owned())
-        .bind(filename.to_owned())
-        .fetch_optional(&self.readers)
-        .await
-        .map_err(map_error)?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(current_file_sql()))
+            .bind(repo.to_string())
+            .bind(package.to_owned())
+            .bind(version.to_owned())
+            .bind(filename.to_owned())
+            .fetch_optional(&self.readers)
+            .await
+            .map_err(map_error)?;
         row.as_ref().map(decision_from).transpose()
     }
 

@@ -96,9 +96,14 @@ pub(crate) fn built_with(k: &BuildKey) -> Vec<Digest> {
 }
 
 impl<S: Store + Send + Sync> Builds<S> {
-    /// What `repo` has under the name of the binary `at`, whose inputs now
-    /// give the key `base`.
-    pub(crate) async fn place(&self, repo: &Repository, at: At<'_>, base: &str) -> Result<Place> {
+    /// What `repo` has under the name of the binary `at`; `wanted` is what
+    /// is recorded of the key its inputs give now.
+    pub(crate) async fn place(
+        &self,
+        repo: &Repository,
+        at: At<'_>,
+        wanted: Option<&BuildKey>,
+    ) -> Result<Place> {
         let (package, version, target, minor) = at;
         let Some(home) = Home::of(repo) else {
             return Ok(Place::Taken);
@@ -124,10 +129,9 @@ impl<S: Store + Send + Sync> Builds<S> {
         };
         // Mostly it is that key's, and no other that gave the same bytes is
         // looked at.
-        let wanted = self.store.build_key(base).await?;
-        let made = |k: &BuildKey| k.binary.is_some_and(|(d, _)| d == artifact.digest);
+        let made = |k: &&BuildKey| k.binary.is_some_and(|(d, _)| d == artifact.digest);
         let key = match wanted.filter(made) {
-            Some(k) => Some(k),
+            Some(k) => Some(k.clone()),
             None => {
                 self.build_of_binary(repo.id, &file, artifact.digest)
                     .await?
@@ -145,8 +149,8 @@ impl<S: Store + Send + Sync> Builds<S> {
         })))
     }
 
-    /// The key `repo` wants where the inputs give `base`, with what is
-    /// recorded of it: `base`, or, while a built one would be held here, the
+    /// The key `repo` wants where the inputs give `base`, of which `recorded`
+    /// is known, with what is recorded of it: `base`, or, while a built one would be held here, the
     /// rebuild that avoids what holds it. A built one that this repository may
     /// not publish, for want of a dependency another repository built it with,
     /// is passed over by a detour (7B-F792): only on the way to a rebuild of a
@@ -156,12 +160,17 @@ impl<S: Store + Send + Sync> Builds<S> {
         &self,
         repo: &Repository,
         base: &str,
+        recorded: Option<BuildKey>,
         held: bool,
     ) -> Result<Option<Wanted>> {
         let mut key = base.to_owned();
         let mut detour = false;
+        let mut recorded = Some(recorded);
         for _ in 0..=key::MAX_REBUILDS {
-            let stored = self.store.build_key(&key).await?;
+            let stored = match recorded.take() {
+                Some(of_base) => of_base,
+                None => self.store.build_key(&key).await?,
+            };
             let built = stored
                 .as_ref()
                 .is_some_and(|k| k.state == BuildState::Built);
@@ -274,7 +283,10 @@ impl<S: Store + Send + Sync> Builds<S> {
                 // It moved since it was read: another plan put the wanted one
                 // there, or it was evaluated under a new policy, yanked or
                 // quarantined. What is there now decides.
-                RegistryCode::ConflictRevision => match self.place(repo, at, base).await? {
+                RegistryCode::ConflictRevision => match self
+                    .place(repo, at, self.store.build_key(base).await?.as_ref())
+                    .await?
+                {
                     Place::Held(now) if now.is_wanted(base) => return Ok(Replaced::Done),
                     Place::Held(now) if now.digest == old.digest => decision = now.decision,
                     Place::Taken => return Ok(Replaced::Left),

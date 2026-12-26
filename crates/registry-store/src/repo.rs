@@ -827,6 +827,21 @@ pub trait BuildRepo: Send + Sync {
         &self,
         target: Option<&str>,
     ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildSubject>>> + Send;
+    /// E06 story 6.5: [`Self::build_subjects`] of `target` for counting, in
+    /// no order and only in part: what each builds, whether it has a key
+    /// (then shown as built), and how often it was tried while it has none.
+    /// Those of [`Self::unsettled_builds`] are to be taken from there.
+    fn build_subjects_counted(
+        &self,
+        target: &str,
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildSubject>>> + Send;
+    /// E06 story 6.5: those of [`Self::build_subjects`] that a sweep may
+    /// have to do something about: the key failed, the job is dead, or a
+    /// sweep queued it again before. The rest, most of an installation's
+    /// builds, are built or on their way.
+    fn unsettled_builds(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildSubject>>> + Send;
     /// E06 story 6.3 review: writes the build subject of every build key and
     /// build job that has none, as migration 0025's backfill does (a node of
     /// an older release, which never writes subjects, may plan builds on the
@@ -889,6 +904,46 @@ pub trait BuildRepo: Send + Sync {
         fence: Option<crate::model::Fence<'_>>,
         now: Millis,
     ) -> impl Future<Output = StoreResult<crate::model::ScopeEntered>> + Send;
+    /// E06 story 6.5: how many builds wait for a lease at `priority`, by
+    /// the first capability they require (their target, R minor and image).
+    fn waiting_builds(
+        &self,
+        priority: i64,
+    ) -> impl Future<Output = StoreResult<BTreeMap<String, i64>>> + Send;
+    /// E06 story 6.5: the targets on which a build was leased since `since`.
+    fn targets_leased(
+        &self,
+        since: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
+    /// E06 story 6.5: with the full sweep switched off, under `fence`: each
+    /// build waiting for a lease in its band goes dead as one that left the
+    /// scope does ([`Self::enter_build_scope`]), and the walks that queued
+    /// them begin again when it is switched on. How many were cancelled.
+    fn cancel_sweep_builds(
+        &self,
+        fence: Option<crate::model::Fence<'_>>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// E06 story 6.5: the build subjects of one package version at these
+    /// (target, R minor) pairs.
+    fn build_subjects_of(
+        &self,
+        package: &str,
+        version: &str,
+        at: &[(String, String)],
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildSubject>>> + Send;
+    /// E06 story 6.5: the files `repo` has a current decision on, of these
+    /// package versions, with its state (a rejected one too).
+    fn files_of_versions(
+        &self,
+        repo: RepoId,
+        of: &[(&str, &str)],
+    ) -> impl Future<Output = StoreResult<Vec<(String, registry_types::DecisionState)>>> + Send;
+    /// E06 story 6.5: the build keys recorded among `keys`.
+    fn build_keys(
+        &self,
+        keys: &[&str],
+    ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildKey>>> + Send;
     /// E06 story 6.5: the current published source decisions that builds may
     /// be planned for, in id order after `after`, at most `limit`: of the
     /// repositories and files `of` names, every one of an active hosted

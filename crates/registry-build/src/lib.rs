@@ -28,6 +28,8 @@
 //!   ([`Builds::enter_scope`]), and when it grows, or a repository is set
 //!   active again ([`on_repository_update`]), the published sources are
 //!   planned again as a backlog ([`Builds::scope_pass`]).
+//! - The opt-in full sweep ([`sweep`]) walks what a proxy's upstream lists
+//!   once a day, after everything else.
 
 pub mod coverage;
 pub mod deps;
@@ -40,6 +42,7 @@ pub mod rebuilds;
 pub mod releases;
 mod requirements;
 pub mod scope;
+pub mod sweep;
 pub mod target;
 
 use registry_eco_r::{compare_r_versions, source_filename};
@@ -49,8 +52,8 @@ use registry_store::kinds::{
     build_requested_job,
 };
 use registry_store::{
-    Blob, BuildDep, BuildKey, BuildRequest, BuildScope, BuildState, BuildWrite, Decision, Job,
-    NewJob, Outbox, Repository, Store,
+    Blob, BuildDep, BuildKey, BuildRequest, BuildScope, BuildState, BuildWrite, Decision, Dedupe,
+    Job, NewJob, Outbox, Repository, Store,
 };
 use registry_types::event::{kind, priority};
 use registry_types::id::{DecisionId, RepoId};
@@ -103,6 +106,8 @@ pub enum Tier {
     OnDemand,
     /// The top N by downloads, with their closure.
     Ranked,
+    /// Every package a proxy's upstream lists (story 6.5; opt-in).
+    Sweep,
 }
 
 impl Tier {
@@ -111,6 +116,7 @@ impl Tier {
             Tier::Hosted => "hosted",
             Tier::OnDemand => "on_demand",
             Tier::Ranked => "ranked",
+            Tier::Sweep => "sweep",
         }
     }
 
@@ -119,6 +125,7 @@ impl Tier {
             "hosted" => Some(Tier::Hosted),
             "on_demand" => Some(Tier::OnDemand),
             "ranked" => Some(Tier::Ranked),
+            "sweep" => Some(Tier::Sweep),
             _ => None,
         }
     }
@@ -130,6 +137,7 @@ impl Tier {
             Tier::Hosted => priority::BUILD,
             Tier::OnDemand => priority::BUILD_ON_DEMAND,
             Tier::Ranked => priority::BUILD_RANKED,
+            Tier::Sweep => priority::BUILD_SWEEP,
         }
     }
 }
@@ -181,6 +189,9 @@ pub struct BuildConfig {
     /// The most ranked packages one `build.rank` fetches into a proxy
     /// (story 6.3 review F421; default [`RANKED_PREFETCH`]).
     pub ranked_prefetch: u32,
+    /// The most files one proxy's full sweep asks for a UTC day (story
+    /// 6.5; default [`sweep::SWEEP_PREFETCH`]).
+    pub sweep_prefetch: u32,
     /// Where the ranking comes from (story 6.3 review F421).
     pub ranked_source: RankedSource,
     /// Whether `releases` is the operator's `[build] r_releases` (not the
@@ -226,6 +237,7 @@ impl Default for BuildConfig {
             policy: vec![Tier::Hosted, Tier::OnDemand, Tier::Ranked],
             ranked_top: 5_000,
             ranked_prefetch: RANKED_PREFETCH,
+            sweep_prefetch: sweep::SWEEP_PREFETCH,
             ranked_source: RankedSource::Auto,
             r_releases_configured: false,
             max_concurrent: Some(4),
@@ -386,6 +398,97 @@ struct Graph {
     cut: Vec<String>,
 }
 
+impl Graph {
+    /// The cache key of `name` on `t` for `minor` with this image, its
+    /// source's digest and what it links to.
+    fn key_of(
+        &self,
+        home: &Home,
+        name: &str,
+        t: &Target,
+        minor: &str,
+        image_digest: &str,
+    ) -> Result<(Digest, String, key::LinkingTo)> {
+        let n = &self.nodes[name];
+        let linking_to: key::LinkingTo = deps::linking_to(&n.facts["extra"]["description"])
+            .into_iter()
+            .map(|l| {
+                let (v, h) = self.nodes.get(l.as_str()).map_or_else(
+                    || ("?".to_owned(), "?".to_owned()),
+                    |x| (x.input.version.clone(), hex_of(&x.input.digest)),
+                );
+                (l, (v, h))
+            })
+            .collect();
+        let digest: Digest =
+            n.input.digest.parse().map_err(|_| {
+                Error::new(RegistryCode::StoreUnavailable, "a stored source digest")
+            })?;
+        let key = home.key(key::cache_key(
+            digest,
+            minor,
+            &t.distro,
+            &t.arch,
+            image_digest,
+            &linking_to,
+        ));
+        Ok((digest, key, linking_to))
+    }
+}
+
+/// How a source is planned.
+#[derive(Default)]
+struct Planning {
+    /// The best band a build is asked for, whatever its tier.
+    floor: Option<i64>,
+    /// The requests it records for the repository beside this plan's.
+    /// `None`: it asks for nothing, as a comparison ([`Builds::examine`]),
+    /// so a proxied release's daily requests are neither spent nor heeded.
+    requested: Option<usize>,
+    /// It is wanted for this target and R minor alone; the plan that comes
+    /// back for it ([`build_later_job`]) is too.
+    only: Option<(String, String)>,
+    /// How many plans in a row could not replace a binary for now.
+    later: i64,
+    /// A comparison ([`Builds::examine`]): each failed key whose list was
+    /// compared with those it failed with ([`Builds::reopens`]) is added,
+    /// and no binary is replaced.
+    compared: Option<HashSet<String>>,
+    /// Asks for no further (target, R minor) once this many builds are asked
+    /// for: a pair is planned whole, the plans of two share nothing.
+    room: Option<usize>,
+    /// What to do then.
+    full: Full,
+    /// Where it stopped, unless it planned every pair: the last one planned.
+    stopped: Option<(String, String)>,
+    /// How many builds it wrote itself.
+    written: usize,
+}
+
+/// What a plan does once it asked for as many builds as one commit may hold.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Full {
+    /// It stops; its caller goes on in another run.
+    #[default]
+    Stop,
+    /// It writes what it has and goes on. Cut short, it is planned again
+    /// from the start, which leaves what is written as it is.
+    Write,
+    /// As `Write`, with no watch among it: the full sweep looks again
+    /// tomorrow.
+    WriteUnwatched,
+}
+
+/// How many builds `ob` asks for.
+fn builds_in(ob: &Outbox) -> usize {
+    ob.jobs.iter().filter(|j| j.kind == kind::BUILD).count()
+}
+
+/// Takes the watches out of `ob`.
+fn unwatched(ob: &mut Outbox) {
+    ob.builds.retain(|w| !matches!(w, BuildWrite::Watch { .. }));
+}
+
 /// The sources of the builds the key `key` blocks, nearest first, each
 /// once.
 fn blocked_by(subjects: &[registry_store::BuildSubject], key: &str) -> Vec<Digest> {
@@ -460,32 +563,30 @@ fn engine_fits(engine: Option<&str>, arch: &str) -> std::result::Result<(), Stri
 /// The most sources one `build.scope` run plans.
 const SCOPE_PAGE: i64 = 10;
 
-/// A `build.scope` run plans no further source once it queues this many
-/// builds (ruling F483; provisional until the pass is measured at scale):
-/// the work of a source multiplies by targets, R minors and its closure.
-/// Its last source may take it past this, by what planning that source
-/// alone queues. A build that two closures of the run share counts for
-/// each (both are planned), and is written once.
+/// A `build.scope` run ends once it queues this many builds (ruling F483):
+/// every write of the installation waits for its commit. It stops between
+/// two (target, R minor) pairs of a source too, and the next run goes on
+/// there (`BuildScope::at`), so it passes this by one closure on one pair
+/// at most. A build that two closures of the run share is written, and
+/// counted, once.
 pub const SCOPE_RUN_BUILDS: usize = 200;
 
-/// How a source is planned ([`Builds::plan_keys`]).
-#[derive(Default)]
-struct Planning<'a> {
-    /// The best band a job of it is asked for at.
-    floor: Option<i64>,
-    /// The requests its run records for the repository beside this plan's.
-    /// `None`: it asks for nothing, as a comparison ([`Builds::examine`]),
-    /// so a proxied release's daily requests are neither spent nor heeded.
-    requested: Option<usize>,
-    /// It is wanted for this target and R minor alone; the plan that comes
-    /// back for it ([`build_later_job`]) is too.
-    only: Option<(String, String)>,
-    /// How many plans in a row could not replace a binary for now.
-    later: i64,
-    /// A comparison ([`Builds::examine`]): each failed key whose list was
-    /// compared with those it failed with ([`Builds::reopens`]) is added,
-    /// and no binary is replaced.
-    compared: Option<&'a mut HashSet<String>>,
+/// A blocked build to plan again, in the band it had (review of PR 43,
+/// s3): without it the re-plan would ask for it, and for all it waits for,
+/// at the band of its tier, and a backlog build it waits for would leave
+/// the daily budget with nobody new asking for it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+struct Blocked {
+    target: String,
+    r_minor: String,
+    priority: i64,
+}
+
+impl Blocked {
+    /// Those a `build.plan` payload names; `None`: it plans every want.
+    fn of(payload: &Value) -> Option<Vec<Self>> {
+        serde_json::from_value(payload.get("blocked")?.clone()).ok()
+    }
 }
 
 /// What to do with a build job after its result was accepted.
@@ -610,6 +711,23 @@ impl<S: Store + Send + Sync> Builds<S> {
                 decisions: watching,
             });
         }
+        // A blocked build comes back in its own band, and raises what it
+        // waits for no further.
+        if let Some(blocked) = Blocked::of(&job.payload) {
+            let wants = self.wants(&repo, &a).await?;
+            for b in blocked {
+                let at = (b.target, b.r_minor);
+                if let Some(tier) = wants.get(&at) {
+                    let wants = BTreeMap::from([(at, *tier)]);
+                    ob.extend(
+                        self.plan_wants(&repo, &d, &a, wants, (Some(b.priority), 0))
+                            .await?,
+                    );
+                }
+            }
+            ob.drop_repeats();
+            return Ok(ob);
+        }
         let mut wants = self.wants(&repo, &a).await?;
         let mut only = None;
         if let (Some(target), Some(minor)) = (
@@ -624,14 +742,16 @@ impl<S: Store + Send + Sync> Builds<S> {
             wants = tier.map(|t| (at.clone(), *t)).into_iter().collect();
             only = Some(at);
         }
-        let how = Planning {
+        let mut how = Planning {
             requested: Some(0),
             floor: job.payload["floor"].as_i64(),
             only,
             later: job.payload["later"].as_i64().unwrap_or(0),
+            room: Some(SCOPE_RUN_BUILDS),
+            full: Full::Write,
             ..Planning::default()
         };
-        ob.extend(self.plan_keys(&repo, &d, &a, wants, how).await?);
+        ob.extend(self.plan_keys(&repo, &d, &a, wants, &mut how).await?);
         ob.drop_repeats();
         Ok(ob)
     }
@@ -891,12 +1011,14 @@ impl<S: Store + Send + Sync> Builds<S> {
         wants: BTreeMap<(String, String), Tier>,
         (floor, requested): (Option<i64>, usize),
     ) -> Result<Outbox> {
-        let how = Planning {
+        let mut how = Planning {
             floor,
             requested: Some(requested),
+            room: Some(SCOPE_RUN_BUILDS),
+            full: Full::Write,
             ..Planning::default()
         };
-        self.plan_keys(repo, d, a, wants, how).await
+        self.plan_keys(repo, d, a, wants, &mut how).await
     }
 
     /// [`Self::plan_wants`], as `how` says.
@@ -906,15 +1028,8 @@ impl<S: Store + Send + Sync> Builds<S> {
         d: &Decision,
         a: &registry_store::Artifact,
         mut wants: BTreeMap<(String, String), Tier>,
-        how: Planning<'_>,
+        how: &mut Planning,
     ) -> Result<Outbox> {
-        let Planning {
-            mut floor,
-            requested,
-            only,
-            later: tries,
-            mut compared,
-        } = how;
         let mut ob = Outbox::new();
         let Some(home) = Home::of(repo).filter(|_| !wants.is_empty()) else {
             return Ok(ob);
@@ -951,7 +1066,10 @@ impl<S: Store + Send + Sync> Builds<S> {
             for m in &g.unresolved {
                 watch_as(&mut ob, m, true);
             }
-            if repo.kind == RepoKind::Proxy {
+            // What only the full sweep wants fetches nothing here: a missing
+            // dependency the upstream lists comes up in its own walk, under
+            // `sweep_prefetch` (story 6.5).
+            if repo.kind == RepoKind::Proxy && wants.values().any(|t| *t != Tier::Sweep) {
                 // A bounded round: each publication plans the next.
                 let round = &g.unresolved[..g.unresolved.len().min(MAX_PREFETCH)];
                 ob.extend(self.repos.prefetch_sources(repo, round).await?);
@@ -960,6 +1078,8 @@ impl<S: Store + Send + Sync> Builds<S> {
         if !g.cut.is_empty() || !g.unresolved.is_empty() {
             return Ok(ob);
         }
+        let requested = how.requested;
+        let (mut floor, only, tries) = (how.floor, how.only.clone(), how.later);
         if repo.kind == RepoKind::Proxy && home.family() == Family::Bioconductor {
             if let Some(requested) = requested {
                 self.admit(repo, d, a, &mut wants, requested, &mut ob)
@@ -982,6 +1102,19 @@ impl<S: Store + Send + Sync> Builds<S> {
             .map(|n| (*n, deps::reach(n, &g.needs)))
             .collect();
         let mut unions: HashMap<&str, requirements::Union> = HashMap::new();
+        // The files the repository holds of the closure, in any state: only
+        // of these it is read what holds the name ([`Self::place`]).
+        let versions: Vec<(&str, &str)> = order
+            .iter()
+            .map(|n| (*n, g.nodes[*n].input.version.as_str()))
+            .collect();
+        let files_here: HashSet<String> = self
+            .store
+            .files_of_versions(repo.id, &versions)
+            .await?
+            .into_iter()
+            .map(|(file, _)| file)
+            .collect();
         // Whether binaries may be replaced yet, asked when one is to be.
         let mut held_back: Option<bool> = None;
         // Planned as of a version older than the newest here: a package that
@@ -993,7 +1126,35 @@ impl<S: Store + Send + Sync> Builds<S> {
         // same, once and without a wait: nobody comes back for them.
         let mut later = false;
         let last = tries >= MAX_LATER;
-        for ((target, minor), tier) in &wants {
+        let mut planned: Option<&(String, String)> = None;
+        for (pair @ (target, minor), tier) in &wants {
+            if let (Some(room), Some(done)) = (how.room, planned)
+                && builds_in(&ob) >= room
+            {
+                if how.full == Full::Stop {
+                    how.stopped = Some(done.clone());
+                    break;
+                }
+                // Every write of the installation waits for a commit, so a
+                // source with a large closure takes several (F483).
+                if how.full == Full::WriteUnwatched {
+                    unwatched(&mut ob);
+                }
+                ob.drop_repeats();
+                how.written += builds_in(&ob);
+                let part = std::mem::replace(&mut ob, Outbox::new());
+                let (builds, began) = (builds_in(&part), std::time::Instant::now());
+                self.store.write_outbox(part, self.clock.now()).await?;
+                let commit_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                tracing::debug!(
+                    enqueued = builds as u64,
+                    commit_us,
+                    event = "build.plan_part",
+                    kind = kind::BUILD_PLAN,
+                    "part of a plan is written"
+                );
+            }
+            planned = Some(pair);
             let Some(scope::InScope {
                 target: t, image, ..
             }) = self.cfg.in_scope(home.family(), target, minor, Some(*tier))
@@ -1005,6 +1166,20 @@ impl<S: Store + Send + Sync> Builds<S> {
             let mut keys: HashMap<&str, (String, Option<BuildState>)> = HashMap::new();
             // Keys published (or found held here) by this plan already.
             let mut published: HashSet<String> = HashSet::new();
+            // What was recorded of the closure's keys, read as one: one by
+            // one it is most of a plan's time (story 6.5, F483).
+            let mut named: HashMap<&str, (Digest, String, key::LinkingTo)> = HashMap::new();
+            for name in &order {
+                named.insert(name, g.key_of(&home, name, t, minor, &image.digest)?);
+            }
+            let asked: Vec<&str> = named.values().map(|(_, k, _)| k.as_str()).collect();
+            let mut recorded: HashMap<String, BuildKey> = self
+                .store
+                .build_keys(&asked)
+                .await?
+                .into_iter()
+                .map(|k| (k.cache_key.clone(), k))
+                .collect();
             for name in &order {
                 let n = &g.nodes[*name];
                 // Everything it reaches, in install order (the planned
@@ -1017,28 +1192,10 @@ impl<S: Store + Send + Sync> Builds<S> {
                     .collect();
                 let inputs: Vec<BuildInput> =
                     reached.iter().map(|p| g.nodes[*p].input.clone()).collect();
-                let desc = &n.facts["extra"]["description"];
-                let key_linking_to: key::LinkingTo = deps::linking_to(desc)
-                    .into_iter()
-                    .map(|l| {
-                        let (v, h) = g.nodes.get(l.as_str()).map_or_else(
-                            || ("?".to_owned(), "?".to_owned()),
-                            |x| (x.input.version.clone(), hex_of(&x.input.digest)),
-                        );
-                        (l, (v, h))
-                    })
-                    .collect();
-                let digest: Digest = n.input.digest.parse().map_err(|_| {
-                    Error::new(RegistryCode::StoreUnavailable, "a stored source digest")
-                })?;
-                let base = home.key(key::cache_key(
-                    digest,
-                    minor,
-                    &t.distro,
-                    &t.arch,
-                    &image.digest,
-                    &key_linking_to,
-                ));
+                let Some((digest, base, key_linking_to)) = named.remove(name) else {
+                    continue;
+                };
+                let mut of_base = recorded.remove(&base);
                 if !home.builds(&n.facts) {
                     // A release's data or workflow package gets no binary:
                     // its dependants install it from source, as from any
@@ -1054,13 +1211,20 @@ impl<S: Store + Send + Sync> Builds<S> {
                     t.name.as_str(),
                     minor.as_str(),
                 );
-                let mut place = self.place(repo, at, &base).await?;
+                let here = |file: String| files_here.contains(&file);
+                let mut place = if here(home.binary_filename(at.0, at.1, at.2, at.3)) {
+                    self.place(repo, at, of_base.as_ref()).await?
+                } else {
+                    rebuild::Place::Free
+                };
                 if let rebuild::Place::Held(old) = &place {
                     if old.is_wanted(&base) {
                         keys.insert(name, (base, Some(BuildState::Built)));
                         continue;
                     }
-                    if self.serves_imported(repo, at).await? {
+                    if here(registry_eco_r::imported_filename(at.0, at.1, at.2, at.3))
+                        && self.serves_imported(repo, at).await?
+                    {
                         tracing::info!(repo = %repo.id, key = %base, package = %n.input.package, event = "build.import_skipped", "not rebuilt: the repository serves an imported binary");
                         keys.insert(name, (base, Some(BuildState::Built)));
                         continue;
@@ -1089,14 +1253,14 @@ impl<S: Store + Send + Sync> Builds<S> {
                     _ => None,
                 };
                 let (key, mut stored, detour) = match &place {
-                    rebuild::Place::Taken => {
-                        let stored = self.store.build_key(&base).await?;
-                        (base.clone(), stored, false)
-                    }
-                    _ => match self.wanted(repo, &base, held.is_some()).await? {
+                    rebuild::Place::Taken => (base.clone(), of_base.take(), false),
+                    _ => match self
+                        .wanted(repo, &base, of_base.take(), held.is_some())
+                        .await?
+                    {
                         Some(w) => (w.key, w.stored, w.detour),
                         None => {
-                            if let Some(old) = held.filter(|_| compared.is_none()) {
+                            if let Some(old) = held.filter(|_| how.compared.is_none()) {
                                 // 7B-F795: told once, and looked at again
                                 // when a version of what it reaches comes.
                                 let ev = rebuild::exhausted_event(repo, old);
@@ -1129,7 +1293,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                 let mut reopening: Option<(BuildKey, Vec<String>)> = None;
                 if let Some(k) = stored.take_if(|k| k.state == BuildState::Failed) {
                     let verdict = self.reopens(&k, &sys.packages).await?;
-                    if let Some(c) = &mut compared {
+                    if let Some(c) = &mut how.compared {
                         c.insert(key.clone());
                     }
                     match verdict {
@@ -1146,7 +1310,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                         // repository holds it already (story 6.2 review
                         // F204).
                         if let rebuild::Place::Held(old) = &place {
-                            if compared.is_none() && (!later || last) {
+                            if how.compared.is_none() && (!later || last) {
                                 let replaced = if self.is_current(repo, &g, &key_linking_to).await?
                                 {
                                     self.replace(repo, old, &k, &base, !later).await
@@ -1208,9 +1372,8 @@ impl<S: Store + Send + Sync> Builds<S> {
                     // of the key's file: none is built for it here (the
                     // import saved the build); it counts as built for its
                     // dependants, whose dependencies install from source.
-                    None if self
-                        .serves_imported(repo, (&n.input.package, &n.input.version, &t.name, minor))
-                        .await? =>
+                    None if here(registry_eco_r::imported_filename(at.0, at.1, at.2, at.3))
+                        && self.serves_imported(repo, at).await? =>
                     {
                         tracing::info!(repo = %repo.id, %key, package = %n.input.package, event = "build.import_skipped", "not built: the repository serves an imported binary");
                         keys.insert(name, (key, Some(BuildState::Built)));
@@ -1287,7 +1450,7 @@ impl<S: Store + Send + Sync> Builds<S> {
                             continue;
                         }
                         let parked = !waits.is_empty();
-                        let job = build_job(
+                        let mut job = build_job(
                             &key,
                             digest,
                             &t.pool,
@@ -1324,6 +1487,13 @@ impl<S: Store + Send + Sync> Builds<S> {
                                 ),
                                 job: Box::new(job.clone()),
                             });
+                        } else if *name != a.package.as_str() {
+                            // Dead for infrastructure it keeps its own
+                            // retries, however many plans need it: what
+                            // waits for it is blocked, and planned again
+                            // with the retry (scheduling.retry). It is
+                            // raised to this plan's band all the same.
+                            job.dedupe = Dedupe::RearmOnPlanDead;
                         }
                         ob.job(job);
                         // Always: a job parked by an earlier plan is
@@ -1539,13 +1709,15 @@ impl<S: Store + Send + Sync> Builds<S> {
             let wants = BTreeMap::from([(at.clone(), Tier::OnDemand)]);
             // What comes back of it asks for this alone too, and in this
             // band: the tier that wants it otherwise may have a better one.
-            let how = Planning {
+            let mut how = Planning {
                 floor: Some(Tier::OnDemand.priority()),
                 only: Some(at),
                 requested: Some(0),
+                room: Some(SCOPE_RUN_BUILDS),
+                full: Full::Write,
                 ..Planning::default()
             };
-            ob.extend(self.plan_keys(&repo, &d, &a, wants, how).await?);
+            ob.extend(self.plan_keys(&repo, &d, &a, wants, &mut how).await?);
         } else {
             ob.job(build_requested_job(repo.id, Some(&package)));
         }
@@ -2022,6 +2194,36 @@ impl<S: Store + Send + Sync> Builds<S> {
         Ok(ob)
     }
 
+    /// As [`Self::replan`], of the builds of `source` among `blocked` only,
+    /// each in the band its job has.
+    async fn replan_blocked(
+        &self,
+        source: Digest,
+        blocked: &[&registry_store::BuildSubject],
+    ) -> Result<Outbox> {
+        let mut at: Vec<Blocked> = Vec::new();
+        for s in blocked.iter().filter(|s| s.subject_digest == Some(source)) {
+            if let Some(j) = self.store.job_by_key(kind::BUILD, &s.cache_key).await? {
+                at.push(Blocked {
+                    target: s.target.clone(),
+                    r_minor: s.r_minor.clone(),
+                    priority: j.priority,
+                });
+            }
+        }
+        at.sort();
+        let at = serde_json::to_value(at)
+            .map_err(|e| Error::new(RegistryCode::StoreUnavailable, e.to_string()))?;
+        let mut ob = self.replan(source).await?;
+        for j in &mut ob.jobs {
+            // A key of its own: a re-plan of every want queued beside it is
+            // not narrowed to these.
+            j.idempotency_key.push_str(":blocked");
+            j.payload["blocked"] = at.clone();
+        }
+        Ok(ob)
+    }
+
     /// The plans that a binary of `source` just built for `target` and
     /// `minor` brings, for these alone (story 6.7): the key may no longer be
     /// the wanted one (a dependency published meanwhile), or its file name
@@ -2484,25 +2686,30 @@ impl<S: Store + Send + Sync> Builds<S> {
         self.coverage_report(true).await
     }
 
-    /// The report, with the ranked tier's last rankings when `ranks` (the
-    /// metrics need none).
-    async fn coverage_report(&self, ranks: bool) -> Result<Option<coverage::Report>> {
+    /// The report; the metrics (`whole` false) need its counts only, not the
+    /// ranked tier's last rankings nor why a package is missing.
+    async fn coverage_report(&self, whole: bool) -> Result<Option<coverage::Report>> {
         let Some(c) = self.cfg.coverage.clone() else {
             return Ok(None);
         };
         let current = self.current_minor();
         let closure = c.snapshot.closure(c.top);
-        let refusals = if ranks {
+        let unsettled = if whole {
+            None
+        } else {
+            Some(self.not_settled().await?)
+        };
+        let refusals = if whole {
             self.store.refused_rebuilds().await?
         } else {
             Vec::new()
         };
         let mut targets = Vec::new();
         for t in &self.cfg.targets {
-            let subjects = self.counted_subjects(&t.name).await?;
+            let subjects = self.counted_subjects(&t.name, unsettled.as_ref()).await?;
             let triages = self.store.build_triages(Some(&t.name)).await?;
             // The metrics need the binaries that are served, no more.
-            let (binaries, rebuilds) = if ranks {
+            let (binaries, rebuilds) = if whole {
                 let names = self.store.binary_names(&t.name).await?;
                 let r = self.rebuilds(&t.name, &names, &subjects, &refusals).await?;
                 // A release's binaries are in no share.
@@ -2535,12 +2742,12 @@ impl<S: Store + Send + Sync> Builds<S> {
             packages_file: c.packages_file.clone(),
             closure,
             current_r_minor: current,
-            ranked_tier: if ranks {
+            ranked_tier: if whole {
                 self.ranked_tier().await?
             } else {
                 Vec::new()
             },
-            releases: if ranks { self.releases().await? } else { None },
+            releases: if whole { self.releases().await? } else { None },
             targets,
         }))
     }
@@ -2629,8 +2836,9 @@ impl<S: Store + Send + Sync> Builds<S> {
                 .collect());
         }
         let mut out = Vec::new();
+        let unsettled = Some(self.not_settled().await?);
         for t in &self.cfg.targets {
-            let subjects = self.counted_subjects(&t.name).await?;
+            let subjects = self.counted_subjects(&t.name, unsettled.as_ref()).await?;
             let triages = self.store.build_triages(Some(&t.name)).await?;
             let current = |s: &registry_store::BuildSubject| self.on_current_image(s);
             let f = failure::failures(&subjects, &triages, &current);
@@ -2679,7 +2887,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             ),
             Err(e) => tracing::warn!(error = %e, "writing missing build subjects failed"),
         }
-        let subjects = self.store.build_subjects(None).await?;
+        let subjects = self.store.unsettled_builds().await?;
         let mut retried: HashSet<String> = HashSet::new();
         for s in &subjects {
             if retried.len() >= MAX_RETRIES_PER_SWEEP {
@@ -2743,6 +2951,7 @@ impl<S: Store + Send + Sync> Builds<S> {
         waiting.sort_by_key(|(tries, d, _)| (*tries, *d));
         let mut ob = Outbox::new();
         let mut planned: HashSet<Digest> = HashSet::new();
+        let all: Vec<&registry_store::BuildSubject> = waiting.iter().map(|w| w.2).collect();
         for (_, d, s) in waiting {
             if planned.len() >= MAX_RETRIES_PER_SWEEP && !planned.contains(&d) {
                 break;
@@ -2757,7 +2966,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             }
             // A failing one is counted too: tried again after its wait.
             ob.builds.extend(count);
-            match self.replan(d).await {
+            match self.replan_blocked(d, &all).await {
                 Ok(o) => ob.extend(o),
                 Err(e) => {
                     tracing::warn!(source = %d, code = %e.code, error = %e.message, "re-planning a build blocked by a retried one failed");
@@ -2898,20 +3107,12 @@ impl<S: Store + Send + Sync> Builds<S> {
             }
             let mut wants = self.wants(&repo, &a).await?;
             wants.retain(|(target, minor), _| *target == k.target && *minor == k.r_minor);
-            let mut met = HashSet::new();
-            let planned = self
-                .plan_keys(
-                    &repo,
-                    &d,
-                    &a,
-                    wants,
-                    Planning {
-                        compared: Some(&mut met),
-                        ..Planning::default()
-                    },
-                )
-                .await?;
-            if !met.contains(&k.cache_key) {
+            let mut how = Planning {
+                compared: Some(HashSet::new()),
+                ..Planning::default()
+            };
+            let planned = self.plan_keys(&repo, &d, &a, wants, &mut how).await?;
+            if how.compared.is_none_or(|met| !met.contains(&k.cache_key)) {
                 continue;
             }
             done.insert(repo.id);
@@ -3003,17 +3204,20 @@ impl<S: Store + Send + Sync> Builds<S> {
     }
 
     /// Whether the dead build of `s` is still one a runner would lease:
-    /// its target and R minor configured, with the image it was planned on.
+    /// its target and R minor configured, with the image it was planned on,
+    /// and not one only a sweep now switched off wanted.
     async fn still_configured(&self, s: &registry_store::BuildSubject) -> Result<bool> {
         let family = Family::of_key(&s.cache_key);
         let wanted = self.cfg.in_scope(family, &s.target, &s.r_minor, None);
         let (Some(id), Some(_)) = (s.job_id, wanted) else {
             return Ok(false);
         };
+        let sweeps = self.cfg.policy.contains(&Tier::Sweep);
         Ok(self.store.job(id).await?.is_some_and(|j| {
-            j.payload["image_digest"]
-                .as_str()
-                .is_some_and(|d| self.cfg.image_in_scope(family, &s.target, &s.r_minor, d))
+            (sweeps || j.priority < priority::BUILD_SWEEP)
+                && j.payload["image_digest"]
+                    .as_str()
+                    .is_some_and(|d| self.cfg.image_in_scope(family, &s.target, &s.r_minor, d))
         }))
     }
 
@@ -3058,7 +3262,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             ob.result = job.result.clone();
             return Ok(ob);
         };
-        if pass.after.is_none() {
+        if pass.after.is_none() && pass.at.is_none() {
             tracing::info!(
                 builds = pass.scope.len(),
                 event = "build.scope_grew",
@@ -3070,6 +3274,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             .plannable_sources(&self.planned_sources(), pass.after, SCOPE_PAGE)
             .await?;
         let (mut handled, mut asked) = (0, 0);
+        let mut at = pass.at.take();
         for id in &page {
             if asked >= SCOPE_RUN_BUILDS {
                 break;
@@ -3080,7 +3285,10 @@ impl<S: Store + Send + Sync> Builds<S> {
             let Some((d, repo, a)) = self.published_source(*id).await? else {
                 continue;
             };
-            let wants = self.wants(&repo, &a).await?;
+            let mut wants = self.wants(&repo, &a).await?;
+            if let Some((_, done)) = at.take_if(|(source, _)| source == id) {
+                wants.retain(|pair, _| *pair > done);
+            }
             if self.holds_release_binary(&repo, &a, &wants).await? {
                 // A node of a version before 6.5 renders the package
                 // without its binaries (the fleet upgraded, a pass lists
@@ -3093,15 +3301,24 @@ impl<S: Store + Send + Sync> Builds<S> {
                 .iter()
                 .filter(|w| matches!(w, BuildWrite::Request(r) if r.repo == repo.id))
                 .count();
-            let floor = Some(priority::BUILD_BACKLOG);
-            match self
-                .plan_wants(&repo, &d, &a, wants, (floor, requested))
-                .await
-            {
+            let mut how = Planning {
+                floor: Some(priority::BUILD_BACKLOG),
+                requested: Some(requested),
+                room: Some(SCOPE_RUN_BUILDS - asked),
+                ..Planning::default()
+            };
+            match self.plan_keys(&repo, &d, &a, wants, &mut how).await {
                 Ok(o) => {
-                    asked += o.jobs.iter().filter(|j| j.kind == kind::BUILD).count();
                     ob.extend(o);
                     ob.drop_repeats();
+                    // Shared by two closures it is written once.
+                    asked = builds_in(&ob);
+                    if let Some(done) = how.stopped {
+                        // The next run goes on inside this source.
+                        handled -= 1;
+                        at = Some((*id, done));
+                        break;
+                    }
                 }
                 // A source that cannot be planned does not stop the pass,
                 // and gets a plan, with retries, of its own.
@@ -3113,8 +3330,11 @@ impl<S: Store + Send + Sync> Builds<S> {
         }
         let more =
             handled < page.len() || i64::try_from(page.len()).unwrap_or(i64::MAX) >= SCOPE_PAGE;
-        pass.after = page[..handled].last().copied().filter(|_| more);
-        pass.complete = pass.after.is_none();
+        pass.complete = !more;
+        // Inside the first source of the page the cursor stays before it.
+        let after = page[..handled].last().copied().or(pass.after);
+        pass.after = after.filter(|_| more);
+        pass.at = at.filter(|_| more);
         if !pass.complete {
             ob.job(registry_store::kinds::build_scope_job());
         }
@@ -3141,6 +3361,12 @@ impl<S: Store + Send + Sync> Builds<S> {
         out
     }
 
+    /// The builds that failed, are dead or were retried, by key.
+    async fn not_settled(&self) -> Result<HashMap<String, registry_store::BuildSubject>> {
+        let all = self.store.unsettled_builds().await?;
+        Ok(all.into_iter().map(|s| (s.cache_key.clone(), s)).collect())
+    }
+
     /// Whether the build `s` was planned on the image configured now.
     fn on_current_image(&self, s: &registry_store::BuildSubject) -> bool {
         self.has_image(&s.target, &s.r_minor, &s.cache_key)
@@ -3149,8 +3375,24 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// The build subjects of `target` that are counted: not those of
     /// Bioconductor releases while they are switched off (story 6.5, scope
     /// section 6.3).
-    async fn counted_subjects(&self, target: &str) -> Result<Vec<registry_store::BuildSubject>> {
-        let mut out = self.store.build_subjects(Some(target)).await?;
+    /// With `unsettled` ([`Self::not_settled`]) only what counting needs is
+    /// read of the others, else all that is known of each.
+    async fn counted_subjects(
+        &self,
+        target: &str,
+        unsettled: Option<&HashMap<String, registry_store::BuildSubject>>,
+    ) -> Result<Vec<registry_store::BuildSubject>> {
+        let mut out = if let Some(unsettled) = unsettled {
+            let mut out = self.store.build_subjects_counted(target).await?;
+            for s in &mut out {
+                if let Some(whole) = unsettled.get(&s.cache_key) {
+                    s.clone_from(whole);
+                }
+            }
+            out
+        } else {
+            self.store.build_subjects(Some(target)).await?
+        };
         out.retain(|s| self.cfg.builds_for(Family::of_key(&s.cache_key)));
         Ok(out)
     }

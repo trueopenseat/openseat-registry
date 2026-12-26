@@ -313,7 +313,8 @@ impl<S: Store + Send + Sync> Builds<S> {
                 continue;
             };
             // What the planner would ask for now.
-            let Some(w) = self.wanted(repo, &base, true).await? else {
+            let recorded = self.store.build_key(&base).await?;
+            let Some(w) = self.wanted(repo, &base, recorded, true).await? else {
                 continue;
             };
             if w.stored.is_some_and(|k| k.state == BuildState::Failed) {

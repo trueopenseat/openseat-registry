@@ -54,6 +54,24 @@
   The request limits are `[limits] max_audit_*`; see README.md, "Limits:
   npm audit".
 
+- **The full CRAN sweep, opt-in.** `sweep` in `[build] policy` builds every
+  package a CRAN proxy's upstream lists, on every enabled target for the
+  current R minor and the two before it. It is off by default and refused
+  (`config.invalid`) without `[build] daily_cpu_hours`. Its builds run after
+  all others, leave one build slot and a quarter of the day's budget free,
+  and never repeat a build that succeeded or failed. `[build]
+  sweep_prefetch` (default 1000) bounds the source files it asks for a day.
+  Storage grows by one binary for each package version, target and R minor,
+  and nothing removes them. Taking `sweep` out of the policy cancels what
+  only the sweep had queued. A first walk of all of CRAN takes weeks or
+  months, as fast as the runners build. Upgrade every node before adding
+  `sweep`. See README.md, "The full sweep".
+
+- **A build that died for infrastructure keeps its backoff.** It was queued
+  again at once by every plan of a package that depends on it. Now only the
+  retry sweep queues it, after `[build] retry_after` and its doublings, and
+  what depends on it is blocked until then.
+
 - **Upgrade every node before Julia clients use a proxy.** A Julia proxy
   no longer stores a document for each version its upstream lists: it finds
   the file when a client asks for it. A node of an earlier build answers
@@ -127,10 +145,11 @@
   minutes. One that cannot be (its source is not published, say) is named in
   the log at every pass, every 10 minutes (`build.binary_unpublished`).
 
-- **R build targets: eight names, switched by configuration.**
-  `[[build.targets]]` takes `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and
-  `rhel-8`, each for `x86_64` and `arm64`, with `enabled` and an optional
-  `max_concurrent` per target.
+- **R build targets are switched by configuration; enable one.**
+  `[[build.targets]]` takes one of eight names: `ubuntu-24.04`,
+  `ubuntu-22.04`, `rhel-9` or `rhel-8`, each for `x86_64` or `arm64`. More
+  than one enabled target is not supported yet ("Known limitations" below).
+  Each target has `enabled` and an optional `max_concurrent`.
   An image digest used for two targets or R minors is now refused
   (`config.invalid`). Queued builds whose target, R minor or image leaves
   the configuration are cancelled instead of waiting for good. When the
@@ -233,14 +252,15 @@
 ### Known limitations
 
 - **Enable one R build target. More than one is not supported yet.**
-  Planning the builds has been measured with 20,000
-  packages on eight targets and three R minors, about 480,000 builds, and
+  Planning the builds of 20,000
+  packages on eight targets and three R minors, about 480,000 builds, was
+  measured on an earlier build of this version. It
   did not end within the test's 5 hours: 124,200 builds were planned on
   Postgres and 270,360 on SQLite, more slowly the more there were. The
   longest commit took 4.7 s on Postgres and 1.6 s on SQLite, and a
-  publication waits for it. The test ran the scheduler's sweeps more often
-  than the default settings do, so an installation may do better; how much
-  has not been measured. Serving packages does not depend on it.
+  publication waits for it. Planning has been made faster since, and the
+  test, which ran the scheduler's sweeps more often than the default
+  settings do, corrected; at that size it has not been measured again. Serving packages does not depend on it.
 - **A Starlark script can still end the server by the values it makes.** Two
   ways are known: a value nested tens of thousands deep that the script
   keeps or prints, and one very large allocation (`[0] * 2147483647`).

@@ -1397,9 +1397,100 @@ async fn a_passes_backlog_waits_for_new_work_and_the_budget() {
     }
 }
 
-/// Ruling F483: a run of the pass plans no further source once it has
-/// queued 200 builds, and always one, however many builds it takes; the
-/// next run goes on after the last source handled, so none is left out.
+/// Ruling F483: the plan of one source with a large closure is written in
+/// several commits, each of whole targets, since every other write waits
+/// for one; its last goes with the end of its job. Cut short between two of
+/// them, it leaves nothing half planned, and the job's next run ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_closure_is_planned_in_parts() {
+    use registry_build::SCOPE_RUN_BUILDS;
+    for b in backends() {
+        let none = "\n[build]\ntimeout = \"20m\"\n";
+        let all: Vec<(&str, &str)> = SUPPORTED.iter().map(|t| (*t, "")).collect();
+        let (reg, _, text) = sched::start_config(b, none, None).await;
+        hosted(&reg, "internal-r").await;
+        let leaves: Vec<String> = (0..30).map(|i| format!("leaf{i:02}")).collect();
+        for l in &leaves {
+            publish(&reg, "internal-r", l, "1.0", "").await;
+        }
+        let imports = format!("Imports: {}\n", leaves.join(", "));
+        let wide = publish(&reg, "internal-r", "wide", "1.0", &imports).await;
+        // The pass queues them all as backlog, 31 on each target.
+        let reg = reg.restart(&text.replace(none, &matrix("", &all))).await;
+        pass_done(&reg, 8, 6).await;
+        // As if none was: the source's own plan asks for them all.
+        let store = &reg.state().store;
+        for table in ["build_waits", "build_subjects", "jobs WHERE kind = 'build'"] {
+            let sql = format!("DELETE FROM {table}");
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(store.writer_pool())
+                .await
+                .unwrap();
+        }
+        let d = registry_store::LifecycleRepo::decision(store, wide.parse().unwrap());
+        let d = d.await.unwrap().unwrap();
+        let plan = registry_store::kinds::build_plan_job(d.repo_id, d.id);
+        let mut job = store
+            .job_by_key("build.scope", "build.scope")
+            .await
+            .unwrap()
+            .unwrap();
+        job.payload = plan.payload.clone();
+        // The builds of each target, whole: the leaves may be leased, the
+        // wide one waits on every one of them.
+        let planned = async || {
+            let mut on: BTreeMap<String, usize> = BTreeMap::new();
+            for j in reg.jobs("build").await {
+                assert_eq!(
+                    (&j["state"], &j["priority"]),
+                    (&json!("queued"), &json!(60))
+                );
+                let target = j["payload"]["target"].as_str().unwrap();
+                *on.entry(target.to_owned()).or_default() += 1;
+            }
+            let waits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM build_waits")
+                .fetch_one(store.writer_pool())
+                .await
+                .unwrap();
+            assert!(on.values().all(|n| *n == 31), "{on:?}");
+            assert_eq!(usize::try_from(waits).unwrap(), 30 * on.len());
+            on.len()
+        };
+        // Its run ends before its last commit (a crash, a lost lease): what
+        // it wrote are whole targets, up to the bound and one more closure.
+        let last = reg.state().builds.plan(&job).await.unwrap();
+        let written = planned().await;
+        let n = 31 * written;
+        assert!(
+            (SCOPE_RUN_BUILDS..SCOPE_RUN_BUILDS + 31).contains(&n),
+            "{n}"
+        );
+        let rest = last.jobs.iter().filter(|j| j.kind == "build").count();
+        assert_eq!(n + rest, 31 * 8, "every target");
+        // The job runs again and plans the rest, and a run that comes late,
+        // its lease lost, changes nothing.
+        let mut again = registry_store::Outbox::new();
+        again.job(plan);
+        store
+            .write_outbox(again, registry_types::time::now_ms())
+            .await
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while reg.jobs("build").await.len() < 31 * 8 {
+            assert!(std::time::Instant::now() < until, "not planned again");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        quiet(&reg).await;
+        assert_eq!(planned().await, 8);
+        reg.state().builds.plan(&job).await.unwrap();
+        assert_eq!(planned().await, 8);
+    }
+}
+
+/// Ruling F483: a run of the pass ends once it has queued 200 builds, also
+/// between two targets of one source: it passes that by one closure on one
+/// target at most. The next run goes on there, so no source and no target
+/// of one is left out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scope_run_is_bounded_by_the_builds_it_queues() {
     use registry_build::SCOPE_RUN_BUILDS;
@@ -1410,7 +1501,7 @@ async fn a_scope_run_is_bounded_by_the_builds_it_queues() {
         hosted(&reg, "internal-r").await;
         // Each source with the packages its plan queues builds of: one over
         // the bound alone, the packages it needs, a chain, and in the last
-        // page, which is short, three that reach the bound together.
+        // page, which is short, three that reach the bound inside the last.
         let leaves: Vec<String> = (0..25).map(|i| format!("leaf{i:02}")).collect();
         let mut order: Vec<(String, Vec<String>)> = vec![("wide".into(), leaves.clone())];
         order.extend(leaves.iter().map(|l| (l.clone(), Vec::new())));
@@ -1445,14 +1536,9 @@ async fn a_scope_run_is_bounded_by_the_builds_it_queues() {
             sources.push((id, closure));
         }
         sources.sort();
-        let builds = |run: &[(String, BTreeSet<String>)]| {
-            let all: BTreeSet<&String> = run.iter().flat_map(|(_, c)| c).collect();
-            all.len() * SUPPORTED.len()
-        };
-
         let reg = reg.restart(&text.replace(none, &matrix("", &all))).await;
-        // 40 sources, ten a run at most, and three runs cut short.
-        pass_done(&reg, 8, 7).await;
+        // 40 sources, ten a run at most.
+        pass_done(&reg, 8, 5).await;
         let jobs = reg.jobs("build").await;
         assert_eq!(jobs.len(), 40 * 8, "every source on every target");
 
@@ -1466,41 +1552,75 @@ async fn a_scope_run_is_bounded_by_the_builds_it_queues() {
             .unwrap();
         let mut pass = BuildScope::of(job.result.as_ref()).unwrap();
         pass.complete = false;
-        let (mut at, mut alone, mut inside) = (0, false, false);
+        let closure_of: BTreeMap<&str, &BTreeSet<String>> =
+            sources.iter().map(|(d, c)| (d.as_str(), c)).collect();
+        let widest = closure_of.values().map(|c| c.len()).max().unwrap();
+        // Where a run ended: the sources handled, and the target it stopped
+        // at inside the next one.
+        let place = |pass: &BuildScope| {
+            let after = pass.after.map(|id| {
+                let id = id.to_string();
+                1 + sources.iter().position(|(d, _)| *d == id).unwrap()
+            });
+            let target = pass.at.as_ref().map(|(_, (t, _))| t.clone());
+            (after.unwrap_or(0), target)
+        };
+        let mut planned: BTreeSet<(String, String)> = BTreeSet::new();
+        let (mut at, mut inside, mut most) = ((0, None), false, 0);
         while !pass.complete {
-            assert!(at < sources.len(), "a pass that never ends");
+            if let Some((_, pair)) = pass.at.clone() {
+                // Another source comes next, the one stopped inside being
+                // gone: it is planned from its first target.
+                let gone = registry_types::id::DecisionId::new();
+                let mut asked = Vec::new();
+                for at in [Some((gone, pair)), None] {
+                    job.result = Some(BuildScope { at, ..pass.clone() }.to_json());
+                    let ob = state.builds.scope_pass(&job).await.unwrap();
+                    let builds = ob.jobs.into_iter().filter(|j| j.kind == "build");
+                    asked.push(builds.map(|j| j.idempotency_key).collect::<Vec<_>>());
+                }
+                assert_eq!(asked[0], asked[1], "{:?}", pass.at);
+            }
             job.result = Some(pass.to_json());
             let ob = state.builds.scope_pass(&job).await.unwrap();
             pass = BuildScope::of(ob.result.as_ref()).unwrap();
             let count = |kind: &str| ob.jobs.iter().filter(|j| j.kind == kind).count();
             assert_eq!(count("build.scope"), usize::from(!pass.complete));
-            let end = match pass.after {
-                Some(id) => {
-                    let id = id.to_string();
-                    1 + sources.iter().position(|(d, _)| *d == id).unwrap()
-                }
-                None => sources.len(),
-            };
-            assert!(end > at, "a run handles one source at least");
-            let run = &sources[at..end];
-            let queued = count("build");
-            assert_eq!(queued, builds(run), "none skipped, a shared one once");
-            let asked = |run: &[(String, BTreeSet<String>)]| {
-                run.iter().map(|(_, c)| c.len()).sum::<usize>() * SUPPORTED.len()
-            };
-            let before = asked(&run[..run.len() - 1]);
+            let run: BTreeSet<(String, String)> = ob
+                .jobs
+                .iter()
+                .filter(|j| j.kind == "build")
+                .map(|j| {
+                    let of = |v: &Value| v.as_str().unwrap().to_owned();
+                    let p = &j.payload;
+                    (of(&p["source"]["package"]), of(&p["target"]))
+                })
+                .collect();
+            assert_eq!(run.len(), count("build"), "a shared one once");
             assert!(
-                before < SCOPE_RUN_BUILDS,
-                "{queued} builds, {before} before the last source"
+                run.len() < SCOPE_RUN_BUILDS + widest,
+                "{} builds in a run",
+                run.len()
             );
-            assert!(run.len() <= 10);
-            alone |= run.len() == 1 && queued >= SCOPE_RUN_BUILDS;
-            inside |= run.len() > 1 && at >= sources.len() - 9 && !pass.complete;
+            most = most.max(run.len());
+            planned.extend(run.iter().cloned());
+            if pass.complete {
+                break;
+            }
+            let end = place(&pass);
+            assert!(end > at, "a run goes on: {at:?} to {end:?}");
+            assert!(
+                end.0 - at.0 == 10 || run.len() >= SCOPE_RUN_BUILDS,
+                "{at:?} to {end:?} with {} builds only",
+                run.len()
+            );
+            assert!(end.0 - at.0 <= 10);
+            inside |= end.1.is_some();
             at = end;
         }
-        assert_eq!(at, sources.len());
-        assert!(alone, "the source over the bound was a run of its own");
-        assert!(inside, "a run stopped inside the last, short page");
+        assert!(most >= SCOPE_RUN_BUILDS, "the bound was met");
+        assert!(inside, "a run stopped inside a source");
+        assert_eq!(planned.len(), 40 * 8, "every source on every target");
         drop(state);
         reg.stop().await;
     }
@@ -1538,6 +1658,84 @@ async fn a_page_with_nothing_to_build_is_one_run() {
             assert_eq!(pass.complete, after.is_none());
         }
         drop(state);
+        reg.stop().await;
+    }
+}
+
+/// Review of PR 43, s3: what a retry of a dead backlog build brings back
+/// stays in the backlog. The build it blocked is planned again in its own
+/// band, so neither it nor what it waits for leaves the daily budget. A
+/// publication that needs one of them still raises it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retried_backlog_build_stays_in_the_backlog() {
+    for b in backends() {
+        let none = "\n[build]\ntimeout = \"20m\"\n";
+        let on_text = matrix("retry_after = \"1h\"", &[(X86, "")]);
+        let t0 = parse_utc_date("2030-03-01").unwrap() + 10 * 3_600_000;
+        let (reg, clock, text) = sched::start_config(b, none, Some(t0)).await;
+        hosted(&reg, "internal-r").await;
+        publish(&reg, "internal-r", "deep", "1.0", "").await;
+        publish(&reg, "internal-r", "mid", "1.0", "Imports: deep\n").await;
+        publish(&reg, "internal-r", "top", "1.0", "Imports: mid\n").await;
+        let reg = reg
+            .restart_clocked(&text.replace(none, &on_text), clock.clone())
+            .await;
+        pass_done(&reg, 1, 1).await;
+        let of = async |p: &str| {
+            let j = on(&reg.jobs("build").await, X86, p)[0].clone();
+            (
+                state(std::slice::from_ref(&j), X86, p).to_owned(),
+                j["priority"].clone(),
+            )
+        };
+        let backlog = |s: &str| (s.to_owned(), json!(priority::BUILD_BACKLOG));
+        for p in ["deep", "mid", "top"] {
+            assert_eq!(of(p).await, backlog("queued"), "{p}");
+        }
+        // deep's runner dies for good; the others are blocked by it.
+        let token = token(&reg, "by-hand").await;
+        let client = HttpLeaseClient::new(&reg.base, &token);
+        for _ in 0..3 {
+            let deep = lease(&client, X86).await;
+            assert_eq!(deep.payload["source"]["package"], "deep");
+            let error = registry_worker_kit::JobError {
+                code: "runner.infrastructure".into(),
+                message: "fixture".into(),
+            };
+            let result = JobResult {
+                fencing: deep.fencing,
+                idempotency_key: deep.idempotency_key.clone(),
+                outcome: JobOutcome::Failed,
+                result: None,
+                error: Some(error),
+            };
+            client.result(&deep.id, result).await.unwrap();
+        }
+        wait_builds(&reg, 30, |j| {
+            ["deep", "mid", "top"]
+                .iter()
+                .all(|p| state(j, X86, p) == "dead")
+        })
+        .await;
+        // Due: deep is queued again, and what it blocked is planned again.
+        clock.set(registry_types::time::Clock::now(&*clock) + 3_700_000);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while of("top").await.0 != "queued" {
+            assert!(std::time::Instant::now() < end, "{:?}", of("top").await);
+            let _ = registry_server::scheduler::housekeeping(&reg.state(), true).await;
+            quiet(&reg).await;
+        }
+        for p in ["deep", "mid", "top"] {
+            assert_eq!(of(p).await, backlog("queued"), "{p}: raised by nobody");
+        }
+        // Somebody needs mid now.
+        publish(&reg, "internal-r", "fresh", "1.0", "Imports: mid\n").await;
+        wait_builds(&reg, 30, |j| on(j, X86, "fresh").len() == 1).await;
+        quiet(&reg).await;
+        for p in ["deep", "mid"] {
+            assert_eq!(of(p).await.1, priority::BUILD, "{p}");
+        }
+        assert_eq!(of("top").await, backlog("queued"));
         reg.stop().await;
     }
 }

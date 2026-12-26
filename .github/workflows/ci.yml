@@ -327,6 +327,11 @@ jobs:
       # matrix-arm64).
       - name: R build matrix control plane (story 6.5) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test build_matrix --test build_matrix_podman --locked
+      # Story 6.5 crit 3 (E06 R5): the opt-in full sweep, and the scope
+      # pass's measuring harness on a store of a few packages (the
+      # measurement itself is load-build-scope.yml).
+      - name: R full sweep (story 6.5) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test build_sweep --test load_build_scope --locked
       # Story 6.7 (E06 R2, R3; owner decision F244): a rebuild takes a built
       # binary's file name over; dated views, holds, yanks, verdicts and a
       # feed entry on the bytes it replaced.

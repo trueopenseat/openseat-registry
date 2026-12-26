@@ -31,7 +31,7 @@ mod trust;
 mod upstream;
 mod views;
 
-use crate::model::{AppliedMigration, NewEvent, Opening, Outbox};
+use crate::model::{AppliedMigration, NewEvent, NewJob, Opening, Outbox};
 use crate::repo::{StoreError, StoreResult};
 use registry_types::Millis;
 use registry_types::id::{EventId, RowId};
@@ -910,10 +910,18 @@ pub(crate) async fn write_outbox(
             seqs.push(seq);
         }
     }
-    for job in &outbox.jobs {
+    // A plan of a large closure asks for hundreds of builds, and every
+    // write of the installation waits for this transaction: they are
+    // written in sets (story 6.5, F483).
+    let (builds, others): (Vec<&NewJob>, Vec<&NewJob>) =
+        outbox.jobs.iter().partition(|j| jobs::in_sets(j));
+    for job in others {
         jobs::enqueue(tx, job, now).await?;
     }
-    build::apply(tx, &outbox.builds, now).await?;
+    // Boxed: most outboxes write neither, and every writer's future would
+    // hold the state of both.
+    let new = Box::pin(jobs::enqueue_builds(tx, &builds, now)).await?;
+    Box::pin(build::apply(tx, &outbox.builds, &new, now)).await?;
     Ok(seqs)
 }
 
@@ -1033,7 +1041,7 @@ mod tests {
             }
         }
         let chosen = [
-            ("build.rs", 15),
+            ("build.rs", 16),
             ("imports.rs", 1),
             ("jobs.rs", 1),
             ("lifecycle.rs", 15),
@@ -1046,6 +1054,52 @@ mod tests {
             chosen.map(|(f, n)| (f.to_owned(), n)).into(),
             "a query with `current = 1` came or went: see this test's comment"
         );
+    }
+
+    /// Story 6.5: what a build plan asks for each file, the scheduler on
+    /// each tick, the scope pass for each page and a package render is served by an index
+    /// whatever the store holds.
+    /// Neither may read all decisions of a repository, or all jobs.
+    #[tokio::test]
+    async fn frequent_queries_have_their_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.db");
+        let target = StoreTarget::Sqlite { path, readers: 1 };
+        let s = SqlStore::open(&target, 1).await.unwrap();
+        for (sql, indexes) in [
+            (
+                lifecycle::current_file_sql(),
+                &["decisions_file_claim", "decisions_repo_state"][..],
+            ),
+            (
+                lifecycle::decisions_sql(true),
+                &["decisions_file_claim", "decisions_repo_state"][..],
+            ),
+            (jobs::expired_sql(), &["jobs_reap"][..]),
+            (jobs::LEASED_OF_KIND.to_owned(), &["jobs_reap"][..]),
+            // The primary key, from the last id on.
+            (
+                build::plannable_sql(&[crate::PlannedSources {
+                    repo_type: "cran".to_owned(),
+                    dir: String::new(),
+                    all_of_proxies: false,
+                }]),
+                &["decisions USING INDEX sqlite_autoindex_decisions_1 (id>?)"][..],
+            ),
+        ] {
+            let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {}",
+                (1..6).fold(sql, |q, n| q.replace(&format!("${n}"), "'1'"))
+            )))
+            .fetch_all(&s.readers)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.try_get::<String, _>("detail").unwrap())
+            .collect();
+            let used = |i: &str| plan.iter().any(|l| l.contains("SEARCH") && l.contains(i));
+            assert!(indexes.iter().all(|i| used(i)), "{plan:#?}");
+        }
     }
 
     /// Story 6.7: what the planner asks for each binary that a quarantine

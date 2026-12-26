@@ -157,6 +157,18 @@ impl InternalHandler for BuildScopeHandler {
     }
 }
 
+/// `build.full_sweep` (E06 story 6.5): a run of a proxy's opt-in sweep.
+struct BuildFullSweepHandler(registry_build::Builds<SqlStore>);
+
+impl InternalHandler for BuildFullSweepHandler {
+    fn handle<'a>(
+        &'a self,
+        job: &'a Job,
+    ) -> Pin<Box<dyn Future<Output = Result<Outbox>> + Send + 'a>> {
+        Box::pin(self.0.full_sweep(job))
+    }
+}
+
 /// `build.import` (E06 story 6.4): a proxy's binary import from the
 /// enabled upstream sources, through the full gate. A run can be long: it
 /// ends when the scheduler's work here stops, and the job runs again.
@@ -242,7 +254,7 @@ fn ms(d: Duration) -> i64 {
 
 /// Housekeeping that need not run every tick (staging sweep, dead-scan
 /// sweep, sign-in and jti sweeps) runs every this many ticks: once a minute at the default tick.
-const HOUSEKEEPING_EVERY: u64 = 6;
+pub const HOUSEKEEPING_EVERY: u64 = 6;
 
 const SHUTTING_DOWN: &str = "shutting down";
 
@@ -989,7 +1001,7 @@ enum Lane {
     /// Dead scans, due holds, exemptions, rescan runs, the false-quarantine
     /// rate, the packages left out of their indexes.
     Decisions,
-    /// Proxy syncs, build rankings and binary imports due.
+    /// Proxy syncs, build rankings, binary imports and full sweeps due.
     Queues,
     /// Expired sign-ins, `jti`s and tokens.
     Expired,
@@ -1061,6 +1073,7 @@ impl Lane {
                 pass.held(state).await?;
                 queue_build_imports(state).await;
                 pass.held(state).await?;
+                queue_full_sweeps(state).await;
                 queue_link_scans(state).await;
             }
             Lane::Expired => {
@@ -1271,6 +1284,18 @@ pub async fn apply_build_scope(state: &AppState) {
             tracing::warn!(code = %e.code, error = %e.message, "applying the configured build scope failed")
         }
     }
+    match state.builds.cancel_sweep(Some(fence)).await {
+        Ok(0) => {}
+        Ok(cancelled) => tracing::info!(
+            cancelled,
+            event = "build.cancelled",
+            "queued builds only the full sweep wanted were cancelled: it is not in build.policy now"
+        ),
+        Err(e) if fenced(&e) => {}
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "cancelling the full sweep's builds failed")
+        }
+    }
 }
 
 /// E06 story 6.3 crit 3: builds dead for infrastructure whose backoff is
@@ -1393,6 +1418,27 @@ async fn queue_build_ranks(state: &AppState) {
     match registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now()).await {
         Ok(_) => state.jobs.notify_enqueued(),
         Err(e) => tracing::warn!(error = %e, "queueing build rankings failed"),
+    }
+}
+
+/// Sets the full sweep of each active CRAN proxy going, or going on, when
+/// `sweep` is in the build policy (E06 story 6.5) and its queue has room.
+/// The walk itself is a job, in short runs; this reads one count and one
+/// row a proxy.
+async fn queue_full_sweeps(state: &AppState) {
+    match state.builds.sweeps_due().await {
+        Ok(ob) if ob.jobs.is_empty() => {}
+        Ok(ob) => {
+            match registry_store::LifecycleRepo::write_outbox(&state.store, ob, state.clock.now())
+                .await
+            {
+                Ok(_) => state.jobs.notify_enqueued(),
+                Err(e) => tracing::warn!(error = %e, "queueing the full sweep failed"),
+            }
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code, error = %e.message, "looking for due full sweeps failed")
+        }
     }
 }
 
@@ -1839,6 +1885,8 @@ fn start_workers(
     let build_examine: Arc<dyn InternalHandler> =
         Arc::new(BuildExamineHandler(state.builds.clone()));
     let build_scope: Arc<dyn InternalHandler> = Arc::new(BuildScopeHandler(state.builds.clone()));
+    let build_full_sweep: Arc<dyn InternalHandler> =
+        Arc::new(BuildFullSweepHandler(state.builds.clone()));
     let link_scan: Arc<dyn InternalHandler> = Arc::new(LinkScanHandler(state.repos.clone()));
     let build_import: Arc<dyn InternalHandler> =
         Arc::new(BuildImportHandler(state.builds.clone(), rx.clone()));
@@ -1859,6 +1907,7 @@ fn start_workers(
         (kind::BUILD_IMPORT, "build-import", build_import),
         (kind::LINKS_SCAN, "link-scan", link_scan),
         (kind::BUILD_SCOPE, "build-scope", build_scope),
+        (kind::BUILD_FULL_SWEEP, "build-full-sweep", build_full_sweep),
     ] {
         // E09 story 4: a backfill reads whole archives and nobody waits
         // for it: one at a time.
