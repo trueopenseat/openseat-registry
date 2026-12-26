@@ -14,6 +14,7 @@
 use crate::{name, render, version};
 use base64::Engine as _;
 use registry_repo::types::{MemberFileView, NewVersion, PackageWrite, TypeError};
+use registry_repo::weight;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -51,6 +52,63 @@ pub fn check_tag(tag: &str) -> Result<(), TypeError> {
     Ok(())
 }
 
+fn too_heavy() -> TypeError {
+    invalid("the document holds too many values for its size (`[limits] max_parsed_doc`)")
+}
+
+/// The document but for its attachments, each member weighed with those
+/// before it before it is parsed; and the attachments as they are written.
+#[derive(Default)]
+struct Document<'a> {
+    fields: Map<String, Value>,
+    attachments: Option<&'a RawValue>,
+    too_heavy: bool,
+    unread: bool,
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for Document<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Members;
+        impl<'de> serde::de::Visitor<'de> for Members {
+            type Value = Document<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Document<'de>, A::Error> {
+                let mut out = Document::default();
+                let mut sum = weight::Sum::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let raw: &'de RawValue = map.next_value()?;
+                    let text = raw.get();
+                    if key == "_attachments" {
+                        // A tarball's text is no reason for more values.
+                        let values = weight::json(text.as_bytes()) - text.len() as u64;
+                        out.too_heavy |= !weight::fits(values, 0, 0);
+                        out.attachments = Some(raw);
+                        continue;
+                    }
+                    out.too_heavy |= !sum.member(&key, text.as_bytes());
+                    if out.too_heavy {
+                        continue;
+                    }
+                    match serde_json::from_str(text) {
+                        Ok(v) => drop(out.fields.insert(key, v)),
+                        // Nested too deep.
+                        Err(_) => out.unread = true,
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_map(Members)
+    }
+}
+
 /// An attachment of the document, read without copying its base64 text
 /// (code review 8.2 F94: a tarball near `limits.max_upload` is held
 /// once as the body and once decoded, never also as a parsed string).
@@ -74,11 +132,10 @@ fn attachment_bytes(a: &Attachment<'_>, what: &str) -> Result<Vec<u8>, TypeError
         .decode(data.as_bytes())
         .map_err(|_| invalid(format!("the attachment `{what}` is not base64")))?;
     drop(data);
-    let length = match a.get("length") {
-        Some(raw) => serde_json::from_str::<Value>(raw.get()).unwrap_or(Value::Null),
-        None => Value::Null,
-    };
-    if !length.is_null() && length.as_u64() != Some(bytes.len() as u64) {
+    let length = a.get("length").map(|raw| raw.get());
+    if let Some(length) = length.filter(|n| *n != "null")
+        && serde_json::from_str::<u64>(length).ok() != Some(bytes.len() as u64)
+    {
         return Err(invalid(format!(
             "the attachment `{what}` is not of its declared length"
         )));
@@ -89,12 +146,14 @@ fn attachment_bytes(a: &Attachment<'_>, what: &str) -> Result<Vec<u8>, TypeError
 /// A Sigstore bundle attachment: an object, or JSON text of one.
 fn attachment_bundle(a: &Attachment<'_>, what: &str) -> Result<Value, TypeError> {
     let not = || invalid(format!("the attachment `{what}` is not a Sigstore bundle"));
-    let data: Value = a
-        .get("data")
-        .and_then(|raw| serde_json::from_str(raw.get()).ok())
-        .ok_or_else(not)?;
+    let raw = a.get("data").ok_or_else(not)?;
+    if !weight::json_fits(raw.get().as_bytes()) {
+        return Err(too_heavy());
+    }
+    let data: Value = serde_json::from_str(raw.get()).map_err(|_| not())?;
     match data {
         Value::Object(_) => Ok(data),
+        Value::String(s) if !weight::json_fits(s.as_bytes()) => Err(too_heavy()),
         Value::String(s) => serde_json::from_str::<Value>(&s)
             .ok()
             .filter(Value::is_object)
@@ -110,25 +169,21 @@ pub fn package_write(
     body: &[u8],
     current: &[MemberFileView],
 ) -> Result<PackageWrite, TypeError> {
-    let top: BTreeMap<String, &RawValue> = match serde_json::from_slice(body) {
+    let document: Document<'_> = match serde_json::from_slice(body) {
         Ok(t) => t,
         Err(_) if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok() => {
             return Err(invalid("the document is not a JSON object"));
         }
         Err(_) => return Err(invalid("the document is not JSON")),
     };
-    let mut doc = Map::new();
-    let mut raw_attachments = None;
-    for (k, raw) in top {
-        if k == "_attachments" {
-            raw_attachments = Some(raw);
-        } else {
-            let v: Value =
-                serde_json::from_str(raw.get()).map_err(|_| invalid("the document is not JSON"))?;
-            doc.insert(k, v);
-        }
+    if document.too_heavy {
+        return Err(too_heavy());
     }
-    let doc = &doc;
+    if document.unread {
+        return Err(invalid("the document is not JSON"));
+    }
+    let raw_attachments = document.attachments;
+    let doc = &document.fields;
     for k in ["name", "_id"] {
         if let Some(n) = doc.get(k)
             && n.as_str() != Some(package)

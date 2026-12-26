@@ -1158,6 +1158,9 @@ jobs:
           curl -fsS http://127.0.0.1:28470/readyz
           pid="$(docker inspect -f '{{.State.Pid}}' reg)"
           test "$(awk '/^Uid:/ {print $2}' /proc/$pid/status)" = 65532
+          # The image has no /tmp: a Julia registry is made all the same.
+          token="$(docker cp reg:/var/lib/openseat-registry/bootstrap-admin.token - | tar -xO)"
+          scripts/smoke-julia.sh http://127.0.0.1:28470 "$token" || { docker logs reg; exit 1; }
           docker rm -f reg
       - uses: actions/upload-artifact@v4
         with:

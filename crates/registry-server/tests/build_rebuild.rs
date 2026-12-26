@@ -1220,6 +1220,7 @@ fn builds_by(reg: &Reg, lc: Lifecycle<SqlStore>, clock: SharedClock) -> Builds<S
         1 << 24,
         4,
         reg.base.clone(),
+        &reg.blob_dir().with_file_name("tmp"),
     );
     let cfg = st.builds.config().clone();
     Builds::new(st.store.clone(), repos, cfg, clock)

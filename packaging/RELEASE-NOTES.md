@@ -25,6 +25,12 @@
   messages and dist-tags count too. See README.md, "Limits: package
   documents".
 
+- **`limits.max_parsed_doc` (new, default 64 MiB) bounds what a document
+  from outside takes in memory.** An npm packument or publish document, a
+  Python simple page, a listing of CRAN's archive, an SBOM or an R index
+  that holds far more than its size suggests is refused before it is parsed, and so is a tarball
+  with a sparse member or a name of more than 256 KiB. See README.md,
+  "Limits: package documents".
 - **`npm audit` reports versions without an OSV verdict.** The bulk
   advisory API answers every audited version the registry has no OSV
   verdict for (not scanned, scanned only by another adapter, an unfetched
@@ -45,6 +51,10 @@
   `404` for every version of a proxy that a new node synced first, and for
   versions listed since, until it is upgraded; Pkg then fails that install.
   Versions fetched before are not affected.
+- **Every node needs a data directory it can write,** also with Postgres
+  and S3. Renders keep temporary files in its `tmp`. A start with a data
+  directory that cannot be written is refused and names it. The system's
+  `/tmp` is not used for this; the OCI image has none.
 - **The fleet floor: some features wait until older replicas are gone.**
   `openseat-registry fleet status` shows the replicas and what waits. SQLite
   and stores created by this version need no step. A Postgres store created
@@ -261,8 +271,10 @@
   repository, of any organisation, started and that fails: it is not built
   again for yours, whose binary stays held although your version might have
   worked. No event names your binary then; the coverage report does (below).
-  Clearing the quarantine, a new version of the package or another
-  image digest ends it.
+  What ends it: the quarantine cleared, a new version of the package or of a
+  `LinkingTo` dependency, another image digest, another of the binary's
+  dependencies quarantined (each asks for another build), or a changed list of
+  system requirements (the failed build is tried again).
   A client that keeps an index it fetched before, or a lockfile that pins the
   checksum of a binary, sees a checksum mismatch after a replacement: it
   fetches the index again, or uses a dated URL, whose binaries do not change.
@@ -437,8 +449,12 @@
   fresh depot's first `/registries` read fails. Limit the egress of
   machines that run Pkg to the registry host, and include `artifact-*` in
   any Julia allowlist. See README.md, "Julia proxies".
-- **Julia: a General proxy's first sync is measured at fixture scale
-  only.** Sync a new General proxy before clients use it.
+- **Julia: a General proxy's first read can wait past its hold (30 s).**
+  On a registry generated at General's size (GitHub's `ubuntu-24.04` runner,
+  release build, one run each, December 2026) the first sync took 28.8 s on
+  SQLite, 29.3 to 31.4 s on Postgres and 48.9 s on Postgres with S3, and the
+  first answer through a virtual 55 to 92 s. Sync a new General proxy, and
+  read a virtual over it once, before clients use them.
 - **Julia: shadowing in a virtual is a listing rule.** The virtual's
   registry leaves out a public package that stands in for a private one,
   but its bytes stay reachable by path to a client that has its tree hash.

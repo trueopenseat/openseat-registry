@@ -9,6 +9,7 @@ use crate::render::UPSTREAM_TAGS;
 use crate::{name, version};
 use base64::Engine as _;
 use registry_repo::types::{FetchCheck, FetchRefusal, TypeError, UpstreamCodec, UpstreamEntry};
+use registry_repo::weight;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -36,11 +37,17 @@ struct Packument<'a> {
     name: Option<String>,
     #[serde(default, borrow)]
     versions: BTreeMap<String, &'a serde_json::value::RawValue>,
-    #[serde(default, rename = "dist-tags")]
-    dist_tags: BTreeMap<String, Value>,
+    #[serde(default, borrow, rename = "dist-tags")]
+    dist_tags: BTreeMap<String, &'a serde_json::value::RawValue>,
     /// The full document's publish times (absent from the abbreviated).
-    #[serde(default)]
-    time: BTreeMap<String, Value>,
+    #[serde(default, borrow)]
+    time: BTreeMap<String, &'a serde_json::value::RawValue>,
+}
+
+/// The text of a JSON string; `None` for any other value, which is not
+/// read further.
+fn text(raw: &serde_json::value::RawValue) -> Option<String> {
+    serde_json::from_str(raw.get()).ok()
 }
 
 /// An ISO 8601 UTC time (`2026-12-01T10:00:00.000Z`), in ms.
@@ -151,6 +158,12 @@ impl UpstreamCodec for NpmCodec {
     }
 
     fn parse_package(&self, package: &str, body: &[u8]) -> Result<Vec<UpstreamEntry>, TypeError> {
+        if !weight::json_fits(body) {
+            return Err(TypeError::new(
+                "npm.bad_packument",
+                "the upstream packument holds too many values for its size (`[limits] max_parsed_doc`)",
+            ));
+        }
         let doc: Packument<'_> = serde_json::from_slice(body).map_err(|e| {
             TypeError::new(
                 "npm.bad_packument",
@@ -165,8 +178,8 @@ impl UpstreamCodec for NpmCodec {
         }
         let mut tags: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (tag, v) in &doc.dist_tags {
-            if let Some(v) = v.as_str() {
-                tags.entry(v.to_owned()).or_default().push(tag.clone());
+            if let Some(v) = text(v) {
+                tags.entry(v).or_default().push(tag.clone());
             }
         }
         let mut out = Vec::new();
@@ -177,8 +190,8 @@ impl UpstreamCodec for NpmCodec {
             let time = doc
                 .time
                 .get(&v)
-                .and_then(Value::as_str)
-                .and_then(parse_time);
+                .and_then(|t| text(t))
+                .and_then(|t| parse_time(&t));
             let t = tags.get(&v).map(Vec::as_slice).unwrap_or(&[]);
             if let Some(e) = Self::entry(package, &v, m, t, time) {
                 out.push(e);

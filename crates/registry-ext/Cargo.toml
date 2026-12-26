@@ -14,6 +14,7 @@ publish.workspace = true
 test-fixtures = []
 
 [dependencies]
+openseat-archive.workspace = true
 openseat-starlark-host.workspace = true
 registry-repo.workspace = true
 registry-types.workspace = true

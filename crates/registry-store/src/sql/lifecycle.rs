@@ -1,9 +1,9 @@
 //! Blobs, artifacts, decisions, verdicts and membership.
 
 use super::{
-    ARTIFACT_COLS, DECISION_COLS, MEMBER_FILE_COLS, MEMBERSHIP_COLS, SqlStore, VERDICT_COLS,
-    artifact_from, artifact_prefixed, blob_from, decision_from, get, map_error, member_file_from,
-    membership_from, verdict_from, write_outbox,
+    ARTIFACT_COLS, Backend, DECISION_COLS, MEMBER_FILE_COLS, MEMBERSHIP_COLS, SqlStore,
+    VERDICT_COLS, artifact_from, artifact_prefixed, blob_from, decision_from, get, map_error,
+    member_file_from, membership_from, verdict_from, write_outbox,
 };
 use crate::model::*;
 use crate::repo::{LifecycleRepo, StoreError, StoreResult};
@@ -415,6 +415,53 @@ async fn insert_decision(
     Ok(())
 }
 
+/// Of a digest's decisions that count, all: current, or superseded and still
+/// served by dated views.
+const SERVED: &str = "";
+
+/// Those that wait for a verdict.
+const SCANNING: &str = "AND d.current = 1 AND d.state = 'scanning'";
+
+/// The decisions of the digest `$1` that count, in every repository, each
+/// with its artifact, and of those the ones `which` adds a condition for:
+/// from the digest's artifacts by `decisions_artifact`. That index's own
+/// condition is spelled out: SQLite does not see that a narrower one on
+/// `current` implies it.
+///
+/// The order is not the planner's to choose. SQLite would begin with every
+/// decision that waits, and keeps the order of a `CROSS JOIN`. Postgres,
+/// without statistics, takes thousands of artifacts to have the digest and
+/// would read all decisions once instead; it joins nothing into a subquery
+/// with an `OFFSET`.
+fn of_digest_sql(backend: Backend, which: &str) -> String {
+    let of = "d.artifact_id = a.id AND d.current IN (1, 2)";
+    let decisions = match backend {
+        Backend::Sqlite => format!("decisions d WHERE {of} AND"),
+        Backend::Postgres => {
+            format!("LATERAL (SELECT * FROM decisions d WHERE {of} OFFSET 0) d WHERE")
+        }
+    };
+    format!(
+        "SELECT d.id, d.created_at, d.updated_at, d.revision, d.repo_id, d.artifact_id,
+            d.policy_revision, d.current, d.state, d.reason, d.flagged, d.package, d.version,
+            d.filename, d.not_before, d.publish_basis, d.published_required,
+            d.derived_from_decision_id, d.superseded_by_decision_id,
+            a.id AS a_id, a.created_at AS a_created_at, a.digest AS a_digest,
+            a.repo_type AS a_repo_type, a.package AS a_package, a.version AS a_version,
+            a.filename AS a_filename, a.media_type AS a_media_type, a.size AS a_size,
+            a.purl AS a_purl, a.facts AS a_facts, a.script_digest AS a_script_digest
+         FROM artifacts a CROSS JOIN {decisions} a.digest = $1 {which}
+         ORDER BY d.id"
+    )
+}
+
+/// The statements on the decisions of a digest, for a test of their plans
+/// and rows: those served, and those that wait for a scan.
+#[doc(hidden)]
+pub fn digest_statements(backend: Backend) -> [String; 2] {
+    [SERVED, SCANNING].map(|which| of_digest_sql(backend, which))
+}
+
 impl LifecycleRepo for SqlStore {
     async fn stage(
         &self,
@@ -783,46 +830,22 @@ impl LifecycleRepo for SqlStore {
     }
 
     async fn scanning_for_digest(&self, digest: Digest) -> StoreResult<Vec<(Decision, Artifact)>> {
-        let rows = sqlx::query(
-            "SELECT d.id, d.created_at, d.updated_at, d.revision, d.repo_id, d.artifact_id,
-                d.policy_revision, d.current, d.state, d.reason, d.flagged, d.package, d.version,
-                d.filename, d.not_before, d.publish_basis, d.published_required,
-                d.derived_from_decision_id, d.superseded_by_decision_id,
-                a.id AS a_id, a.created_at AS a_created_at, a.digest AS a_digest,
-                a.repo_type AS a_repo_type, a.package AS a_package, a.version AS a_version,
-                a.filename AS a_filename, a.media_type AS a_media_type, a.size AS a_size,
-                a.purl AS a_purl, a.facts AS a_facts, a.script_digest AS a_script_digest
-             FROM decisions d JOIN artifacts a ON a.id = d.artifact_id
-             WHERE a.digest = $1 AND d.current = 1 AND d.state = 'scanning'
-             ORDER BY d.id",
-        )
-        .bind(digest.to_string())
-        .fetch_all(&self.readers)
-        .await
-        .map_err(map_error)?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(of_digest_sql(self.backend, SCANNING)))
+            .bind(digest.to_string())
+            .fetch_all(&self.readers)
+            .await
+            .map_err(map_error)?;
         rows.iter()
             .map(|r| Ok((decision_from(r)?, artifact_prefixed(r, "a_")?)))
             .collect()
     }
 
     async fn current_for_digest(&self, digest: Digest) -> StoreResult<Vec<(Decision, Artifact)>> {
-        let rows = sqlx::query(
-            "SELECT d.id, d.created_at, d.updated_at, d.revision, d.repo_id, d.artifact_id,
-                d.policy_revision, d.current, d.state, d.reason, d.flagged, d.package, d.version,
-                d.filename, d.not_before, d.publish_basis, d.published_required,
-                d.derived_from_decision_id, d.superseded_by_decision_id,
-                a.id AS a_id, a.created_at AS a_created_at, a.digest AS a_digest,
-                a.repo_type AS a_repo_type, a.package AS a_package, a.version AS a_version,
-                a.filename AS a_filename, a.media_type AS a_media_type, a.size AS a_size,
-                a.purl AS a_purl, a.facts AS a_facts, a.script_digest AS a_script_digest
-             FROM decisions d JOIN artifacts a ON a.id = d.artifact_id
-             WHERE a.digest = $1 AND d.current IN (1, 2)
-             ORDER BY d.id",
-        )
-        .bind(digest.to_string())
-        .fetch_all(&self.readers)
-        .await
-        .map_err(map_error)?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(of_digest_sql(self.backend, SERVED)))
+            .bind(digest.to_string())
+            .fetch_all(&self.readers)
+            .await
+            .map_err(map_error)?;
         rows.iter()
             .map(|r| Ok((decision_from(r)?, artifact_prefixed(r, "a_")?)))
             .collect()
