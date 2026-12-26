@@ -21,6 +21,7 @@
 use crate::bounds;
 use crate::tree::{ArtifactFile, ArtifactFiles, Kept, MAX_ARTIFACT_FILES};
 use registry_repo::types::GapKind;
+use registry_types::text::one_line;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -130,8 +131,10 @@ pub fn read(files: &ArtifactFiles) -> Option<Artifacts> {
     // The directories whose `JuliaArtifacts.toml`, spelled so, was read: it
     // alone counts there, wherever Julia runs.
     let mut settled = BTreeSet::new();
-    let (first, second): (Vec<_>, Vec<_>) = files.files.iter().partition(|f| f.julia);
-    for f in first.into_iter().chain(second) {
+    // The root's first: what is left of the bounds is for the others.
+    let mut in_order: Vec<_> = files.files.iter().collect();
+    in_order.sort_by_key(|f| (!f.split().0.is_empty(), !f.julia));
+    for f in in_order {
         let (dir, name) = f.split();
         if !f.julia && settled.contains(dir) {
             continue;
@@ -142,7 +145,7 @@ pub fn read(files: &ArtifactFiles) -> Option<Artifacts> {
             }
             Ok(()) => {}
             Err(e) => {
-                let e = format!("`{}` was not read: {e}", cut(&f.path));
+                let e = format!("`{}` was not read: {e}", one_line(&f.path, MAX_TEXT));
                 if dir.is_empty() {
                     refused.get_or_insert_with(|| e.clone());
                 }
@@ -471,6 +474,71 @@ os = "macos"
         .unwrap();
         assert_eq!(hashes(&a), [B]);
         assert_eq!((a.gap, a.invalid), (None, 5));
+    }
+
+    /// Another spelling of a file's name, before it or after it, hides
+    /// nothing: which one Julia opens depends on the file system.
+    #[test]
+    fn another_spelling_hides_no_artifact() {
+        use crate::fixture::{file, tgz};
+        let toml = |h: &str| format!("[a]\ngit-tree-sha1 = \"{h}\"\n");
+        for (name, decoy) in [
+            ("Artifacts.toml", "Artifact\u{17f}.toml"),
+            ("Artifacts.toml", "Artifacts\u{200c}.toml"),
+            ("JuliaArtifacts.toml", "JuliaArtifact\u{17f}.toml"),
+            ("Artifacts.toml", "JuliaArtifact\u{17f}.toml"),
+        ] {
+            for dir in ["", "src/"] {
+                for (decoys, want) in [(toml(A), vec![A, B]), (String::new(), vec![B])] {
+                    let real = file(&format!("{dir}{name}"), &toml(B));
+                    let other = file(&format!("{dir}{decoy}"), &decoys);
+                    for members in [[real.clone(), other.clone()], [other, real]] {
+                        let w = crate::tree::walk(tgz(&members).as_slice()).unwrap();
+                        let a = super::read(&w.artifacts).unwrap();
+                        let mut got = hashes(&a);
+                        got.sort_unstable();
+                        let mut want = want.clone();
+                        want.sort_unstable();
+                        assert_eq!(got, want, "{dir}{name} beside {decoy:?}");
+                        assert_eq!(a.gap, None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A large file below the root, though it comes first, leaves the
+    /// root's its room; and a path is shown as one plain line.
+    #[test]
+    fn the_roots_file_is_read_before_the_others() {
+        use crate::fixture::{file, tgz};
+        let root = format!("[a]\ngit-tree-sha1 = \"{A}\"\n#{}", "x".repeat(200_000));
+        let large = format!("#{}", "x".repeat(900_000));
+        let members = [
+            file("a\u{1b}[31m\nb/Artifacts.toml", &large),
+            file("Artifacts.toml", &root),
+        ];
+        let w = crate::tree::walk(tgz(&members).as_slice()).unwrap();
+        let a = super::read(&w.artifacts).unwrap();
+        assert_eq!((hashes(&a), a.refused.clone()), (vec![A], None));
+        let why = unreadable(&a);
+        assert!(
+            why.starts_with("`a [31m b/Artifacts.toml` was not read"),
+            "{why:?}"
+        );
+        // The bound on values too.
+        let many = format!("x = [{}]\n", "1,".repeat(100_000));
+        let members = [
+            file("a/Artifacts.toml", &many),
+            file(
+                "Artifacts.toml",
+                &format!("[a]\ngit-tree-sha1 = \"{A}\"\n{many}"),
+            ),
+        ];
+        let w = crate::tree::walk(tgz(&members).as_slice()).unwrap();
+        let a = super::read(&w.artifacts).unwrap();
+        assert_eq!((hashes(&a), a.refused.clone()), (vec![A], None));
+        assert!(unreadable(&a).contains("`a/Artifacts.toml`"));
     }
 
     /// What cannot be read is said so, whatever the file holds within its

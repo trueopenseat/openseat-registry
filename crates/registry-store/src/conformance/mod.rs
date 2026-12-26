@@ -127,6 +127,7 @@ where
     build::release_sources_are_planned_and_found(&open().await).await;
     imports::import_sources_and_binary_imports(&open().await).await;
     supersede::a_rebuild_takes_the_name_over(&open().await).await;
+    supersede::a_superseded_file_is_read_for_what_it_names(&open().await).await;
     supersede::a_lost_race_writes_nothing(&open().await).await;
     supersede::an_unpublished_source_gets_no_rebuild(&open().await).await;
     supersede::only_built_binaries_are_superseded(&open().await).await;

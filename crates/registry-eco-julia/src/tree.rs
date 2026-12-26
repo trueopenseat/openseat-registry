@@ -103,7 +103,7 @@ impl ArtifactFile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kept {
     Text(Vec<u8>),
-    /// Of this size, more than was left of [`MAX_ARTIFACTS`]: not kept.
+    /// Of this size, more than there was of [`MAX_ARTIFACTS`]: not kept.
     TooLarge(u64),
     Link,
 }
@@ -135,11 +135,11 @@ fn loosely(name: &str) -> String {
 const MAX_NAME: usize = 128;
 
 impl ArtifactFiles {
-    /// Whether `path` is an artifact file to keep, and which. A second
-    /// spelling in one directory is not: the tarball is refused for it
-    /// ([`case_twins`]).
+    /// Whether `path` is an artifact file to keep, and which. Every spelling
+    /// in one directory is: which of them Julia opens depends on the file
+    /// system it runs on, so what each names counts.
     fn wants(&mut self, path: &str) -> Option<bool> {
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
         if name.len() > MAX_NAME {
             return None;
         }
@@ -152,17 +152,38 @@ impl ArtifactFiles {
             self.more = true;
             return None;
         }
-        let twin = |f: &ArtifactFile| f.julia == julia && f.split().0 == dir;
-        (!self.files.iter().any(twin)).then_some(julia)
+        Some(julia)
     }
 
-    /// What is left of [`MAX_ARTIFACTS`].
-    fn room(&self) -> u64 {
+    /// The bytes kept of the files `which` says.
+    fn kept(&self, which: impl Fn(&ArtifactFile) -> bool) -> u64 {
         let of = |f: &ArtifactFile| match &f.kept {
             Kept::Text(t) => t.len() as u64,
             _ => 0,
         };
-        MAX_ARTIFACTS - self.files.iter().map(of).sum::<u64>()
+        self.files.iter().filter(|f| which(f)).map(of).sum()
+    }
+
+    /// What is left of [`MAX_ARTIFACTS`] for the file at `path`. The
+    /// root's, which Pkg reads, do not wait for what others took.
+    fn room(&self, path: &str) -> u64 {
+        let root = !path.contains('/');
+        MAX_ARTIFACTS - self.kept(|f| !root || f.split().0.is_empty())
+    }
+
+    /// Lets go of files below the root until all fit.
+    fn fit(&mut self) {
+        while self.kept(|_| true) > MAX_ARTIFACTS {
+            let below = |f: &&mut ArtifactFile| {
+                !f.split().0.is_empty() && matches!(&f.kept, Kept::Text(t) if !t.is_empty())
+            };
+            let Some(f) = self.files.iter_mut().rev().find(below) else {
+                return;
+            };
+            if let Kept::Text(t) = &f.kept {
+                f.kept = Kept::TooLarge(t.len() as u64);
+            }
+        }
     }
 
     fn keep(&mut self, path: &str, julia: bool, kept: Kept) {
@@ -171,6 +192,7 @@ impl ArtifactFiles {
             julia,
             kept,
         });
+        self.fit();
     }
 
     /// Notes a file or a link at `path` that Pkg could take for the
@@ -464,7 +486,7 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                 let names_artifacts = artifacts.wants(&p);
                 let keep = match (wanted, names_artifacts) {
                     (true, _) => MAX_PROJECT,
-                    (_, Some(_)) => artifacts.room(),
+                    (_, Some(_)) => artifacts.room(&p),
                     _ => 0,
                 };
                 let (id, kept) = blob_of(e, size, keep)?;
