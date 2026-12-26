@@ -1,16 +1,163 @@
 //! `index_docs`, `events`, `leases`, `bootstrap_admin` and facts about the
 //! store.
 
+use super::bulk::{self, Cell, Kind, Rows};
+use super::upstream::{NAMED, named};
 use super::{
     Backend, EVENT_COLS, INDEX_DOC_COLS, SqlStore, applied_migrations_on, bootstrap_from,
     event_from, get, index_doc_from, map_error,
 };
 use crate::model::{
-    AppliedMigration, Blob, BootstrapAdmin, ColumnInfo, Event, IndexDoc, Lease, Render, ViewDoc,
+    AppliedMigration, Blob, BootstrapAdmin, ColumnInfo, Event, IndexDoc, Lease, PackageStates,
+    Render, ViewDoc,
 };
 use crate::repo::{BootstrapRepo, EventRepo, IndexDocRepo, LeaseRepo, StoreMeta, StoreResult};
 use registry_types::Millis;
 use registry_types::id::{RepoId, RowId};
+use sqlx::{Any, Transaction};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The columns of an index document's insert, and their types.
+const INDEX_DOC_KINDS: [(&str, Kind); 9] = [
+    ("id", Kind::Text),
+    ("repo_id", Kind::Text),
+    ("doc_key", Kind::Text),
+    ("variant", Kind::Text),
+    ("digest", Kind::Text),
+    ("media_type", Kind::Text),
+    ("rendered_seq", Kind::Int),
+    ("script_digest", Kind::Text),
+    ("updated_at", Kind::Int),
+];
+
+impl SqlStore {
+    /// The rows of [`IndexDocRepo::put_index_docs`].
+    async fn insert_docs(
+        &self,
+        tx: &mut Transaction<'static, Any>,
+        docs: &[(IndexDoc, Blob)],
+    ) -> StoreResult<()> {
+        // Every such transaction locks rows in one order, so that two of
+        // them cannot deadlock. Of two with one key the last stays, as when
+        // each is written in turn.
+        let blobs: BTreeMap<String, &Blob> = docs
+            .iter()
+            .map(|(_, b)| (b.digest.to_string(), b))
+            .collect();
+        let docs: BTreeMap<_, &IndexDoc> = docs
+            .iter()
+            .map(|(d, _)| ((d.repo_id, &d.doc_key, &d.variant), d))
+            .collect();
+        let blobs = blobs
+            .into_iter()
+            .map(|(digest, b)| {
+                vec![
+                    Cell::text(digest),
+                    Cell::int(b.size),
+                    Cell::int(b.created_at),
+                ]
+            })
+            .collect();
+        let docs = docs
+            .into_values()
+            .map(|d| {
+                vec![
+                    Cell::text(d.id.to_string()),
+                    Cell::text(d.repo_id.to_string()),
+                    Cell::text(d.doc_key.clone()),
+                    Cell::text(d.variant.clone()),
+                    Cell::text(d.digest.to_string()),
+                    Cell::text(d.media_type.clone()),
+                    Cell::int(d.rendered_seq),
+                    Cell::Text(d.script_digest.clone()),
+                    Cell::int(d.updated_at),
+                ]
+            })
+            .collect();
+        let (blobs, docs) = (Rows::of(self, blobs), Rows::of(self, docs));
+        bulk::insert(
+            tx,
+            "blobs",
+            &[
+                ("digest", Kind::Text),
+                ("size", Kind::Int),
+                ("created_at", Kind::Int),
+            ],
+            blobs,
+            "ON CONFLICT (digest) DO NOTHING",
+        )
+        .await?;
+        let newer = format!(
+            "ON CONFLICT (repo_id, doc_key, variant) DO UPDATE SET
+                id = excluded.id, digest = excluded.digest, media_type = excluded.media_type,
+                rendered_seq = excluded.rendered_seq, script_digest = excluded.script_digest,
+                updated_at = excluded.updated_at
+             WHERE index_docs.rendered_seq < excluded.rendered_seq
+                OR (index_docs.rendered_seq = excluded.rendered_seq
+                    AND (substr(index_docs.id, 15, 1) <> '8'
+                         OR substr(excluded.id, 15, 1) <> '8'
+                         OR substr(index_docs.id, 1, 13){bytewise} <= substr(excluded.id, 1, 13)))",
+            bytewise = self.bytewise()
+        );
+        bulk::insert(tx, "index_docs", &INDEX_DOC_KINDS, docs, &newer).await?;
+        Ok(())
+    }
+
+    async fn states_in(
+        conn: &mut sqlx::AnyConnection,
+        repos: &[RepoId],
+        packages: &[String],
+    ) -> StoreResult<PackageStates> {
+        let mut out = PackageStates::default();
+        for repo in repos {
+            let settings = sqlx::query("SELECT revision FROM repositories WHERE id = $1")
+                .bind(repo.to_string())
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_error)?;
+            if let Some(row) = &settings {
+                out.settings += get::<i64>(row, "revision")?;
+            }
+            for some in packages.chunks(NAMED) {
+                let names = named(some.len());
+                // The claims by their index, and the rejected, which are few
+                // and not in it.
+                let decisions = format!(
+                    "SELECT package, count(*) AS n, CAST(sum(revision) AS BIGINT) AS revisions,
+                        max(id) AS newest FROM decisions
+                     WHERE repo_id = $1 AND current = 1 AND state <> 'rejected'
+                        AND package IN ({names}) GROUP BY package"
+                );
+                let rejected = decisions.replace("state <>", "state =");
+                let files = format!(
+                    "SELECT package, count(*) AS n, max(refreshed_at) AS refreshed_at
+                     FROM upstream_files WHERE repo_id = $1 AND package IN ({names})
+                     GROUP BY package"
+                );
+                for (sql, of_files) in [(decisions, false), (rejected, false), (files, true)] {
+                    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .persistent(false)
+                        .bind(repo.to_string());
+                    for p in some {
+                        q = q.bind(p.clone());
+                    }
+                    for row in &q.fetch_all(&mut *conn).await.map_err(map_error)? {
+                        let state = out.packages.entry(get(row, "package")?).or_default();
+                        if of_files {
+                            state.files += get::<i64>(row, "n")?;
+                            state.refreshed_at = state.refreshed_at.max(get(row, "refreshed_at")?);
+                        } else {
+                            state.decisions += get::<i64>(row, "n")?;
+                            state.revisions += get::<i64>(row, "revisions")?;
+                            state.newest = state.newest.take().max(get(row, "newest")?);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
 
 /// The order of index documents (`put_index_doc`, `delete_index_doc`): by
 /// `rendered_seq`, then by the order an ordered id begins with
@@ -44,59 +191,56 @@ impl IndexDocRepo for SqlStore {
     }
 
     async fn put_index_docs(&self, docs: &[(IndexDoc, Blob)]) -> StoreResult<()> {
-        // Every such transaction locks rows in one order, so that two of
-        // them cannot deadlock.
-        let mut blobs: Vec<&Blob> = docs.iter().map(|(_, b)| b).collect();
-        blobs.sort_by_key(|b| b.digest.to_string());
-        let mut docs: Vec<&IndexDoc> = docs.iter().map(|(d, _)| d).collect();
-        docs.sort_by(|a, b| {
-            let key = |d: &IndexDoc| (d.repo_id, d.doc_key.clone(), d.variant.clone());
-            key(a).cmp(&key(b))
-        });
         let mut tx = self.begin().await?;
-        for blob in blobs {
-            sqlx::query(
-                "INSERT INTO blobs (digest, size, created_at) VALUES ($1, $2, $3)
-             ON CONFLICT (digest) DO NOTHING",
-            )
-            .bind(blob.digest.to_string())
-            .bind(blob.size)
-            .bind(blob.created_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_error)?;
-        }
-        for doc in docs {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "INSERT INTO index_docs (id, repo_id, doc_key, variant, digest, media_type,
-                rendered_seq, script_digest, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (repo_id, doc_key, variant) DO UPDATE SET
-                id = excluded.id, digest = excluded.digest, media_type = excluded.media_type,
-                rendered_seq = excluded.rendered_seq, script_digest = excluded.script_digest,
-                updated_at = excluded.updated_at
-             WHERE index_docs.rendered_seq < excluded.rendered_seq
-                OR (index_docs.rendered_seq = excluded.rendered_seq
-                    AND (substr(index_docs.id, 15, 1) <> '8'
-                         OR substr(excluded.id, 15, 1) <> '8'
-                         OR substr(index_docs.id, 1, 13){bytewise} <= substr(excluded.id, 1, 13)))",
-                bytewise = self.bytewise()
-            )))
-            .bind(doc.id.to_string())
-            .bind(doc.repo_id.to_string())
-            .bind(doc.doc_key.clone())
-            .bind(doc.variant.clone())
-            .bind(doc.digest.to_string())
-            .bind(doc.media_type.clone())
-            .bind(doc.rendered_seq)
-            .bind(doc.script_digest.clone())
-            .bind(doc.updated_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_error)?;
-        }
+        self.insert_docs(&mut tx, docs).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(())
+    }
+
+    async fn package_states(
+        &self,
+        repos: &[RepoId],
+        packages: &[String],
+    ) -> StoreResult<PackageStates> {
+        let mut conn = self.readers.acquire().await.map_err(map_error)?;
+        Self::states_in(&mut conn, repos, packages).await
+    }
+
+    async fn put_package_docs(
+        &self,
+        repos: &[RepoId],
+        seen: PackageStates,
+        mut docs: Vec<(String, Vec<(IndexDoc, Blob)>)>,
+    ) -> StoreResult<BTreeSet<String>> {
+        let mut refused = BTreeSet::new();
+        while !docs.is_empty() {
+            let names: Vec<String> = docs.iter().map(|(p, _)| p.clone()).collect();
+            let rows: Vec<_> = docs.iter().flat_map(|(_, d)| d).cloned().collect();
+            let mut tx = self.begin().await?;
+            self.insert_docs(&mut tx, &rows).await?;
+            // Last, and for as long as the look takes: who writes an event
+            // or begins a render waits. None of them waits for a row of
+            // this transaction meanwhile: they write no index document, nor
+            // a blob with the bytes of one.
+            if self.backend == Backend::Postgres {
+                sqlx::query("SELECT value FROM event_seq WHERE id = 1 FOR SHARE")
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_error)?;
+            }
+            let now = Self::states_in(&mut tx, repos, &names).await?;
+            let of = |s: &PackageStates, p: &str| s.packages.get(p).cloned().unwrap_or_default();
+            let changed = |p: &String| now.settings != seen.settings || of(&now, p) != of(&seen, p);
+            let others: BTreeSet<String> = names.into_iter().filter(changed).collect();
+            if others.is_empty() {
+                tx.commit().await.map_err(map_error)?;
+                break;
+            }
+            tx.rollback().await.map_err(map_error)?;
+            docs.retain(|(p, _)| !others.contains(p));
+            refused.extend(others);
+        }
+        Ok(refused)
     }
 
     async fn delete_index_doc(

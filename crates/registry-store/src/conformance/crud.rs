@@ -506,6 +506,107 @@ pub async fn a_failed_change_writes_no_event_or_job<S: Store>(s: &S) {
     );
 }
 
+/// A render's documents are taken only while nothing changed what its
+/// package lists: each change by itself, and only of its package.
+pub async fn documents_of_a_changed_package_are_not_taken<S: Store>(s: &S) {
+    let (_, r) = org_and_repo(s, "changing").await;
+    let packages = ["pkg".to_owned(), "other".to_owned()];
+    let seen = async || s.package_states(&[r.id], &packages).await.unwrap();
+    let mut n = 0;
+    // The packages refused of a render that saw `then`.
+    let mut put = async |then: PackageStates| -> Vec<String> {
+        n += 1;
+        let docs = packages.iter().map(|p| {
+            let doc = IndexDoc {
+                id: RowId::new(),
+                repo_id: r.id,
+                doc_key: format!("changing/{n}"),
+                variant: format!("part:{p}"),
+                digest: digest(77),
+                media_type: "text/plain".to_owned(),
+                rendered_seq: n,
+                script_digest: None,
+                updated_at: T0,
+            };
+            let blob = Blob {
+                digest: digest(77),
+                size: 1,
+                created_at: T0,
+            };
+            (p.clone(), vec![(doc, blob)])
+        });
+        let refused = s.put_package_docs(&[r.id], then, docs.collect()).await;
+        let refused: Vec<String> = refused.unwrap().into_iter().collect();
+        for p in &packages {
+            let stored = s
+                .index_doc(r.id, &format!("changing/{n}"), &format!("part:{p}"))
+                .await
+                .unwrap();
+            assert_eq!(stored.is_some(), !refused.contains(p), "{n} {p}");
+        }
+        refused
+    };
+    assert_eq!(put(seen().await).await, [""; 0]);
+
+    // Its upstream lists a file; again, later; and none any more.
+    let file = ObservedFile {
+        version: "1.0".to_owned(),
+        filename: "pkg-1.0.tar.gz".to_owned(),
+        url: "http://upstream.invalid/pkg".to_owned(),
+        upstream_sha256: None,
+        meta: serde_json::Value::Null,
+        announced: Default::default(),
+    };
+    for (at, files) in [(1, vec![file.clone()]), (2, vec![file]), (3, Vec::new())] {
+        let then = seen().await;
+        s.observe_upstream_listed(r.id, "pkg", &files, Outbox::new(), T0 + at)
+            .await
+            .unwrap();
+        assert_eq!(put(then).await, ["pkg"], "observed at {at}");
+        assert_eq!(put(seen().await).await, [""; 0]);
+    }
+    // A file of it is fetched, rejected, and another takes its place.
+    let then = seen().await;
+    let w = stage_write(&r, "pkg", "1.0", digest(78));
+    let StageOutcome::Created(d) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
+        panic!("staged");
+    };
+    assert_eq!(put(then).await, ["pkg"], "staged");
+    let (then, staged) = (seen().await, d);
+    let reject = step(
+        &staged,
+        DecisionState::Staged,
+        DecisionState::Rejected,
+        MembershipOp::None,
+    );
+    s.transition(&[reject], Outbox::new(), T0).await.unwrap();
+    let rejected = seen().await;
+    assert_eq!(put(then.clone()).await, ["pkg"], "rejected");
+    let w = stage_write(&r, "pkg", "1.0", digest(79));
+    s.stage(&w, Outbox::new(), T0).await.unwrap();
+    assert_eq!(put(then).await, ["pkg"], "claimed again");
+    assert_eq!(put(rejected).await, ["pkg"]);
+    assert_eq!(put(seen().await).await, [""; 0]);
+    // One that came and was rejected between two looks leaves no claim.
+    let then = seen().await;
+    let w = stage_write(&r, "other", "1.0", digest(80));
+    let StageOutcome::Created(d) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
+        panic!("staged");
+    };
+    let reject = step(
+        &d,
+        DecisionState::Staged,
+        DecisionState::Rejected,
+        MembershipOp::None,
+    );
+    s.transition(&[reject], Outbox::new(), T0).await.unwrap();
+    assert_eq!(put(then).await, ["other"]);
+    // Settings are of every package.
+    let mut then = seen().await;
+    then.settings -= 1;
+    assert_eq!(put(then).await, ["other", "pkg"]);
+}
+
 pub async fn index_docs<S: Store>(s: &S) {
     let (_, r) = org_and_repo(s, "indexed").await;
     let doc = |seq: i64, d: Digest| IndexDoc {

@@ -336,6 +336,8 @@ pub async fn current_decision_of_a_file<S: Store>(s: &S) {
             .unwrap(),
         None
     );
+    let decided = async || s.decided_packages(r.id).await.unwrap();
+    assert!(decided().await.is_empty());
     let w = stage_write(&r, "pkg", "1.0", digest(11));
     let StageOutcome::Created(d) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
         panic!("staged");
@@ -364,6 +366,7 @@ pub async fn current_decision_of_a_file<S: Store>(s: &S) {
         .unwrap()
         .unwrap();
     assert_eq!(got.state, DecisionState::Rejected);
+    assert_eq!(decided().await, ["pkg"], "whatever the decision");
     // A new claim on the released file wins over the rejected one.
     let w2 = stage_write(&r, "pkg", "1.0", digest(12));
     let StageOutcome::Created(d2) = s.stage(&w2, Outbox::new(), T0 + 2).await.unwrap() else {
@@ -375,6 +378,9 @@ pub async fn current_decision_of_a_file<S: Store>(s: &S) {
         .unwrap()
         .unwrap();
     assert_eq!(got.id, d2.id);
+    assert_eq!(decided().await, ["pkg"], "each once");
+    let (_, other) = org_and_repo(s, "undecided").await;
+    assert!(s.decided_packages(other.id).await.unwrap().is_empty());
 }
 
 /// Story 5.1: an observation keeps what the upstream index said about the

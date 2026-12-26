@@ -78,6 +78,7 @@ where
     signin_logs::audit_search_filters_the_event_log(&open().await).await;
     upstream::upstream_observations(&open().await).await;
     upstream::current_decision_of_a_file(&open().await).await;
+    crud::documents_of_a_changed_package_are_not_taken(&open().await).await;
     upstream::seeds(&open().await).await;
     upstream::upstream_meta_parts_and_sources(&open().await).await;
     upstream::imports_and_binary_demand(&open().await).await;
