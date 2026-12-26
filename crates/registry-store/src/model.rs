@@ -429,6 +429,96 @@ pub struct Outbox {
     /// (story 6.2 review F240: `build.rank` records its ranking source); `None`
     /// elsewhere.
     pub result: Option<Value>,
+    /// E09 story 4: what the staged file names, written with its artifact
+    /// row by [`crate::LifecycleRepo::stage`] (also when the file is staged
+    /// again), and the version of the reader that found it; `None`
+    /// elsewhere, and when its type records no links.
+    pub links: Option<(i64, FileLinks)>,
+}
+
+/// What a reader found that a file names (E09 story 4; migration 0031).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileLinks {
+    /// At most one per kind and target.
+    pub links: Vec<FileLink>,
+    /// Why the file may name others; `None`: these are all.
+    pub gap: Option<LinkGap>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileLink {
+    /// What the target is, such as `julia_artifact`.
+    pub kind: String,
+    pub target: String,
+    /// JSON of the type's own.
+    pub meta: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkGap {
+    pub kind: GapKind,
+    /// In words, for people.
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapKind {
+    /// A part of the file was not read.
+    Unreadable,
+    /// The file chooses what it names when it runs.
+    Dynamic,
+}
+
+impl GapKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GapKind::Unreadable => "unreadable",
+            GapKind::Dynamic => "dynamic",
+        }
+    }
+}
+
+/// What the store knows a file to name. Only [`LinkAnswer::Nothing`] says
+/// that it names nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkAnswer {
+    /// These, and no others. Never empty.
+    These(Vec<FileLink>),
+    Nothing,
+    /// `known`, and perhaps others.
+    Unknown {
+        known: Vec<FileLink>,
+        why: Unknown,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unknown {
+    /// Not read yet, or only by an older reader; it will be.
+    Unread,
+    /// Read, and it stays unknown.
+    Gap(LinkGap),
+}
+
+/// For how many of the files a repository holds what they name is unknown
+/// (E09 story 4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkCoverage {
+    /// [`Unknown::Unread`].
+    pub unread: i64,
+    /// [`GapKind::Unreadable`].
+    pub unreadable: i64,
+    /// [`GapKind::Dynamic`].
+    pub dynamic: i64,
+}
+
+impl LinkCoverage {
+    /// Whether what every file names is known: then, and only then, a
+    /// target no file links to is named by none of them.
+    pub fn all_known(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// `not_before` of a parked build job (2286-11-20): leased only once

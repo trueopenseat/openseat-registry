@@ -651,3 +651,18 @@ level = "int"
 started_at = "int"
 seen_at = "int"
 steady_since = "int"
+
+# E09 story 4 (migration 0031): what a stored file names.
+[tables.file_link_scans]
+artifact_id = "text"
+scanned_at = "int"
+reader = "int"
+links = "int"
+gap = "text?"
+reason = "text?"
+
+[tables.file_links]
+artifact_id = "text"
+kind = "text"
+target = "text"
+meta = "text"
