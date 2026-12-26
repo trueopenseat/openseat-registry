@@ -446,12 +446,13 @@ async fn counted_alike<S: Store>(s: &S, target: &str) {
         let one = |b: &crate::model::BuildSubject| {
             let tries = if b.key_state.is_some() { 0 } else { b.attempts };
             format!(
-                "{} {} {} {} {} built {} tries {tries}",
+                "{} {} {} {} {} planned {} built {} tries {tries}",
                 b.cache_key,
                 b.package,
                 b.version,
                 b.target,
                 b.r_minor,
+                b.created_at,
                 built(b)
             )
         };
