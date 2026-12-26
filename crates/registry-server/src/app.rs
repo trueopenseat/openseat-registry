@@ -125,6 +125,8 @@ pub struct AppState {
     /// Scheduler ticks this process has finished: every pass they started
     /// has ended.
     pub scheduler_ticks: AtomicU64,
+    /// E09 story 4: how far reading the links of older files has come.
+    pub link_backfill: tokio::sync::Mutex<scheduler::LinkBackfill>,
     /// Build sweep passes (dead-build retries and build metrics) this
     /// process has finished, off the scheduler loop (story 6.3 review
     /// F426).
@@ -1027,6 +1029,7 @@ pub async fn start_with_apis(
         scheduler_active: AtomicBool::new(false),
         scheduler_fencing: AtomicI64::new(0),
         scheduler_ticks: AtomicU64::new(0),
+        link_backfill: Default::default(),
         build_sweeps: AtomicU64::new(0),
         judged_derived: std::sync::Mutex::default(),
         staged_binaries: std::sync::Mutex::default(),
