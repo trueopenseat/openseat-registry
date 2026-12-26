@@ -1233,18 +1233,19 @@ async fn review_fresh_observations_without_a_document_are_rendered() {
 }
 
 /// `ddtrace` has 48,000 files on PyPI, on a page of 31 MB (December 2026):
-/// a proxy lists such a project, and so do a virtual over it and a proxy
-/// of that OpenSeat.
+/// a proxy lists a project with a page of that size, and so do a virtual
+/// over it and a proxy of that OpenSeat. (Fewer files here, each with a long
+/// URL; the codec's own test reads as many.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_project_of_very_many_files_is_listed() {
-    const FILES: usize = 48_000;
+    const FILES: usize = 12_000;
     let name = |i: usize| {
         let (version, tag) = (i / 48, i % 48);
         format!(
             "large-1.{version}.0-cp3{tag}-cp3{tag}-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
         )
     };
-    let url = |i: usize| format!("/files/{:0>120}/{}", i, name(i));
+    let url = |i: usize| format!("/files/{:0>2000}/{}", i, name(i));
     let hash = |i: usize| format!("{i:064x}");
     let json = (0..FILES).map(|i| {
         format!(
@@ -1269,7 +1270,16 @@ async fn a_project_of_very_many_files_is_listed() {
         let (reg, _) = pypi::start(b, false, "").await;
         proxy(&reg, "first", &up, json!({ "allow_unscanned": true })).await;
         let listed = async |repo: &str| {
-            let page = pypi::json_page(&reg, &format!("/default/{repo}/simple/large/")).await;
+            let path = format!("/default/{repo}/simple/large/");
+            let mut page = pypi::json_page(&reg, &path).await;
+            // A virtual's page is there once its render job has run.
+            for _ in 0..600 {
+                if page.status != StatusCode::NOT_FOUND {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                page = pypi::json_page(&reg, &path).await;
+            }
             assert_eq!(page.status, StatusCode::OK, "{b:?} {repo}: {}", page.json());
             pypi::filenames(&page.json()).len()
         };
