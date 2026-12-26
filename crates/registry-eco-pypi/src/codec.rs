@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn files_are_counted_without_parsing_the_page() {
-        let json = br#" {"files":[{"filename":"a-1.0.tar.gz","url":"\"filename\""},{"url":"filename","filename" : "b"}]}"#;
+        let json = br#" {"files":[{"filename":"a-1.0.tar.gz","url":"\"filename\""},{"url":"filename/b","filename" : "b"}]}"#;
         assert_eq!(PypiCodec.count_files(json), 2);
         let mut bom = "\u{feff}".as_bytes().to_vec();
         bom.extend_from_slice(json);
