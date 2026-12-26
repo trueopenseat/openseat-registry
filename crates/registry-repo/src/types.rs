@@ -548,6 +548,11 @@ pub const AGGREGATE_RESERVE: u64 = 4096;
 /// The variant a package's part of an [`Aggregate`] is returned under.
 pub const PART_VARIANT: &str = "part";
 
+/// Whether a stored document's variant is a package's part.
+pub(crate) fn is_part(variant: &str) -> bool {
+    variant.starts_with("part:")
+}
+
 impl Aggregate {
     /// The placeholders of a concrete aggregate key, when it is one of
     /// this aggregate's.

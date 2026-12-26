@@ -1,6 +1,7 @@
 //! `index_docs`, `events`, `leases`, `bootstrap_admin` and facts about the
 //! store.
 
+use super::bulk::{self, Cell, Kind, Rows};
 use super::{
     Backend, EVENT_COLS, INDEX_DOC_COLS, SqlStore, applied_migrations_on, bootstrap_from,
     event_from, get, index_doc_from, map_error,
@@ -11,6 +12,20 @@ use crate::model::{
 use crate::repo::{BootstrapRepo, EventRepo, IndexDocRepo, LeaseRepo, StoreMeta, StoreResult};
 use registry_types::Millis;
 use registry_types::id::{RepoId, RowId};
+use std::collections::BTreeMap;
+
+/// The columns of an index document's insert, and their types.
+const INDEX_DOC_KINDS: [(&str, Kind); 9] = [
+    ("id", Kind::Text),
+    ("repo_id", Kind::Text),
+    ("doc_key", Kind::Text),
+    ("variant", Kind::Text),
+    ("digest", Kind::Text),
+    ("media_type", Kind::Text),
+    ("rendered_seq", Kind::Int),
+    ("script_digest", Kind::Text),
+    ("updated_at", Kind::Int),
+];
 
 /// The order of index documents (`put_index_doc`, `delete_index_doc`): by
 /// `rendered_seq`, then by the order an ordered id begins with
@@ -45,33 +60,58 @@ impl IndexDocRepo for SqlStore {
 
     async fn put_index_docs(&self, docs: &[(IndexDoc, Blob)]) -> StoreResult<()> {
         // Every such transaction locks rows in one order, so that two of
-        // them cannot deadlock.
-        let mut blobs: Vec<&Blob> = docs.iter().map(|(_, b)| b).collect();
-        blobs.sort_by_key(|b| b.digest.to_string());
-        let mut docs: Vec<&IndexDoc> = docs.iter().map(|(d, _)| d).collect();
-        docs.sort_by(|a, b| {
-            let key = |d: &IndexDoc| (d.repo_id, d.doc_key.clone(), d.variant.clone());
-            key(a).cmp(&key(b))
-        });
+        // them cannot deadlock. Of two with one key the last stays, as when
+        // each is written in turn.
+        let blobs: BTreeMap<String, &Blob> = docs
+            .iter()
+            .map(|(_, b)| (b.digest.to_string(), b))
+            .collect();
+        let docs: BTreeMap<_, &IndexDoc> = docs
+            .iter()
+            .map(|(d, _)| ((d.repo_id, &d.doc_key, &d.variant), d))
+            .collect();
+        let blobs = blobs
+            .into_iter()
+            .map(|(digest, b)| {
+                vec![
+                    Cell::text(digest),
+                    Cell::int(b.size),
+                    Cell::int(b.created_at),
+                ]
+            })
+            .collect();
+        let docs = docs
+            .into_values()
+            .map(|d| {
+                vec![
+                    Cell::text(d.id.to_string()),
+                    Cell::text(d.repo_id.to_string()),
+                    Cell::text(d.doc_key.clone()),
+                    Cell::text(d.variant.clone()),
+                    Cell::text(d.digest.to_string()),
+                    Cell::text(d.media_type.clone()),
+                    Cell::int(d.rendered_seq),
+                    Cell::Text(d.script_digest.clone()),
+                    Cell::int(d.updated_at),
+                ]
+            })
+            .collect();
+        let (blobs, docs) = (Rows::of(self, blobs), Rows::of(self, docs));
         let mut tx = self.begin().await?;
-        for blob in blobs {
-            sqlx::query(
-                "INSERT INTO blobs (digest, size, created_at) VALUES ($1, $2, $3)
-             ON CONFLICT (digest) DO NOTHING",
-            )
-            .bind(blob.digest.to_string())
-            .bind(blob.size)
-            .bind(blob.created_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_error)?;
-        }
-        for doc in docs {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "INSERT INTO index_docs (id, repo_id, doc_key, variant, digest, media_type,
-                rendered_seq, script_digest, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (repo_id, doc_key, variant) DO UPDATE SET
+        bulk::insert(
+            &mut tx,
+            "blobs",
+            &[
+                ("digest", Kind::Text),
+                ("size", Kind::Int),
+                ("created_at", Kind::Int),
+            ],
+            blobs,
+            "ON CONFLICT (digest) DO NOTHING",
+        )
+        .await?;
+        let newer = format!(
+            "ON CONFLICT (repo_id, doc_key, variant) DO UPDATE SET
                 id = excluded.id, digest = excluded.digest, media_type = excluded.media_type,
                 rendered_seq = excluded.rendered_seq, script_digest = excluded.script_digest,
                 updated_at = excluded.updated_at
@@ -80,21 +120,9 @@ impl IndexDocRepo for SqlStore {
                     AND (substr(index_docs.id, 15, 1) <> '8'
                          OR substr(excluded.id, 15, 1) <> '8'
                          OR substr(index_docs.id, 1, 13){bytewise} <= substr(excluded.id, 1, 13)))",
-                bytewise = self.bytewise()
-            )))
-            .bind(doc.id.to_string())
-            .bind(doc.repo_id.to_string())
-            .bind(doc.doc_key.clone())
-            .bind(doc.variant.clone())
-            .bind(doc.digest.to_string())
-            .bind(doc.media_type.clone())
-            .bind(doc.rendered_seq)
-            .bind(doc.script_digest.clone())
-            .bind(doc.updated_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_error)?;
-        }
+            bytewise = self.bytewise()
+        );
+        bulk::insert(&mut tx, "index_docs", &INDEX_DOC_KINDS, docs, &newer).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(())
     }

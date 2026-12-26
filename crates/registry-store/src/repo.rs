@@ -422,6 +422,12 @@ pub trait LifecycleRepo: Send + Sync {
         repo: RepoId,
         package: &str,
     ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
+    /// The packages with a current decision in any state, sorted (E09 story
+    /// 3): a render of one reads its decisions.
+    fn decided_packages(
+        &self,
+        repo: RepoId,
+    ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
     /// Story 9.1 (code review F150): the distinct `(package, purl)` of
     /// every file the repository claims (a current decision that is not
     /// `rejected`: quarantined and held files count), sorted. A type that
