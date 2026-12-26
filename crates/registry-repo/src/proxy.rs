@@ -1027,6 +1027,11 @@ impl<S: Store + Send + Sync> Repos<S> {
             let turn = self.index_turns.try_take(repo.id);
             turn.ok_or_else(|| pending(false, None))?
         };
+        // Its lease may have run out while it waited here: before the
+        // download, not after it.
+        if let Some(first) = turn_of_first {
+            first.still_held().await?;
+        }
         let sync = self.sync_index_as(repo, turn_of_first, Some(Arc::new(turn)));
         let most = self.max_turn;
         tokio::time::timeout(most, sync).await.map_err(|_| {
@@ -1432,7 +1437,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         // A package that failed has none, nor has one that something changed
         // meanwhile: the root's render makes it, or leaves it out as any
         // other that fails.
-        let mut kept = Kept::new(&self.scratch, turn);
+        let mut kept = Kept::new(&self.scratch, turn.clone());
         if let Some((making, _, fill)) = making {
             kept = making.end().await?.kept;
             fill.end().await;
@@ -1463,6 +1468,8 @@ impl<S: Store + Send + Sync> Repos<S> {
         self.store
             .observe_upstream(repo.id, SYNC_KEY, &record, ob, self.clock.now())
             .await?;
+        // Not before the sync is recorded.
+        drop(turn);
         phases.end("record", &self.blobs);
         (self.notify_jobs)();
         Ok((changed, first))

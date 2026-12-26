@@ -168,8 +168,10 @@ async fn nothing_is_downloaded_before_the_turn() {
         for (g, repo) in &waiting {
             assert_eq!(g.up.requests(), 0, "{b:?}: {}", repo.name);
         }
-        drop(turn);
+        // The jobs are due; and the leases of the reads' first syncs ran out
+        // while they waited: those end without a download.
         clock.set(now_ms() + 30_000);
+        drop(turn);
         for (g, repo) in &waiting {
             all_sync(b, &reg, &[repo], None, Duration::from_secs(60)).await;
             assert_eq!(g.up.hits("/registries"), 1, "{b:?}: {}", repo.name);
@@ -416,6 +418,16 @@ struct Held {
     began: Arc<AtomicBool>,
 }
 
+/// Lets the renders end, also when the test fails: its runtime waits for
+/// them.
+struct LetGo(Arc<AtomicBool>);
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 mod held {
     use registry_repo::types::*;
     use registry_types::Error;
@@ -538,6 +550,7 @@ async fn packages_being_rendered_keep_the_turn() {
     for b in backends() {
         let g = general().await;
         let (held, began) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+        let _end = LetGo(held.clone());
         let types = registry_server::app::type_registry();
         types.replace(Arc::new(Held {
             julia: registry_eco_julia::JuliaType::new(),
