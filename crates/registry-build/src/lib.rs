@@ -476,8 +476,10 @@ struct Planning<'a> {
     /// `None`: it asks for nothing, as a comparison ([`Builds::examine`]),
     /// so a proxied release's daily requests are neither spent nor heeded.
     requested: Option<usize>,
-    /// How many plans in a row could not replace a binary for now
-    /// ([`build_later_job`]).
+    /// It is wanted for this target and R minor alone; the plan that comes
+    /// back for it ([`build_later_job`]) is too.
+    only: Option<(String, String)>,
+    /// How many plans in a row could not replace a binary for now.
     later: i64,
     /// A comparison ([`Builds::examine`]): each failed key whose list was
     /// compared with those it failed with ([`Builds::reopens`]) is added,
@@ -583,7 +585,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             return Ok(ob);
         };
         if let Some(after) = job.payload["holds_after"].as_str() {
-            return self.held_after(id, after.parse().ok()).await;
+            return self.held_after(id, after).await;
         }
         let replan = job.payload["replan"].as_bool().unwrap_or(false);
         if !replan {
@@ -608,6 +610,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             });
         }
         let mut wants = self.wants(&repo, &a).await?;
+        let mut only = None;
         if let (Some(target), Some(minor)) = (
             job.payload["built"]["target"].as_str(),
             job.payload["built"]["r_minor"].as_str(),
@@ -617,11 +620,13 @@ impl<S: Store + Send + Sync> Builds<S> {
             // tier does: then the last one's.
             let at = (target.to_owned(), minor.to_owned());
             let tier = wants.get(&at).or_else(|| self.cfg.policy.iter().max());
-            wants = tier.map(|t| (at, *t)).into_iter().collect();
+            wants = tier.map(|t| (at.clone(), *t)).into_iter().collect();
+            only = Some(at);
         }
         let how = Planning {
             requested: Some(0),
             floor: job.payload["floor"].as_i64(),
+            only,
             later: job.payload["later"].as_i64().unwrap_or(0),
             ..Planning::default()
         };
@@ -696,17 +701,17 @@ impl<S: Store + Send + Sync> Builds<S> {
         if !packages.is_empty() {
             ob.job(registry_store::kinds::render_job(d.repo_id, None));
         }
-        if d.state == DecisionState::Quarantined {
+        if d.state == DecisionState::Quarantined && !packages.is_empty() {
             // Story 6.7 (ruling F785): built again without it, where another
             // version of it exists.
-            ob.extend(self.plans_of_held(d.repo_id, d.id, a.digest, None).await?);
+            ob.extend(self.plans_of_held(d.repo_id, d.id, a.digest, "").await?);
         }
         Ok(ob)
     }
 
     /// A further page of [`Self::held_listings`]'s re-plans, while the
     /// dependency `id` is quarantined still.
-    async fn held_after(&self, id: DecisionId, after: Option<DecisionId>) -> Result<Outbox> {
+    async fn held_after(&self, id: DecisionId, after: &str) -> Result<Outbox> {
         let d = self.store.decision(id).await?;
         let Some(d) = d.filter(|d| d.current && d.state == DecisionState::Quarantined) else {
             return Ok(Outbox::new());
@@ -905,6 +910,7 @@ impl<S: Store + Send + Sync> Builds<S> {
         let Planning {
             mut floor,
             requested,
+            only,
             later: tries,
             mut compared,
         } = how;
@@ -982,8 +988,10 @@ impl<S: Store + Send + Sync> Builds<S> {
         let mut older: Option<bool> = None;
         // A replacement to be tried again. Once one spent its tries, no other
         // is tried in this plan: each may wait, and the job's time is short
-        // (ruling F787).
+        // (ruling F787). The last plan in a row tries the others all the
+        // same, once and without a wait: nobody comes back for them.
         let mut later = false;
+        let last = tries >= MAX_LATER;
         for ((target, minor), tier) in &wants {
             let Some(scope::InScope {
                 target: t, image, ..
@@ -1075,14 +1083,32 @@ impl<S: Store + Send + Sync> Builds<S> {
                         place = rebuild::Place::Taken;
                     }
                 }
-                let (key, mut stored) = match &place {
+                let held = match &place {
+                    rebuild::Place::Held(old) if !old.serves() => Some(old),
+                    _ => None,
+                };
+                let (key, mut stored, detour) = match &place {
                     rebuild::Place::Taken => {
                         let stored = self.store.build_key(&base).await?;
-                        (base.clone(), stored)
+                        (base.clone(), stored, false)
                     }
-                    _ => match self.wanted(repo, &base).await? {
-                        Some(found) => found,
+                    _ => match self.wanted(repo, &base, held.is_some()).await? {
+                        Some(w) => (w.key, w.stored, w.detour),
                         None => {
+                            if let Some(old) = held.filter(|_| compared.is_none()) {
+                                // 7B-F795: told once, and looked at again
+                                // when a version of what it reaches comes.
+                                let ev = rebuild::exhausted_event(repo, old);
+                                ob.build(BuildWrite::Refused(Box::new(ev)));
+                                for p in reached.iter().copied().filter(|p| watched.insert(*p)) {
+                                    ob.build(BuildWrite::WatchSince {
+                                        repo: repo.id,
+                                        package: p.to_owned(),
+                                        decision: d.id,
+                                        seen: repo.head_seq,
+                                    });
+                                }
+                            }
                             keys.insert(name, (base, Some(BuildState::Built)));
                             continue;
                         }
@@ -1119,12 +1145,18 @@ impl<S: Store + Send + Sync> Builds<S> {
                         // repository holds it already (story 6.2 review
                         // F204).
                         if let rebuild::Place::Held(old) = &place {
-                            if compared.is_none() && !later {
-                                match self.replace(repo, old, &k, &base).await {
+                            if compared.is_none() && (!later || last) {
+                                let replaced = if self.is_current(repo, &g, &key_linking_to).await?
+                                {
+                                    self.replace(repo, old, &k, &base, !later).await
+                                } else {
+                                    Ok(rebuild::Replaced::Later(None))
+                                };
+                                match replaced {
                                     Ok(rebuild::Replaced::Later(refusal)) => {
                                         later = true;
                                         // It will not do in time either.
-                                        if tries >= MAX_LATER {
+                                        if last {
                                             ob.builds.extend(refusal);
                                         }
                                     }
@@ -1263,6 +1295,15 @@ impl<S: Store + Send + Sync> Builds<S> {
                             self.cfg.timeout_ms,
                             tier.priority()
                                 .max(floor.unwrap_or(i64::MIN))
+                                // The plan of another repository's rebuild
+                                // may ask for one of each binary that a
+                                // quarantine holds: inside the budget, as
+                                // the quarantine's own plan does (7B-F792).
+                                .max(if detour && only.is_some() {
+                                    priority::BUILD_BACKLOG
+                                } else {
+                                    i64::MIN
+                                })
                                 .max(if served {
                                     priority::BUILD_REBUILD
                                 } else {
@@ -1299,7 +1340,8 @@ impl<S: Store + Send + Sync> Builds<S> {
             }
         }
         if later {
-            match build_later_job(repo.id, d.id, tries + 1, self.clock.now()) {
+            let only = only.as_ref().map(|(t, m)| (t.as_str(), m.as_str()));
+            match build_later_job(repo.id, d.id, floor, only, tries + 1, self.clock.now()) {
                 Some(j) => {
                     ob.job(j);
                 }
@@ -1330,6 +1372,29 @@ impl<S: Store + Send + Sync> Builds<S> {
             }
         }
         Ok(false)
+    }
+
+    /// Whether `repo` offers the versions of `linking_to` that the graph `g`
+    /// was read with, so that a key made of them is the wanted one still.
+    /// Asked once the binary to replace is read: a plan of a version
+    /// published later replaces that one first, and the write finds it moved.
+    async fn is_current(
+        &self,
+        repo: &Repository,
+        g: &Graph,
+        linking_to: &key::LinkingTo,
+    ) -> Result<bool> {
+        for name in linking_to.keys() {
+            let Some(read) = g.nodes.get(name) else {
+                continue;
+            };
+            let now = self.newest_source(repo, name).await?;
+            if now.is_none_or(|(i, _)| i.digest != read.input.digest) {
+                tracing::info!(repo = %repo.id, package = %name, "a dependency was published while this plan ran; it replaces nothing by the one before");
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether the failed key `k` is built again now that its build would

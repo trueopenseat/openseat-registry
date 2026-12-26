@@ -509,11 +509,16 @@ pub const MAX_LATER: i64 = 5;
 
 /// Plans the builds of a source decision again later (E06 story 6.7): the
 /// binary that a rebuild would replace kept changing, or the policy could not
-/// be asked. The `n`th in a row, from 1; `None` past [`MAX_LATER`]. The time
-/// is in the key, so a plan that queues it is never the job it queues.
+/// be asked. The `n`th in a row, from 1; `None` past [`MAX_LATER`]. It asks
+/// for no more than the plan it repeats did: no better band than `floor`, and
+/// `only` that target and R minor, if either was given. These and the time are
+/// in the key, so a plan that queues it is never the job it queues, and two
+/// that ask for different things do not become one.
 pub fn build_later_job(
     repo: RepoId,
     decision: registry_types::id::DecisionId,
+    floor: Option<i64>,
+    only: Option<(&str, &str)>,
     n: i64,
     now: Millis,
 ) -> Option<NewJob> {
@@ -521,8 +526,15 @@ pub fn build_later_job(
         return None;
     }
     let at = (now.div_euclid(LATER_MS) + 1 + (1 << (n - 1))) * LATER_MS;
-    let mut j = build_replan_job(repo, decision);
-    j.idempotency_key = format!("build.plan:{decision}:later:{at}");
+    let mut j = match only {
+        Some((target, r_minor)) => build_built_job(repo, decision, target, r_minor),
+        None => build_replan_job(repo, decision),
+    };
+    if let Some(floor) = floor {
+        j.idempotency_key.push_str(&format!(":floor-{floor}"));
+        j.payload["floor"] = floor.into();
+    }
+    j.idempotency_key.push_str(&format!(":later:{at}"));
     j.payload["later"] = n.into();
     j.not_before = Some(at);
     Some(j)
@@ -541,15 +553,15 @@ pub fn build_held_job(repo: RepoId, decision: registry_types::id::DecisionId) ->
 }
 
 /// The next page of what the quarantine of the source `dependency` holds
-/// ([`build_held_job`]), after the source decision `after`.
+/// ([`build_held_job`]), after the build key `after`.
 pub fn build_holds_job(
     repo: RepoId,
     dependency: registry_types::id::DecisionId,
-    after: registry_types::id::DecisionId,
+    after: &str,
 ) -> NewJob {
     let mut j = build_plan_job(repo, dependency);
-    j.idempotency_key = format!("build.plan:{dependency}:holds:{after}");
-    j.payload["holds_after"] = after.to_string().into();
+    j.idempotency_key = format!("build.plan:{dependency}:holds:{}", key_part(after));
+    j.payload["holds_after"] = after.into();
     j
 }
 

@@ -5,6 +5,7 @@
 
 use registry_store::kinds::key_part;
 use registry_types::Digest;
+use registry_types::id::OrgId;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
@@ -68,6 +69,26 @@ pub fn rebuild_key(held: &str, holders: &[Digest]) -> String {
     format!("{}:r{marker}", base_of(held))
 }
 
+/// The key of a rebuild of a held binary that passes over a built one of
+/// another repository (7B-F792): `passed` was built with `missing`, which
+/// this repository, of the organisation `org`, does not publish. The shape is
+/// [`rebuild_key`]'s; the last line hashed is no digest, so the two never
+/// name one rebuild. Every repository of the organisation that lacks the same
+/// shares it, and another organisation adds no link to its chain (7B-F796).
+pub fn detour_key(passed: &str, missing: &[Digest], org: OrgId) -> String {
+    let mut sorted: Vec<String> = missing.iter().map(ToString::to_string).collect();
+    sorted.sort();
+    let mut h = Sha256::new();
+    h.update(passed.as_bytes());
+    for d in &sorted {
+        h.update(b"\n");
+        h.update(d.as_bytes());
+    }
+    h.update(format!("\nnot-published-in:{org}").as_bytes());
+    let marker = &hex::encode(h.finalize())[..32];
+    format!("{}:r{marker}", base_of(passed))
+}
+
 /// The six parts of a key: itself, unless it is a rebuild's.
 pub fn base_of(key: &str) -> &str {
     match key.rsplit_once(':') {
@@ -120,6 +141,41 @@ mod tests {
         assert_eq!(base_of(&linked), linked);
         assert!(other_image(&one, &key("sha256:bb")));
         assert!(!other_image(&one, &linked));
+    }
+
+    /// 7B-F792: a detour is one key for one view, and no other's.
+    #[test]
+    fn a_detour_names_what_is_missing_and_for_whom() {
+        let d = |n: u8| Digest::from_bytes([n; 32]);
+        let base = cache_key(
+            d(1),
+            "4.5",
+            "ubuntu-24.04",
+            "x86_64",
+            "sha256:aa",
+            &LinkingTo::new(),
+        );
+        let passed = rebuild_key(&base, &[d(2)]);
+        let org = |n: u8| -> OrgId {
+            format!("01900000-0000-7000-8000-0000000000{n:02}")
+                .parse()
+                .unwrap()
+        };
+        let key = detour_key(&passed, &[d(3), d(4)], org(1));
+        assert_eq!(key, detour_key(&passed, &[d(4), d(3)], org(1)));
+        assert_eq!(base_of(&key), base);
+        assert_eq!(key.split(':').count(), 8);
+        for other in [
+            detour_key(&passed, &[d(3), d(4)], org(2)),
+            detour_key(&passed, &[d(3)], org(1)),
+            detour_key(&base, &[d(3), d(4)], org(1)),
+            rebuild_key(&passed, &[d(3), d(4)]),
+            passed,
+        ] {
+            assert_ne!(key, other);
+        }
+        // Stored, as every key's text: see the next test.
+        assert_eq!(&key[base.len()..], ":r0a1a8603fabe0009ed0dea1f0d0a0a5c");
     }
 
     /// F513: a key's text is stored, and a build found by it. Any change

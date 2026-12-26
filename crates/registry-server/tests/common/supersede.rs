@@ -127,6 +127,8 @@ pub async fn supersede(
 pub struct Told {
     pub answer: Mutex<std::result::Result<ScriptAnswer, ScriptFault>>,
     pub asked: AtomicUsize,
+    /// The first so many are told to come back.
+    pub busy: AtomicUsize,
 }
 
 impl DecideRunner for Told {
@@ -138,16 +140,28 @@ impl DecideRunner for Told {
         _: &'a DecideScript,
         _: Value,
     ) -> BoxFuture<'a, std::result::Result<ScriptAnswer, ScriptFault>> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
+        let n = self.asked.fetch_add(1, Ordering::SeqCst);
+        if n < self.busy.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(Self::fault()) });
+        }
         Box::pin(async { self.answer.lock().unwrap().clone() })
     }
 }
 
 impl Told {
+    pub fn fault() -> ScriptFault {
+        ScriptFault {
+            code: "request.busy".into(),
+            message: "told to".into(),
+            transient: true,
+        }
+    }
+
     pub fn that(answer: std::result::Result<ScriptAnswer, ScriptFault>) -> Arc<Self> {
         Arc::new(Self {
             answer: Mutex::new(answer),
             asked: AtomicUsize::new(0),
+            busy: AtomicUsize::new(0),
         })
     }
 }

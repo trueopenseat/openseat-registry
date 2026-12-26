@@ -98,23 +98,29 @@ pub async fn what_holds_a_binary<S: Store>(s: &S) {
             let file = format!("ubuntu-24.04-x86_64/4.5/{file}");
             super::supersede::publish_built(s, repo, &source, &file, digest(n + 1)).await;
             if repo.id == r.id && *package != "five" {
-                sources.push(source.id);
+                sources.push((*package, source.id));
             }
         }
     }
-    sources.sort_by_key(ToString::to_string);
-
-    let page = async |after: Option<DecisionId>, limit| {
+    // In the order of the keys, `build:<package>` here.
+    sources.sort_by_key(|(package, _)| *package);
+    let sources: Vec<DecisionId> = sources.into_iter().map(|(_, id)| id).collect();
+    let page = async |after: &str, limit| {
         s.sources_built_with(r.id, digest(a), after, limit)
             .await
             .unwrap()
     };
-    assert_eq!(page(None, 10).await, sources);
-    let first = page(None, 3).await;
+    assert_eq!(page("", 10).await, (sources.clone(), None));
+    let (first, next) = page("", 3).await;
     assert_eq!(first, sources[..3]);
-    assert_eq!(page(first.last().copied(), 3).await, sources[3..]);
-    assert!(page(sources.last().copied(), 3).await.is_empty());
+    let next = next.expect("one is left");
+    assert_eq!(page(&next, 3).await, (sources[3..].to_vec(), None));
+    // One that ends with the last source is the last.
+    assert_eq!(page("", 4).await, (sources.clone(), None));
+    assert_eq!(page("build:zzz", 3).await, (vec![], None));
 
+    let missing = async |repo: &Repository, key: &str| s.build_missing(repo.id, key).await.unwrap();
+    assert!(missing(&r, "build:one").await.is_empty());
     let holders = async |repo: &Repository| s.build_holders(repo.id, "build:one").await.unwrap();
     assert!(holders(&r).await.is_empty(), "both are published");
     for (d, holds) in [
@@ -136,11 +142,23 @@ pub async fn what_holds_a_binary<S: Store>(s: &S) {
         .await
         .unwrap();
         assert_eq!(holders(&r).await, holds);
+        assert_eq!(missing(&r, "build:one").await, holds, "not published");
     }
     assert!(
         holders(&other).await.is_empty(),
         "each repository has its own"
     );
+    assert!(missing(&other, "build:one").await.is_empty());
+    // One the repository never had, and one whose decision, though it says
+    // `published`, is not current.
+    let gone = super::supersede::replaced(s, &other, 200).await;
+    built(s, "six", 30, &[a, 250, gone], Outbox::new(), 0)
+        .await
+        .unwrap();
+    let mut absent = vec![digest(gone), digest(250)];
+    absent.sort_by_key(ToString::to_string);
+    assert_eq!(missing(&other, "build:six").await, absent);
+    assert!(missing(&other, "build:none").await.is_empty());
 }
 
 /// Ruling F786: the same refusal at every plan is one event; another reason,

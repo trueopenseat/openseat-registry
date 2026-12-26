@@ -61,6 +61,13 @@ async fn source_and_binary<S: Store>(s: &S, repo: &Repository, n: u8) -> (Decisi
     (source, built)
 }
 
+/// The digest of a binary in `repo` that another replaced (of three from `n`).
+pub(super) async fn replaced<S: Store>(s: &S, repo: &Repository, n: u8) -> u8 {
+    let (_, old) = source_and_binary(s, repo, n).await;
+    supersede(s, &by_new(repo, &old, digest(n + 2)), T0 + 5).await;
+    n + 1
+}
+
 /// A rebuild of bytes `d` over `old` as the caller read it.
 fn by_new(repo: &Repository, old: &Decision, d: Digest) -> SupersedeWrite {
     let mut w = stage_write(repo, &old.package, &old.version, d);

@@ -910,16 +910,26 @@ pub trait BuildRepo: Send + Sync {
         &self,
         decision: DecisionId,
     ) -> impl Future<Output = StoreResult<Option<Digest>>> + Send;
+    /// The dependencies recorded for the built key `cache_key` that have no
+    /// current `published` decision in `repo`, sorted: its binary may not be
+    /// published there (E06 story 6.7, 7B-F792).
+    fn build_missing(
+        &self,
+        repo: RepoId,
+        cache_key: &str,
+    ) -> impl Future<Output = StoreResult<Vec<Digest>>> + Send;
     /// The source decisions whose current binaries in `repo` were built with
-    /// `digest`, by id, after `after` (E06 story 6.7, ruling F785): what its
-    /// quarantine holds there.
+    /// `digest` (E06 story 6.7, ruling F785): what its quarantine holds
+    /// there. In the order of the build keys, which begin with the source,
+    /// after the key `after` (empty: from the first): at most `limit`
+    /// sources, and the key to go on after when there may be more.
     fn sources_built_with(
         &self,
         repo: RepoId,
         digest: Digest,
-        after: Option<DecisionId>,
-        limit: i64,
-    ) -> impl Future<Output = StoreResult<Vec<DecisionId>>> + Send;
+        after: &str,
+        limit: usize,
+    ) -> impl Future<Output = StoreResult<(Vec<DecisionId>, Option<String>)>> + Send;
     /// The packages of `repo` holding a current derived binary built with
     /// the dependency `digest` (their listings follow its quarantine).
     fn derived_packages_built_with(

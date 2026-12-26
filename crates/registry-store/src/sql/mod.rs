@@ -1019,7 +1019,7 @@ mod tests {
             }
         }
         let chosen = [
-            ("build.rs", 12),
+            ("build.rs", 13),
             ("imports.rs", 1),
             ("jobs.rs", 1),
             ("lifecycle.rs", 14),
@@ -1031,5 +1031,41 @@ mod tests {
             chosen.map(|(f, n)| (f.to_owned(), n)).into(),
             "a query with `current = 1` came or went: see this test's comment"
         );
+    }
+
+    /// Story 6.7: what the planner asks for each binary that a quarantine
+    /// holds, and for each page of them, reads no table whole whatever the
+    /// store holds. (On Postgres, whose plans depend on the data, the walk was
+    /// measured: see the plan of the story.)
+    #[tokio::test]
+    async fn what_a_quarantine_asks_has_its_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.db");
+        let target = StoreTarget::Sqlite { path, readers: 1 };
+        let s = SqlStore::open(&target, 1).await.unwrap();
+        for sql in [
+            build::HOLDERS.to_owned(),
+            build::MISSING.to_owned(),
+            build::built_with_sql(false),
+            build::built_with_sql(true),
+        ] {
+            let sql = (1..4).fold(sql, |q, n| q.replace(&format!("${n}"), "'1'"));
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                .fetch_all(&s.readers)
+                .await
+                .unwrap();
+            let plan: Vec<String> = rows.iter().map(|r| get(r, "detail").unwrap()).collect();
+            assert!(plan.iter().any(|l| l.contains("SEARCH")), "{plan:#?}");
+            // The window itself (`w`) is read whole.
+            let scans = plan
+                .iter()
+                .filter(|l| l.starts_with("SCAN") && *l != "SCAN w");
+            assert_eq!(scans.count(), 0, "{plan:#?}");
+            // Of many builds, in the order of the keys, with nothing to sort.
+            if sql.contains("|| ''") {
+                let by = plan.iter().find(|l| l.contains("build_deps")).unwrap();
+                assert!(by.contains("(cache_key>?)"), "{plan:#?}");
+            }
+        }
     }
 }

@@ -22,7 +22,7 @@ use registry_types::{DecisionState, Digest, Error, RegistryCode, Result};
 use serde_json::{Value, json};
 
 /// The most sources one commit plans again for a quarantine.
-const HELD_PAGE: i64 = 200;
+const HELD_PAGE: usize = 200;
 
 /// How often a replacement is tried again at once.
 const TRIES: u64 = 3;
@@ -58,6 +58,15 @@ pub(crate) enum Place {
     /// their way, or no build's.
     Taken,
     Held(Box<Holder>),
+}
+
+/// The key a repository wants ([`Builds::wanted`]).
+pub(crate) struct Wanted {
+    pub key: String,
+    /// What is recorded of it.
+    pub stored: Option<BuildKey>,
+    /// It passes over another repository's rebuild.
+    pub detour: bool,
 }
 
 /// What came of a replacement.
@@ -138,29 +147,49 @@ impl<S: Store + Send + Sync> Builds<S> {
 
     /// The key `repo` wants where the inputs give `base`, with what is
     /// recorded of it: `base`, or, while a built one would be held here, the
-    /// rebuild that avoids what holds it. `None` after
-    /// [`key::MAX_REBUILDS`] of them: the file name stays as it is.
+    /// rebuild that avoids what holds it. A built one that this repository may
+    /// not publish, for want of a dependency another repository built it with,
+    /// is passed over by a detour (7B-F792): only on the way to a rebuild of a
+    /// binary that is held here, which is `held`, or `base`'s once the walk is
+    /// past it. `None` after [`key::MAX_REBUILDS`] links.
     pub(crate) async fn wanted(
         &self,
         repo: &Repository,
         base: &str,
-    ) -> Result<Option<(String, Option<BuildKey>)>> {
-        let mut wanted = base.to_owned();
+        held: bool,
+    ) -> Result<Option<Wanted>> {
+        let mut key = base.to_owned();
+        let mut detour = false;
         for _ in 0..=key::MAX_REBUILDS {
-            let stored = self.store.build_key(&wanted).await?;
-            if !stored
+            let stored = self.store.build_key(&key).await?;
+            let built = stored
                 .as_ref()
-                .is_some_and(|k| k.state == BuildState::Built)
-            {
-                return Ok(Some((wanted, stored)));
+                .is_some_and(|k| k.state == BuildState::Built);
+            if built {
+                let held_by = self.store.build_holders(repo.id, &key).await?;
+                if !held_by.is_empty() {
+                    key = key::rebuild_key(&key, &held_by);
+                    detour = false;
+                    continue;
+                }
+                if held || key != base {
+                    let missing = self.store.build_missing(repo.id, &key).await?;
+                    if !missing.is_empty() {
+                        // Not told anywhere: they may be another
+                        // organisation's (7B-F796).
+                        key = key::detour_key(&key, &missing, repo.org_id);
+                        detour = true;
+                        continue;
+                    }
+                }
             }
-            let held_by = self.store.build_holders(repo.id, &wanted).await?;
-            if held_by.is_empty() {
-                return Ok(Some((wanted, stored)));
-            }
-            wanted = key::rebuild_key(&wanted, &held_by);
+            return Ok(Some(Wanted {
+                key,
+                stored,
+                detour,
+            }));
         }
-        tracing::warn!(repo = %repo.id, key = %base, max = key::MAX_REBUILDS, event = "build.rebuilds_exhausted", "not rebuilt again: every rebuild so far is held by a quarantined dependency");
+        tracing::warn!(repo = %repo.id, key = %base, max = key::MAX_REBUILDS, event = "build.rebuilds_exhausted", "not rebuilt again: every rebuild so far is held by a quarantined dependency, or built with one that is not published here");
         Ok(None)
     }
 
@@ -176,12 +205,15 @@ impl<S: Store + Send + Sync> Builds<S> {
     /// `repo` over, if it may be published there: its dependencies are, and
     /// what is known of its bytes allows it. Whatever refuses it leaves the
     /// old one, and fails no key but for bytes the repository type refuses.
+    /// A policy that cannot be asked now is asked again at once only if it
+    /// `waits`.
     pub(crate) async fn replace(
         &self,
         repo: &Repository,
         old: &Holder,
         k: &BuildKey,
         base: &str,
+        waits: bool,
     ) -> Result<Replaced> {
         let Some((binary, _)) = k.binary else {
             return Ok(Replaced::Left);
@@ -195,7 +227,13 @@ impl<S: Store + Send + Sync> Builds<S> {
             .await?;
         if !publishable.iter().any(|(_, r)| r.id == repo.id) {
             tracing::info!(key = %k.cache_key, repo = %repo.id, event = "build.reuse_refused", "a dependency the rebuild was built with is not published in this repository; it keeps the binary it has");
-            return Ok(Replaced::Left);
+            // For a held one the walk asked for them all: one left
+            // `published` since, and the next walk goes round it.
+            return Ok(if old.serves() {
+                Replaced::Left
+            } else {
+                Replaced::Later(None)
+            });
         }
         let at = (
             k.package.as_str(),
@@ -244,6 +282,9 @@ impl<S: Store + Send + Sync> Builds<S> {
                 },
                 RegistryCode::PolicyEvaluationFailed if is_transient(&refused) => {
                     unjudged = Some(refusal(refused.code, &refused));
+                    if !waits {
+                        break;
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(100 * n)).await;
                 }
                 RegistryCode::ArtifactInvalid | RegistryCode::RequestTooLarge => {
@@ -281,27 +322,24 @@ impl<S: Store + Send + Sync> Builds<S> {
 
     /// The re-plans of the sources whose binaries in `repo` the quarantine
     /// of `dependency` (the decision of `digest`) holds, a page after
-    /// `after`, and the job of the next page (ruling F785).
+    /// the build key `after`, and the job of the next page (ruling F785).
     pub(crate) async fn plans_of_held(
         &self,
         repo: registry_types::id::RepoId,
         dependency: DecisionId,
         digest: Digest,
-        after: Option<DecisionId>,
+        after: &str,
     ) -> Result<Outbox> {
         let mut ob = Outbox::new();
-        let page = self
+        let (page, next) = self
             .store
             .sources_built_with(repo, digest, after, HELD_PAGE)
             .await?;
-        for source in &page {
-            ob.job(build_held_job(repo, *source));
+        for source in page {
+            ob.job(build_held_job(repo, source));
         }
-        if let Some(last) = page
-            .last()
-            .filter(|_| i64::try_from(page.len()).is_ok_and(|n| n >= HELD_PAGE))
-        {
-            ob.job(build_holds_job(repo, dependency, *last));
+        if let Some(next) = next {
+            ob.job(build_holds_job(repo, dependency, &next));
         }
         Ok(ob)
     }
@@ -319,6 +357,34 @@ impl<S: Store + Send + Sync> Builds<S> {
             .await?;
         Ok(())
     }
+}
+
+/// The audit event of the held binary `old` that no rebuild may replace
+/// ([`Builds::wanted`] found none). It names nothing of other repositories.
+pub(crate) fn exhausted_event(repo: &Repository, old: &Holder) -> NewEvent {
+    let d = &old.decision;
+    let code = RegistryCode::BuildRebuildsExhausted.as_str();
+    let mut ev = NewEvent::new(
+        registry_types::event::BINARY_SUPERSEDE_REFUSED,
+        &registry_types::Principal::system(),
+        registry_types::event::subject::DECISION,
+        d.id,
+        json!({
+            "package": d.package,
+            "version": d.version,
+            "filename": d.filename,
+            "served_digest": old.digest.to_string(),
+            "served_key": old.key.cache_key,
+            "cause": SupersedeCause::DependencyHold.as_str(),
+            "code": code,
+            "remedy": "clear the quarantined dependency, publish another version of a dependency here, or publish a new version of the package",
+        }),
+    )
+    .repo(repo.org_id, repo.id)
+    .digest(old.digest)
+    .package(&d.package);
+    ev.reason = Some(code.to_owned());
+    ev
 }
 
 /// The audit event of a rebuild `k` (bytes `new`) that may not replace `old`.

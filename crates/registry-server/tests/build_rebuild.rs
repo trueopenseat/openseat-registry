@@ -23,7 +23,7 @@ use common::supersede::{HookClock, Told, asks_a_script, digest, digest_of, holde
 use registry_blob::BlobStore;
 use registry_build::Builds;
 use registry_lifecycle::Lifecycle;
-use registry_lifecycle::policy::{BoxFuture, ScriptAnswer, ScriptFault};
+use registry_lifecycle::policy::{BoxFuture, ScriptAnswer};
 use registry_repo::Repos;
 use registry_runner::Runner;
 use registry_runner::config::RunnerConfig;
@@ -1284,11 +1284,7 @@ async fn a_policy_that_is_busy_ends_no_plan_and_no_loop() {
             word(&reg, bytes, "clean", json!([])).await;
         }
         asks_a_script(&reg, "cran").await;
-        let told = Told::that(Err(ScriptFault {
-            code: "request.busy".into(),
-            message: "told to".into(),
-            transient: true,
-        }));
+        let told = Told::that(Err(Told::fault()));
         let st = reg.state();
         let lc = lifecycle(&reg, clock.clone()).decide_runner(told.clone());
         let builds = builds_by(&reg, lc, clock.clone());
@@ -1313,14 +1309,19 @@ async fn a_policy_that_is_busy_ends_no_plan_and_no_loop() {
             job.payload = payload;
         }
         assert!(waits.windows(2).all(|w| w[0] < w[1]), "{waits:?}");
+        // The last: nobody comes back for either, so each is tried, the
+        // second once, and both are told of.
         let ob = builds.plan(&job).await.unwrap();
+        assert_eq!(told.asked.swap(0, Ordering::SeqCst), 4, "{b:?}");
         assert!(next(&ob).is_none(), "{b:?}: not again by itself");
-        assert_eq!(refusals(&ob), 1);
+        assert_eq!(refusals(&ob), 2, "{b:?}");
         st.store.write_outbox(ob, clock.now()).await.unwrap();
-        let e = refused(&reg, "appd").await;
-        assert_eq!(e.len(), 1, "{e:#?}");
-        assert_eq!(e[0]["code"], "policy.evaluation_failed");
-        assert!(superseded(&reg, 0, "appd").await.is_empty());
+        for p in ["appd", "appr"] {
+            let e = refused(&reg, p).await;
+            assert_eq!(e.len(), 1, "{e:#?}");
+            assert_eq!(e[0]["code"], "policy.evaluation_failed");
+            assert!(superseded(&reg, 0, p).await.is_empty());
+        }
 
         *told.answer.lock().unwrap() = Ok(ScriptAnswer::Allow);
         let ob = builds.plan(&replan(&reg, &appr).await).await.unwrap();
@@ -1330,5 +1331,624 @@ async fn a_policy_that_is_busy_ends_no_plan_and_no_loop() {
         }
         drop((builds, st));
         reg.stop().await;
+    }
+}
+
+/// Review of the planner, S3: the last delayed plan of a package takes in its
+/// ready rebuild although the policy still cannot be asked about a dependency
+/// of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dependency_that_is_never_judged_holds_no_dependant_up() {
+    for b in backends() {
+        let (reg, clock, [_, appr], news) = two_waiting(b).await;
+        for bytes in &news {
+            word(&reg, bytes, "clean", json!([])).await;
+        }
+        asks_a_script(&reg, "cran").await;
+        let told = Told::that(Ok(ScriptAnswer::Allow));
+        let lc = lifecycle(&reg, clock.clone()).decide_runner(told.clone());
+        let builds = builds_by(&reg, lc, clock.clone());
+        let mut job = replan(&reg, &appr).await;
+        let first = body(&reg, &live("appd")).await;
+        for later in [0, MAX_LATER] {
+            told.asked.store(0, Ordering::SeqCst);
+            told.busy.store(3, Ordering::SeqCst);
+            job.payload["later"] = json!(later);
+            let ob = builds.plan(&job).await.unwrap();
+            let replaced = body(&reg, &live("appr")).await == news[1];
+            assert_eq!(replaced, later == MAX_LATER, "{b:?} {later}");
+            assert!(body(&reg, &live("appd")).await == first, "{b:?}");
+            let refused: Vec<_> = ob
+                .builds
+                .iter()
+                .filter_map(|w| match w {
+                    BuildWrite::Refused(e) => e.package.as_deref(),
+                    _ => None,
+                })
+                .collect();
+            let expected: &[&str] = if replaced { &["appd"] } else { &[] };
+            assert_eq!(refused, expected, "{b:?} {later}");
+        }
+        drop(builds);
+        reg.stop().await;
+    }
+}
+
+/// Review of the planner, S2: a plan that comes back asks for no more than the
+/// one it repeats. One of a quarantine or of the scope pass stays in the
+/// backlog's band, inside the budget; one of a built binary keeps to its
+/// target and R minor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_that_comes_back_asks_for_no_more() {
+    for b in backends() {
+        let (reg, clock, _, news) = two_waiting(b).await;
+        for bytes in &news {
+            word(&reg, bytes, "clean", json!([])).await;
+        }
+        asks_a_script(&reg, "cran").await;
+        sched::resume(&reg).await;
+        // Its closure has `appd`, whose rebuild cannot be judged; it was
+        // built already for the server, which has a policy that answers.
+        let st = reg.state();
+        quiet(&reg).await;
+        let appx = publish(&reg, "cran", "appx", "1.0", "Imports: appd\n").await;
+        quiet(&reg).await;
+        sql(
+            &reg,
+            "DELETE FROM jobs WHERE kind = 'build' AND state = 'queued'",
+        )
+        .await;
+        sched::stand_down(&reg).await;
+        // The earlier image's binary holds the name again.
+        let new = holder(&reg, "cran", "appd", &file("appd")).await;
+        assert_eq!(digest_of(&reg, &new).await, digest(&news[0]));
+        let src = holder(&reg, "cran", "appd", "appd_1.0.tar.gz").await;
+        let src = digest_of(&reg, &src).await;
+        let keys = st.store.builds_of_source(src).await.unwrap();
+        let old = keys
+            .iter()
+            .filter_map(|k| k.binary)
+            .find(|(d, _)| *d != digest(&news[0]))
+            .unwrap()
+            .0;
+        let repo = common::supersede::repository(&reg, "cran").await;
+        let why = common::supersede::why(registry_repo::SupersedeCause::Image);
+        st.repos
+            .supersede_derived(&repo, &new, old, &why)
+            .await
+            .unwrap();
+
+        let told = Told::that(Err(Told::fault()));
+        let lc = lifecycle(&reg, clock.clone()).decide_runner(told);
+        let builds = builds_by(&reg, lc, clock.clone());
+        let band = |ob: &Outbox| {
+            let mut of = ob.jobs.iter().filter(|j| j.kind == "build");
+            let found = of.find(|j| j.payload["source"]["package"] == "appx");
+            found.map(|j| j.priority)
+        };
+        let built = json!({ "target": TARGET, "r_minor": "4.5" });
+        let mut keys = Vec::new();
+        for (floor, built, expected) in [
+            (Value::Null, Value::Null, priority::BUILD),
+            (json!(63), Value::Null, priority::BUILD_BACKLOG),
+            (Value::Null, built.clone(), priority::BUILD),
+            (json!(63), built, priority::BUILD_BACKLOG),
+        ] {
+            let mut job = replan(&reg, &appx).await;
+            job.payload["floor"] = floor.clone();
+            job.payload["built"] = built.clone();
+            for n in 1..=2 {
+                let ob = builds.plan(&job).await.unwrap();
+                assert_eq!(band(&ob), Some(expected), "{b:?} {floor} {built} {n}");
+                let mut later = ob.jobs.iter().filter(|j| j.payload["later"] == n);
+                let later = later.next().expect("it comes back");
+                assert_eq!(later.payload["built"], built, "{b:?}");
+                keys.push(later.idempotency_key.clone());
+                job.payload = later.payload.clone();
+            }
+        }
+        let n = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), n, "{b:?}: different plans, different jobs");
+        drop((builds, st));
+        reg.stop().await;
+    }
+}
+
+/// Review of the planner, M3: a plan read its dependencies' versions, then one
+/// was published and another plan put the binary built with it in place (its
+/// build was there already, for another repository). The first plan does not
+/// put the older binary back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_overtaken_by_a_publication_puts_nothing_back() {
+    for b in backends() {
+        let (reg, clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        let mut linker = String::new();
+        for r in ["other", "cran"] {
+            sched::hosted(&reg, r).await;
+            publish(&reg, r, "zzz", "1.0", "").await;
+            publish(&reg, r, "aaa", "1.0", "LinkingTo: zzz\n").await;
+            publish(&reg, r, "rcpplike", "1.0", "").await;
+            let extra = "Imports: aaa\nLinkingTo: rcpplike\n";
+            linker = publish(&reg, r, "linker", "1.0", extra).await;
+        }
+        quiet(&reg).await;
+        build_on(&reg, image("4.5"), "4.5.1").await;
+        let first = body(&reg, &live("linker")).await;
+        publish(&reg, "other", "rcpplike", "1.1", "").await;
+        quiet(&reg).await;
+        build_on(&reg, image("4.5"), "4.5.2").await;
+        let other = binary_path("other", "4.5", "linker", "1.0");
+        let second = body(&reg, &other).await;
+        assert!(second != first);
+        assert!(body(&reg, &live("linker")).await == first);
+        // `aaa` waits for a rebuild: the plan looks at the clock for it,
+        // after it read the closure and before it comes to `linker`.
+        publish(&reg, "cran", "zzz", "1.1", "").await;
+        wait_builds(&reg, 30, |j| of(j, "aaa").len() == 2).await;
+        quiet(&reg).await;
+
+        let job = replan(&reg, &linker).await;
+        let looked = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (seen, at) = (looked.clone(), live("linker"));
+        let (base, token, http) = (reg.base.clone(), reg.token.clone(), reg.http.clone());
+        let expected = second.clone();
+        let mut hook: Option<BoxFuture<'static, ()>> = Some(Box::pin(async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let bytes = registry_eco_r::fixture::source_package("rcpplike", "1.1", "");
+            let path = "/default/cran/src/contrib/rcpplike_1.1.tar.gz";
+            let put = http.put(format!("{base}{path}")).bearer_auth(token);
+            let r = put.body(bytes).send().await.unwrap();
+            assert!(r.status().is_success());
+            let until = Instant::now() + Duration::from_secs(60);
+            loop {
+                let r = http.get(format!("{base}{at}")).send().await.unwrap();
+                if r.bytes().await.unwrap() == expected {
+                    break;
+                }
+                assert!(Instant::now() < until, "never replaced");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            tx.send(()).unwrap();
+        }));
+        let hooked = Arc::new(HookClock {
+            inner: clock.clone(),
+            hook: std::sync::Mutex::new(Box::new(move || hook.take())),
+        });
+        let builds = builds_by(&reg, lifecycle(&reg, clock.clone()), hooked);
+        let ob = builds.plan(&job).await.unwrap();
+        assert_eq!(looked.load(Ordering::SeqCst), 1);
+        rx.try_recv().expect("overtaken while it ran");
+        assert!(
+            body(&reg, &live("linker")).await == second,
+            "{b:?}: put back"
+        );
+        let again = ob.jobs.iter().any(|j| j.payload["later"].is_number());
+        assert!(again, "{b:?}: it looks again");
+        assert_eq!(superseded(&reg, 0, "linker").await.len(), 2, "one each");
+        drop(builds);
+        reg.stop().await;
+    }
+}
+
+fn at(repo: &str) -> String {
+    binary_path(repo, "4.5", "appr", "1.0")
+}
+
+/// `appr` (imports `depq`) and `depq` 1.0 in `repo`; their decisions,
+/// `depq`'s first.
+async fn app_in(reg: &Reg, repo: &str) -> [String; 2] {
+    sched::hosted(reg, repo).await;
+    let dep = publish(reg, repo, "depq", "1.0", "").await;
+    let app = publish(reg, repo, "appr", "1.0", "Imports: depq\n").await;
+    [dep, app]
+}
+
+/// The supersessions of `appr` in the repository `repo`: (cause, new key).
+async fn causes(reg: &Reg, repo: &str) -> Vec<(String, String)> {
+    let id = common::supersede::repository(reg, repo).await.id;
+    let mut events = reg.events(0).await;
+    events.retain(|e| {
+        e["type"] == "binary.superseded"
+            && e["repo_id"] == id.to_string()
+            && e["payload"]["package"] == "appr"
+    });
+    let text = |e: &Value, k: &str| e["payload"][k].as_str().unwrap().to_owned();
+    events
+        .iter()
+        .map(|e| (text(e, "cause"), text(e, "new_key")))
+        .collect()
+}
+
+/// The versions of `depq` that the builds of `appr` were queued with.
+fn with_deps(jobs: &[Value]) -> Vec<&str> {
+    of(jobs, "appr")
+        .iter()
+        .map(|j| j["payload"]["deps"][0]["version"].as_str().unwrap())
+        .collect()
+}
+
+/// `cran` and `other` hold the same `appr` 1.0, built with `depq` 1.0; `cran`
+/// has `depq` 1.1 beside it and `other` 1.2, all built. Their decisions, as
+/// [`app_in`] gives them.
+async fn two_views(reg: &Reg) -> [[String; 2]; 2] {
+    let cran = app_in(reg, "cran").await;
+    let other = app_in(reg, "other").await;
+    quiet(reg).await;
+    build_on(reg, image("4.5"), "4.5.1").await;
+    publish(reg, "cran", "depq", "1.1", "").await;
+    publish(reg, "other", "depq", "1.2", "").await;
+    quiet(reg).await;
+    build_on(reg, image("4.5"), "4.5.1").await;
+    [cran, other]
+}
+
+/// Rulings 7B-F791, F792 and F796: two repositories hold a binary for one
+/// quarantined dependency and have another version of it each. Each gets a
+/// binary built with its own; a repository of the same organisation that lacks
+/// the same shares the second, and one of another organisation builds a third.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_with_a_version_not_here_is_passed_over() {
+    for b in backends() {
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        let [cran, other] = two_views(&reg).await;
+        let third = app_in(&reg, "third").await;
+        publish(&reg, "third", "depq", "1.1", "").await;
+        let far = far_away(&reg).await;
+        quiet(&reg).await;
+        build_on(&reg, image("4.5"), "4.5.1").await;
+        let first = body(&reg, &at("cran")).await;
+        moved(&reg, &other[0], "quarantine", "quarantined").await;
+        build_on(&reg, image("4.5"), "4.5.2").await;
+        let theirs = body(&reg, &at("other")).await;
+        assert!(theirs != first);
+
+        moved(&reg, &cran[0], "quarantine", "quarantined").await;
+        let jobs = reg.jobs("build").await;
+        assert_eq!(with_deps(&jobs), ["1.0", "1.2", "1.1"], "{b:?}");
+        let mine = job_of(&jobs, "appr", "queued");
+        assert_eq!(mine["priority"], priority::BUILD_BACKLOG);
+        build_on(&reg, image("4.5"), "4.5.3").await;
+        let ours = body(&reg, &at("cran")).await;
+        assert!(ours != theirs && ours != first, "{b:?}: with 1.1");
+        assert!(body(&reg, &at("other")).await == theirs, "{b:?}");
+        let (a, o) = (causes(&reg, "cran").await, causes(&reg, "other").await);
+        for c in [&a, &o] {
+            assert_eq!(c.len(), 1, "{b:?}: {c:?}");
+            assert_eq!(c[0].0, "dependency_hold");
+        }
+        assert_ne!(a[0].1, o[0].1);
+        assert_eq!(a[0].1.split(':').count(), 8, "{}", a[0].1);
+
+        // Planned again nothing more is made, by either.
+        for id in [&cran[1], &other[1]] {
+            planned_again(&reg, id).await;
+        }
+        // The same view: the same rebuild, and no build.
+        moved(&reg, &third[0], "quarantine", "quarantined").await;
+        assert_eq!(of(&reg.jobs("build").await, "appr").len(), 3, "{b:?}");
+        assert!(body(&reg, &at("third")).await == ours, "{b:?}: shared");
+        // The same view in another organisation: a rebuild of its own.
+        moved(&reg, &far, "quarantine", "quarantined").await;
+        let jobs = reg.jobs("build").await;
+        assert_eq!(with_deps(&jobs), ["1.0", "1.2", "1.1", "1.1"], "{b:?}");
+        assert_ne!(
+            job_of(&jobs, "appr", "queued")["idempotency_key"],
+            a[0].1.as_str()
+        );
+        build_on(&reg, image("4.5"), "4.5.4").await;
+        let path = at("far").replacen("/default/", "/second/", 1);
+        let far = body(&reg, &path).await;
+        assert!(far != ours && far != theirs, "{b:?}");
+        // Whatever was told, it names no version of another repository.
+        let told = refused(&reg, "appr").await;
+        assert!(told.is_empty(), "{told:#?}");
+        reg.stop().await;
+    }
+}
+
+/// `second/far`: `appr` 1.0 with `depq` 1.0 and 1.1; `depq` 1.0's decision.
+async fn far_away(reg: &Reg) -> String {
+    let r = reg.post("/api/v1/orgs", json!({ "name": "second" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let repo = json!({ "name": "far", "kind": "hosted", "repo_type": "cran",
+        "visibility": "public", "config": {} });
+    let r = reg.post("/api/v1/orgs/second/repos", repo).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let mut first = None;
+    for (p, v, extra) in [
+        ("depq", "1.0", ""),
+        ("appr", "1.0", "Imports: depq\n"),
+        ("depq", "1.1", ""),
+    ] {
+        let bytes = registry_eco_r::fixture::source_package(p, v, extra);
+        let path = format!("/second/far/src/contrib/{p}_{v}.tar.gz");
+        let r = reg.put(&path, bytes, &[]).await;
+        assert!(r.status.is_success(), "{}", common::build::text(&r));
+        let id = r.json()["decision_id"].as_str().unwrap().to_owned();
+        reg.wait_state(&id, "published").await;
+        first.get_or_insert(id);
+    }
+    first.unwrap()
+}
+
+/// 7B-F793: the version the shared rebuild was built with comes while the
+/// repository's own waits to be built. It is served one of the two, and
+/// nothing is refused; two plans at once ask for one build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_of_another_repository_becomes_usable() {
+    for b in backends() {
+        let (reg, clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        let [cran, other] = two_views(&reg).await;
+        moved(&reg, &other[0], "quarantine", "quarantined").await;
+        build_on(&reg, image("4.5"), "4.5.2").await;
+        let theirs = body(&reg, &at("other")).await;
+        moved(&reg, &cran[0], "quarantine", "quarantined").await;
+        sql(
+            &reg,
+            "DELETE FROM jobs WHERE kind = 'build' AND state = 'queued'",
+        )
+        .await;
+        let st = reg.state();
+        let job = replan(&reg, &cran[1]).await;
+        let (one, two) = tokio::join!(st.builds.plan(&job), st.builds.plan(&job));
+        for ob in [one.unwrap(), two.unwrap()] {
+            st.store.write_outbox(ob, clock.now()).await.unwrap();
+        }
+        assert_eq!(of(&reg.jobs("build").await, "appr").len(), 3, "{b:?}");
+        publish(&reg, "cran", "depq", "1.2", "").await;
+        quiet(&reg).await;
+        build_on(&reg, image("4.5"), "4.5.3").await;
+        let ours = body(&reg, &at("cran")).await;
+        assert!(ours == theirs, "{b:?}: usable by then, and the earlier one");
+        assert_eq!(causes(&reg, "cran").await.len(), 1);
+        assert!(refused(&reg, "appr").await.is_empty());
+        drop(st);
+        reg.stop().await;
+    }
+}
+
+/// 7B-F792, condition 4: the plan that another repository's rebuild brings
+/// asks for this one's own in the backlog's band, inside the budget; a client
+/// that asks for it raises it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passed_over_rebuild_stays_inside_the_budget() {
+    for b in backends() {
+        let t0 = midnight() + 10 * HOUR;
+        let build = format!("{BUDGET}{POLICY}");
+        let (reg, clock) = sched::start(b, &["4.5"], &build, "", Some(t0)).await;
+        let [cran, other] = two_views(&reg).await;
+        // Both held before one is built: the second waits for the first's.
+        for d in [&other[0], &cran[0]] {
+            moved(&reg, d, "quarantine", "quarantined").await;
+        }
+        assert_eq!(with_deps(&reg.jobs("build").await), ["1.0", "1.2"]);
+        let (runner, _fake, _work) = runner(&reg, image("4.5"), "4.5.2").await;
+        assert_eq!(run_one(&reg, &runner).await.as_deref(), Some("appr"));
+        quiet(&reg).await;
+        let jobs = reg.jobs("build").await;
+        assert_eq!(with_deps(&jobs), ["1.0", "1.2", "1.1"], "{b:?}");
+        let band = |jobs: &[Value]| job_of(jobs, "appr", "queued")["priority"].clone();
+        assert_eq!(band(&jobs), priority::BUILD_BACKLOG, "{b:?}");
+        spend_the_day(&reg, &clock).await;
+        let seen = all_leased(&reg).await;
+        assert!(seen.contains(&"spender".to_owned()), "{b:?}: {seen:?}");
+        assert!(!seen.contains(&"appr".to_owned()), "{b:?}: {seen:?}");
+        refused_for_a_dependency(&reg, &ppm_path("cran", "appr", "1.0")).await;
+        wait_builds(&reg, 30, |j| band(j) == priority::BUILD_ON_DEMAND).await;
+        let seen = all_leased(&reg).await;
+        assert!(seen.contains(&"appr".to_owned()), "{b:?}: {seen:?}");
+        reg.stop().await;
+    }
+}
+
+/// 7B-F795: every rebuild a repository could use is held or built with what it
+/// does not publish. That is told once, without a word of what is missing, and
+/// nothing more is built. A version that one of them was built with, published
+/// here, brings that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_used_up_is_told_and_tried_again() {
+    use registry_build::key::{MAX_REBUILDS, detour_key, rebuild_key};
+    for b in backends() {
+        let (reg, _clock) = sched::start(b, &["4.5"], POLICY, "", None).await;
+        let [cran, other] = two_views(&reg).await;
+        moved(&reg, &other[0], "quarantine", "quarantined").await;
+        build_on(&reg, image("4.5"), "4.5.2").await;
+        let theirs = body(&reg, &at("other")).await;
+        let source = |v: &str| {
+            let bytes = registry_eco_r::fixture::source_package("depq", v, "");
+            digest(&bytes)
+        };
+        let jobs = reg.jobs("build").await;
+        let base = of(&jobs, "appr")[0]["idempotency_key"].as_str().unwrap();
+        let base = base.to_owned();
+        let org = common::supersede::repository(&reg, "cran").await.org_id;
+        // Seven more links, each built with a version nobody publishes here.
+        let first = rebuild_key(&base, &[source("1.0")]);
+        let mut passed = first.clone();
+        let mut missing = source("1.2");
+        let mut db = common::writable_db(&reg).await;
+        for i in 1..MAX_REBUILDS {
+            let key = detour_key(&passed, &[missing], org);
+            let binary = format!("sha256:{:064x}", 0xabc0 + i);
+            missing = source(&format!("9.{i}"));
+            let set = [("cache_key", key.clone()), ("binary_digest", binary)];
+            copy(&mut db, "build_keys", ("cache_key", &first), &set).await;
+            let set = [("cache_key", key.clone()), ("digest", missing.to_string())];
+            copy(&mut db, "build_deps", ("cache_key", &first), &set).await;
+            passed = key;
+        }
+        db.close().await.unwrap();
+        let builds = of(&jobs, "appr").len();
+
+        moved(&reg, &cran[0], "quarantine", "quarantined").await;
+        for _ in 0..2 {
+            planned_again(&reg, &cran[1]).await;
+        }
+        assert_eq!(of(&reg.jobs("build").await, "appr").len(), builds, "{b:?}");
+        assert_eq!(reg.get(&at("cran")).await.status, StatusCode::FORBIDDEN);
+        let told = refused(&reg, "appr").await;
+        assert_eq!(told.len(), 1, "{b:?}: {told:#?}");
+        let e = &told[0];
+        assert_eq!(e["code"], "build.rebuilds_exhausted");
+        assert_eq!(e["cause"], "dependency_hold");
+        assert_eq!(e["filename"], file("appr"));
+        assert_eq!(e["served_key"], base.as_str());
+        let text = e.to_string();
+        for v in ["1.2", "9.1", "9.7"] {
+            assert!(!text.contains(&source(v).to_string()), "{text}");
+        }
+
+        publish(&reg, "cran", "depq", "1.2", "").await;
+        quiet(&reg).await;
+        reg.settle().await;
+        assert!(body(&reg, &at("cran")).await == theirs, "{b:?}");
+        assert_eq!(of(&reg.jobs("build").await, "appr").len(), builds);
+        reg.stop().await;
+    }
+}
+
+/// 7B-F794: only a held binary's rebuild is passed over. What another
+/// repository built with a version not here, for a `LinkingTo` change or
+/// another image, leaves the binary here as it is; what it built first leaves
+/// the source.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_else_is_passed_over() {
+    for b in backends() {
+        let (reg, clock, text) = sched::start_text(b, &["4.5"], POLICY, "", None).await;
+        for r in ["other", "cran"] {
+            sched::hosted(&reg, r).await;
+            for p in ["depq", "rcpplike"] {
+                publish(&reg, r, p, "1.0", "").await;
+            }
+        }
+        let extra = "Imports: depq\nLinkingTo: rcpplike\n";
+        for r in ["other", "cran"] {
+            publish(&reg, r, "appr", "1.0", extra).await;
+        }
+        quiet(&reg).await;
+        build_on(&reg, image("4.5"), "4.5.1").await;
+        let first = body(&reg, &at("cran")).await;
+        // `other` goes on to a `depq` that `cran` never has, and is first
+        // each time.
+        publish(&reg, "other", "depq", "1.2", "").await;
+        publish(&reg, "other", "fresh", "1.0", "Imports: depq\n").await;
+        quiet(&reg).await;
+        build_on(&reg, image("4.5"), "4.5.2").await;
+        publish(&reg, "cran", "fresh", "1.0", "Imports: depq\n").await;
+        for r in ["other", "cran"] {
+            publish(&reg, r, "rcpplike", "1.1", "").await;
+            quiet(&reg).await;
+            // Built before `cran` plans it: a build that still waits for a
+            // dependency's takes the inputs of the last that planned it.
+            build_on(&reg, image("4.5"), "4.5.2").await;
+        }
+        let no_detour = async |reg: &Reg| {
+            let jobs = reg.jobs("build").await;
+            let open = jobs.iter().filter(|j| j["state"] == "queued").count();
+            assert_eq!(open, 0, "{b:?}: {jobs:#?}");
+            for j in &jobs {
+                let key = j["idempotency_key"].as_str().unwrap();
+                assert_eq!(key, registry_build::key::base_of(key), "{b:?}");
+            }
+        };
+        assert!(body(&reg, &at("other")).await != first);
+        assert!(body(&reg, &at("cran")).await == first, "{b:?}: as it was");
+        let fresh = binary_path("cran", "4.5", "fresh", "1.0");
+        assert_eq!(reg.get(&fresh).await.status, StatusCode::NOT_FOUND);
+        let fresh = binary_path("other", "4.5", "fresh", "1.0");
+        assert_eq!(reg.get(&fresh).await.status, StatusCode::OK);
+        no_detour(&reg).await;
+
+        let refreshed = text.replace(image("4.5"), &new_image());
+        let reg = reg.restart_clocked(&refreshed, clock.clone()).await;
+        let last = |j: &[Value]| {
+            let of = of(j, "appr").into_iter();
+            of.filter(|j| j["payload"]["image"] == new_image())
+                .map(|j| {
+                    let deps = j["payload"]["deps"].as_array().unwrap();
+                    let d = deps.iter().find(|d| d["package"] == "depq").unwrap();
+                    d["version"].clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        let jobs = wait_builds(&reg, 60, |j| last(j).len() == 1).await;
+        assert_eq!(last(&jobs), ["1.2"], "{b:?}: `other`'s");
+        quiet(&reg).await;
+        build_on(&reg, &new_image(), "4.5.3").await;
+        assert!(body(&reg, &at("cran")).await == first, "{b:?}: as it was");
+        no_detour(&reg).await;
+        assert!(causes(&reg, "cran").await.is_empty());
+        assert_eq!(causes(&reg, "other").await.len(), 2, "{b:?}");
+        reg.stop().await;
+    }
+}
+
+/// 7B-F792 and F793, with the correction to condition 3: an image digest put
+/// back wants what the walk of its own key gives, held as its first binary is
+/// here, whatever binary has the name now. A rebuild of it made before comes
+/// back without a build. One never made is queued once, in the last band,
+/// while the name is served.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_put_back_walks_its_own_chain() {
+    for b in backends() {
+        for made_before in [true, false] {
+            let (reg, clock, text) = sched::start_text(b, &["4.5"], POLICY, "", None).await;
+            let [cran, other] = two_views(&reg).await;
+            moved(&reg, &other[0], "quarantine", "quarantined").await;
+            build_on(&reg, image("4.5"), "4.5.2").await;
+            let mut detour = Vec::new();
+            if made_before {
+                moved(&reg, &cran[0], "quarantine", "quarantined").await;
+                build_on(&reg, image("4.5"), "4.5.3").await;
+                detour = body(&reg, &at("cran")).await;
+            }
+            let builds = of(&reg.jobs("build").await, "appr").len();
+            let refreshed = text.replace(image("4.5"), &new_image());
+            let reg = reg.restart_clocked(&refreshed, clock.clone()).await;
+            let newest = |j: &[Value]| with_deps(j).last().map(|v| (*v).to_owned());
+            let jobs = wait_builds(&reg, 60, |j| of(j, "appr").len() == builds + 1).await;
+            assert_eq!(newest(&jobs).as_deref(), Some("1.1"), "`cran`'s, first");
+            quiet(&reg).await;
+            build_on(&reg, &new_image(), "4.5.4").await;
+            let on_new = body(&reg, &at("cran")).await;
+            assert!(!made_before || on_new != detour, "{b:?}");
+            if !made_before {
+                moved(&reg, &cran[0], "quarantine", "quarantined").await;
+                assert!(body(&reg, &at("cran")).await == on_new, "not held");
+            }
+
+            let reg = reg.restart_clocked(&text, clock.clone()).await;
+            if made_before {
+                let until = Instant::now() + Duration::from_secs(60);
+                while body(&reg, &at("cran")).await != detour {
+                    assert!(Instant::now() < until, "{b:?}: never back");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                quiet(&reg).await;
+                assert_eq!(of(&reg.jobs("build").await, "appr").len(), builds + 1);
+                let c = causes(&reg, "cran").await;
+                assert_eq!(c.last().unwrap().0, "returned", "{b:?}");
+            } else {
+                let jobs = wait_builds(&reg, 60, |j| of(j, "appr").len() == builds + 2).await;
+                quiet(&reg).await;
+                for _ in 0..2 {
+                    planned_again(&reg, &cran[1]).await;
+                }
+                let now = reg.jobs("build").await;
+                assert_eq!(of(&now, "appr").len(), builds + 2, "{b:?}: once");
+                assert_eq!(newest(&jobs).as_deref(), Some("1.1"));
+                let new = job_of(&now, "appr", "queued");
+                assert_eq!(new["priority"], priority::BUILD_REBUILD, "{b:?}");
+                assert!(body(&reg, &at("cran")).await == on_new, "{b:?}");
+                build_on(&reg, image("4.5"), "4.5.5").await;
+                let c = causes(&reg, "cran").await;
+                assert_eq!(c.last().unwrap().0, "image", "{b:?}");
+                assert_eq!(c.last().unwrap().1, new["idempotency_key"]);
+            }
+            reg.stop().await;
+        }
     }
 }

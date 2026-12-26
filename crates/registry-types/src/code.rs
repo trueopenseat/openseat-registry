@@ -126,6 +126,9 @@ openseat_error::codes! {
         // E06 story 6.5: a queued build job's target, R minor or image left
         // the configuration (cancelled: no key, not a failure).
         BuildOutOfScope => "build.out_of_scope", None, Operator;
+        // E06 story 6.7 (7B-F795): every rebuild of a held binary so far is
+        // held too, or built with what the repository does not publish.
+        BuildRebuildsExhausted => "build.rebuilds_exhausted", None, Operator;
     }
 }
 
@@ -136,7 +139,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(95));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(96));
     }
 
     #[test]
