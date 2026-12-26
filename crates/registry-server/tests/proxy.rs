@@ -546,6 +546,65 @@ async fn crit8_prescan_and_seed_decide_files_before_their_first_request() {
     }
 }
 
+/// A scanner in the server that cannot write its copy of a file scans
+/// nothing: nothing is served unscanned for it, what `serve_then_scan` gave
+/// out before is withdrawn, and the dead job names the directory, which a
+/// client is not told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scanner_that_cannot_write_withdraws_and_says_why() {
+    for b in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        // Fast retries, and leases that a busy machine keeps.
+        let jobs = FAST_JOBS.replacen("lease_ttl = \"400ms\"", "lease_ttl = \"30s\"", 1);
+        let text = common::config_text_timed(b, dir.path(), common::STUB_SCANNER, &jobs).await;
+        let reg = common::start_text(b, dir, &text).await;
+        let up = StubUpstream::start().await;
+        let tmp = reg.state().config.data.dir.join("tmp");
+        std::fs::remove_dir(&tmp).unwrap();
+        std::fs::write(&tmp, "a file in its place").unwrap();
+        for (repo, config, at_once) in [
+            ("px", json!({}), false),
+            ("lax", json!({ "allow_unscanned": true }), false),
+            (
+                "open",
+                json!({ "first_fetch": { "serve_then_scan": true } }),
+                true,
+            ),
+        ] {
+            let bytes = up.add_stub(repo, "1.0", None, 0);
+            reg.proxy(repo, &up.url, config).await;
+            let path = file_path(repo, repo, "1.0");
+            let r = reg.get(&path).await;
+            assert_eq!(r.status == StatusCode::OK, at_once, "{b:?} {repo}");
+            assert_eq!(r.body == bytes, at_once, "{b:?} {repo}");
+            let d = reg.wait_file_state(repo, repo, "1.0", "quarantined").await;
+            assert_eq!(d["reason"], "lifecycle.scanner_unavailable", "{b:?}");
+            let r = reg.get(&path).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{b:?} {repo}");
+            // Administrators of the installation alone see the reason.
+            let said = String::from_utf8_lossy(&r.body).into_owned();
+            assert!(!said.contains(&*tmp.to_string_lossy()), "{said}");
+        }
+        let scans = reg.jobs("scan").await;
+        assert_eq!(scans.len(), 3);
+        for scan in scans {
+            assert_eq!(scan["state"], "dead");
+            let why = scan["last_error"].as_str().unwrap();
+            assert!(why.starts_with("stub.blob_unreadable: "), "{why}");
+            assert!(why.contains(&*tmp.to_string_lossy()), "{why}");
+        }
+        std::fs::remove_file(&tmp).unwrap();
+        let bytes = up.add_stub("later", "1.0", None, 0);
+        let path = file_path("px", "later", "1.0");
+        reg.get(&path).await;
+        reg.wait_file_state("px", "later", "1.0", "published").await;
+        assert_eq!(reg.get(&path).await.body, bytes, "{b:?}");
+        assert_eq!(tmp.read_dir().unwrap().count(), 0, "nothing is left");
+        reg.stop().await;
+        up.stop();
+    }
+}
+
 /// Crit 9: `serve_then_scan` serves a never-seen file at once; turning it
 /// on is a `repository.updated` event with principal and time; the
 /// repository reports itself fail-open.

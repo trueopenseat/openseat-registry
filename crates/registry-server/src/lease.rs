@@ -34,6 +34,9 @@ pub struct LeaseBackend {
     pub clock: SharedClock,
     /// Added to a job's timeout for its blob URL's lifetime.
     pub url_margin: Duration,
+    /// Where an embedded adapter's copy of a blob lies while it reads it:
+    /// below the data directory, as the system's `/tmp` need not be there.
+    pub scratch: std::path::PathBuf,
     /// Where scan reports are written (AD-61).
     pub blobs: BlobStore,
     pub metrics: Metrics,
@@ -103,13 +106,24 @@ pub async fn after_dead(lifecycle: &Lifecycle<SqlStore>, job: &Job) {
     };
     match quarantined {
         Ok(q) if !q.is_empty() => {
-            tracing::warn!(job = %job.id, %digest, quarantined = q.len(), "a required scan went dead; quarantined what waited on it");
+            tracing::warn!(job = %job.id, %digest, quarantined = q.len(), reason = job.last_error.as_deref().unwrap_or(""), "a required scan went dead; quarantined what waited on it");
         }
         Ok(_) => {}
         Err(e) => {
             tracing::warn!(job = %job.id, error = %e, "quarantining after a dead scan failed")
         }
     }
+}
+
+/// What a job keeps of why its worker failed: the code, and for a scan
+/// that could not have its file's bytes also the reason, as nothing else
+/// says what to put right (a full disk, a directory that cannot be
+/// written).
+fn said(job: &Job, e: &registry_worker_kit::JobError) -> String {
+    if job.kind != kind::SCAN || !e.code.ends_with(".blob_unreadable") || e.message.is_empty() {
+        return e.code.clone();
+    }
+    registry_types::text::one_line(&format!("{}: {}", e.code, e.message), 600)
 }
 
 /// A file as a byte stream, 256 KiB at a time.
@@ -202,7 +216,7 @@ impl LeaseBackend {
                 let why = r
                     .error
                     .as_ref()
-                    .map_or_else(|| "failed".to_owned(), |e| e.code.clone());
+                    .map_or_else(|| "failed".to_owned(), |e| said(&job, e));
                 let after = self.jobs.fail(&job, r.fencing, &why).await?;
                 ended(outcome).await;
                 after_dead(&self.lifecycle, &after).await;
@@ -1026,13 +1040,20 @@ impl LeaseClient for LeaseBackend {
             };
             // To a file, as the HTTP client does: never the whole blob in
             // memory.
+            let disk = |e: std::io::Error| {
+                Error::new(
+                    RegistryCode::DataUnavailable,
+                    format!("a temporary file in {}: {e}", self.scratch.display()),
+                )
+            };
             let spool = async {
-                let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(io)?);
+                let file = registry_repo::texts::scratch_file(&self.scratch).map_err(disk)?;
+                let mut file = tokio::fs::File::from_std(file);
                 while let Some(chunk) = body.stream.next().await {
-                    file.write_all(&chunk.map_err(io)?).await.map_err(io)?;
+                    file.write_all(&chunk.map_err(io)?).await.map_err(disk)?;
                 }
-                file.flush().await.map_err(io)?;
-                file.rewind().await.map_err(io)?;
+                file.flush().await.map_err(disk)?;
+                file.rewind().await.map_err(disk)?;
                 Ok::<_, Error>(file.into_std().await)
             };
             tokio::time::timeout(limits.timeout, spool)
