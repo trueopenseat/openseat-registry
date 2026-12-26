@@ -257,7 +257,7 @@ pub trait UpstreamCodec: Send + Sync {
         Ok((held.collect(), None))
     }
     /// Whether a process holds one index of this type at a time, from its
-    /// parse until its sync ends: one can take several times the memory
+    /// parse until its sync ends: one can take twice the memory
     /// of what the operator lets it say (`[proxy] max_index`; Julia).
     fn one_index_at_a_time(&self) -> bool {
         false
@@ -1617,6 +1617,27 @@ pub struct MemberFileView {
     /// (code review 8.2 F97: no message renders, not even the
     /// version's own manifest's).
     pub deprecated: Option<String>,
+}
+
+impl MemberFileView {
+    /// A version a proxy observed upstream and did not fetch, as its live
+    /// view shows it (tests of a type's render).
+    pub fn of_upstream(e: &UpstreamEntry) -> Self {
+        Self {
+            version: e.version.clone(),
+            filename: e.filename.clone(),
+            digest: None,
+            size: 0,
+            yanked: e.yanked.is_some(),
+            facts: serde_json::json!({ "upstream": e.meta }),
+            uploaded_at: e.upload_time,
+            yank_reason: e.yanked.clone().filter(|r| !r.is_empty()),
+            yanked_at: None,
+            provenance: false,
+            tags: Vec::new(),
+            deprecated: None,
+        }
+    }
 }
 
 /// What a client's package document asks (E08 story 8.2;

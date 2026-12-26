@@ -852,6 +852,7 @@ pub async fn start_with_apis(
         .public_url
         .clone()
         .unwrap_or_else(|| format!("http://{addr}"));
+    registry_repo::weight::allow(config.limits.max_parsed_doc.0);
     let repos = Repos::new(
         store.clone(),
         blobs.clone(),

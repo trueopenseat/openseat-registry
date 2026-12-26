@@ -9,6 +9,7 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+openseat-archive.workspace = true
 registry-repo.workspace = true
 registry-types.workspace = true
 flate2.workspace = true
@@ -23,6 +24,7 @@ hex.workspace = true
 fixtures = []
 
 [dev-dependencies]
+cap.workspace = true
 registry-eco-pypi = { path = ".", features = ["fixtures"] }
 
 [lints]

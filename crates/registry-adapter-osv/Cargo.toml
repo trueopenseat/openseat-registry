@@ -13,6 +13,7 @@ name = "openseat-registry-adapter-osv"
 path = "src/bin/main.rs"
 
 [dependencies]
+openseat-archive.workspace = true
 registry-worker-kit.workspace = true
 registry-types.workspace = true
 openseat-error.workspace = true
