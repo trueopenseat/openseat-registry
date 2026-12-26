@@ -16,8 +16,10 @@ use tokio::time::Instant;
 pub(crate) const MAX_TURN: Duration = Duration::from_secs(3600);
 /// How soon a sync whose turn it was not asks again.
 pub(crate) const ASK_AGAIN: Duration = Duration::from_secs(10);
-/// One that has not asked for this long has given up its place: its job
-/// went to another process, or its proxy is gone.
+/// One that has not asked for this long lets the next go first: its job
+/// may have gone to another process, or its proxy be gone.
+const LATE: Duration = Duration::from_secs(15);
+/// And one that has not for this long has given up its place.
 const FORGOTTEN: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Default)]
@@ -34,6 +36,24 @@ struct State {
     by: Option<RepoId>,
     /// Who waits, in the order they first asked, and when they last did.
     waiting: Vec<(RepoId, Instant)>,
+}
+
+impl State {
+    /// Notes that `repo` asks. Whether the next turn is its: none of those
+    /// before it still asks.
+    fn ask(&mut self, repo: RepoId) -> bool {
+        let now = Instant::now();
+        match self.waiting.iter_mut().find(|(r, _)| *r == repo) {
+            Some((_, at)) => *at = now,
+            None => self.waiting.push((repo, now)),
+        }
+        self.waiting
+            .retain(|(_, at)| now.duration_since(*at) < FORGOTTEN);
+        self.waiting
+            .iter()
+            .take_while(|(r, _)| *r != repo)
+            .all(|(_, at)| now.duration_since(*at) >= LATE)
+    }
 }
 
 /// The turn, until it is dropped or its time has passed.
@@ -67,22 +87,21 @@ impl IndexTurns {
         self.state().by.is_some_and(|by| by != repo)
     }
 
+    /// Whether `repo` could have the turn now; it has a place among those
+    /// who wait, as [`Self::try_take`] gives one.
+    pub(crate) fn is_next(&self, repo: RepoId) -> bool {
+        let mut state = self.state();
+        state.ask(repo) && state.by.is_none()
+    }
+
     /// The turn when it is free and nobody asked before; else `repo` has a
     /// place among those who wait, as long as it goes on asking.
     pub(crate) fn try_take(&self, repo: RepoId, max: Duration) -> Option<Turn> {
-        let now = Instant::now();
         let mut state = self.state();
-        match state.waiting.iter_mut().find(|(r, _)| *r == repo) {
-            Some((_, at)) => *at = now,
-            None => state.waiting.push((repo, now)),
-        }
-        state
-            .waiting
-            .retain(|(_, at)| now.duration_since(*at) < FORGOTTEN);
-        if state.by.is_some() || state.waiting.first().is_none_or(|(r, _)| *r != repo) {
+        if !state.ask(repo) || state.by.is_some() {
             return None;
         }
-        state.waiting.remove(0);
+        state.waiting.retain(|(r, _)| *r != repo);
         state.turn += 1;
         state.by = Some(repo);
         let turn = state.turn;
@@ -109,7 +128,7 @@ impl IndexTurns {
             if let Some(turn) = self.try_take(repo, max) {
                 return turn;
             }
-            // Freed, or the first of those who wait forgotten.
+            // Freed, or those before it late.
             let _ = tokio::time::timeout(ASK_AGAIN / 10, freed).await;
         }
     }
@@ -150,17 +169,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn one_that_asks_no_more_loses_its_place() {
+    async fn one_that_asks_no_more_keeps_the_next_waiting_a_moment() {
         let turns = IndexTurns::default();
         let (a, b, gone) = (RepoId::new(), RepoId::new(), RepoId::new());
         let first = turns.try_take(a, HOUR).unwrap();
         assert!(turns.try_take(gone, HOUR).is_none());
         assert!(turns.try_take(b, HOUR).is_none());
         drop(first);
-        assert!(turns.try_take(b, HOUR).is_none(), "before its turn");
+        assert!(!turns.is_next(b), "before its turn");
         let started = Instant::now();
-        turns.take(b, HOUR).await;
-        assert!(started.elapsed() <= FORGOTTEN + ASK_AGAIN);
+        let second = turns.take(b, HOUR).await;
+        assert!(started.elapsed() <= LATE + ASK_AGAIN / 10);
+        // One that was only late has kept its place.
+        assert!(turns.try_take(a, HOUR).is_none());
+        assert!(!turns.is_next(gone), "another has the turn");
+        drop(second);
+        assert!(!turns.is_next(a));
+        assert!(turns.is_next(gone));
     }
 
     /// A sync that hangs loses the turn, and when it ends after all it

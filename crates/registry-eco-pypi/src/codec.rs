@@ -180,7 +180,7 @@ impl UpstreamCodec for PypiCodec {
             if !weight::json_fits(text.as_bytes()) {
                 return Err(TypeError::new(
                     "pypi.bad_upstream",
-                    "the page holds too many values for its size",
+                    "the page holds too many values for its size (`[limits] max_parsed_doc`)",
                 ));
             }
             let page: JsonPage = serde_json::from_str(text)

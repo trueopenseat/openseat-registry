@@ -2,8 +2,20 @@
 //! it is: a JSON object of one member is 700 bytes for the 8 of
 //! `{"a":0}`, so a document within its size limit could take gigabytes.
 
-/// What a document may always take.
-const ALWAYS: u64 = 64 << 20;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The default of `[limits] max_parsed_doc`.
+pub const DEFAULT_ALWAYS: u64 = 64 << 20;
+
+/// What a document may always take. One for the process: the codecs that
+/// ask are the types' own, made before any configuration is read.
+static ALWAYS: AtomicU64 = AtomicU64::new(DEFAULT_ALWAYS);
+
+/// Sets what a document may take however short it is
+/// (`[limits] max_parsed_doc`).
+pub fn allow(bytes: u64) {
+    ALWAYS.store(bytes, Ordering::Relaxed);
+}
 
 /// About what `text` takes as a tree of JSON values. What a string holds
 /// is only its text: a readme may be full of braces.
@@ -27,10 +39,11 @@ pub fn json(text: &[u8]) -> u64 {
     objects * 700 + arrays * 100 + values * 130 + text.len() as u64
 }
 
-/// Whether text of `len` bytes may take `weight`: 64 MiB always, and
+/// Whether text of `len` bytes may take `weight`: what is [`allow`]ed, and
 /// `times` its length more.
 pub fn fits(weight: u64, len: usize, times: u64) -> bool {
-    weight <= ALWAYS.saturating_add((len as u64).saturating_mul(times))
+    let always = ALWAYS.load(Ordering::Relaxed);
+    weight <= always.saturating_add((len as u64).saturating_mul(times))
 }
 
 /// How many times its length a JSON document may take: seven for the

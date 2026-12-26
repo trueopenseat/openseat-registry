@@ -504,7 +504,7 @@ impl UpstreamRepo for SqlStore {
 
     async fn upstream_weights(&self, repo: RepoId) -> StoreResult<Vec<(String, u64)>> {
         let rows = sqlx::query(
-            "SELECT package, CAST(COUNT(*) * 1024 + COALESCE(SUM(LENGTH(meta)), 0) AS BIGINT) AS weight
+            "SELECT package, CAST(COUNT(*) * 1024 + COALESCE(SUM(OCTET_LENGTH(meta)), 0) AS BIGINT) AS weight
              FROM upstream_files WHERE repo_id = $1 GROUP BY package ORDER BY package",
         )
         .bind(repo.to_string())

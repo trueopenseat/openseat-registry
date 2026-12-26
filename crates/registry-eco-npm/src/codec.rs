@@ -161,7 +161,7 @@ impl UpstreamCodec for NpmCodec {
         if !weight::json_fits(body) {
             return Err(TypeError::new(
                 "npm.bad_packument",
-                "the upstream packument holds too many values for its size",
+                "the upstream packument holds too many values for its size (`[limits] max_parsed_doc`)",
             ));
         }
         let doc: Packument<'_> = serde_json::from_slice(body).map_err(|e| {

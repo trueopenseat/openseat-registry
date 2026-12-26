@@ -573,20 +573,7 @@ fn the_largest_package_is_read_back_as_it_is_served() {
     let index = upstream::parse_registry(&body).unwrap();
     let views: Vec<MemberFileView> = index[&p.name]
         .iter()
-        .map(|e| MemberFileView {
-            version: e.version.clone(),
-            filename: e.filename.clone(),
-            digest: None,
-            size: 0,
-            yanked: e.yanked.is_some(),
-            facts: serde_json::json!({ "upstream": e.meta }),
-            uploaded_at: None,
-            yank_reason: None,
-            yanked_at: None,
-            provenance: false,
-            tags: Vec::new(),
-            deprecated: None,
-        })
+        .map(MemberFileView::of_upstream)
         .collect();
     assert!(views.len() > 500, "{} versions", views.len());
     let ctx = RenderCtx {

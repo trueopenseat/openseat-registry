@@ -127,7 +127,9 @@ pub fn package_write(
             raw_attachments = Some(raw);
         } else {
             if !weight::json_fits(raw.get().as_bytes()) {
-                return Err(invalid("the document holds too many values for its size"));
+                return Err(invalid(
+                    "the document holds too many values for its size (`[limits] max_parsed_doc`)",
+                ));
             }
             let v: Value =
                 serde_json::from_str(raw.get()).map_err(|_| invalid("the document is not JSON"))?;

@@ -118,7 +118,9 @@ fn index_entries(text: &str) -> Result<Vec<(String, UpstreamEntry)>, TypeError> 
     }
     let takes = stanzas * STANZA + lines * LINE + text.len() as u64;
     if !weight::fits(takes, text.len(), INDEX_TIMES) {
-        return Err(bad("the index has too many paragraphs for its size"));
+        return Err(bad(
+            "the index has too many paragraphs for its size (`[limits] max_parsed_doc`)",
+        ));
     }
     let mut out = Vec::new();
     let mut any = false;

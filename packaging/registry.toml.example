@@ -73,6 +73,10 @@ roles = ["serve", "scheduler"]
 # # Every type: an upload, npm deprecation message or dist-tag that would
 # # grow a package's documents past this is refused 413.
 # max_package_doc = "64MiB"
+# # The memory a document from outside may take once parsed, about, besides
+# # 16 times its size (an R index: 24 times). Raise it if a real one is
+# # refused for holding too many values or paragraphs.
+# max_parsed_doc = "64MiB"
 # # `npm audit` (the bulk advisory request): sent, decoded, and the most
 # # package names and versions per request (more is 413); answered at
 # # once, and the longest one may take (then 503 with Retry-After).

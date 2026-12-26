@@ -43,7 +43,9 @@ pub fn classify(bytes: &[u8]) -> Result<(&'static str, String, &'static str)> {
         return Err(sbom_invalid("larger than 8 MiB"));
     }
     if !crate::weight::json_fits(bytes) {
-        return Err(sbom_invalid("it holds too many values for its size"));
+        return Err(sbom_invalid(
+            "it holds too many values for its size (`[limits] max_parsed_doc`)",
+        ));
     }
     let v: Value = serde_json::from_slice(bytes).map_err(|_| sbom_invalid("not JSON"))?;
     let Some(o) = v.as_object() else {
