@@ -54,4 +54,10 @@ fn a_small_file_does_not_take_much_memory() {
         assert_eq!(e.code, "pypi.bad_upstream");
     });
     assert!(most < 16, "a page of objects: {most} MiB");
+    let body = format!("<html>{}", "<a>x</a>".repeat(1_500_000));
+    let most = took(|| {
+        let e = PypiCodec.parse_package("a", body.as_bytes()).unwrap_err();
+        assert!(e.message.contains("max_parsed_doc"), "{e:?}");
+    });
+    assert!(most < 16, "a page of links: {most} MiB");
 }

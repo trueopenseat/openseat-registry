@@ -340,6 +340,11 @@ impl UpstreamCodec for CranCodec {
     fn parse_package(&self, package: &str, body: &[u8]) -> Result<Vec<UpstreamEntry>, TypeError> {
         let text = index_text(body)?;
         let mut out: Vec<UpstreamEntry> = if text.trim_start().starts_with('<') {
+            if !weight::html_fits(&text, text.matches("href=").count()) {
+                return Err(bad(
+                    "the listing has too many links for its size (`[limits] max_parsed_doc`)",
+                ));
+            }
             archive_links(package, &text)
         } else {
             index_entries(&text)?

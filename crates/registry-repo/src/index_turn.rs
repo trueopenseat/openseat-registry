@@ -87,6 +87,12 @@ impl IndexTurns {
         self.state().by.is_some_and(|by| by != repo)
     }
 
+    /// Whether nobody who still asks is before `repo` in the line, where it
+    /// has a place now, whoever has the turn.
+    pub(crate) fn is_first(&self, repo: RepoId) -> bool {
+        self.state().ask(repo)
+    }
+
     /// Whether `repo` could have the turn now; it has a place among those
     /// who wait, as [`Self::try_take`] gives one.
     pub(crate) fn is_next(&self, repo: RepoId) -> bool {

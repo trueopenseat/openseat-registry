@@ -36,7 +36,7 @@ pub fn json(text: &[u8]) -> u64 {
             _ => {}
         }
     }
-    objects * 700 + arrays * 100 + values * 130 + text.len() as u64
+    objects * 700 + arrays * 130 + values * 130 + text.len() as u64
 }
 
 /// Whether text of `len` bytes may take `weight`: what is [`allow`]ed, and
@@ -56,6 +56,42 @@ pub fn json_fits(text: &[u8]) -> bool {
     fits(json(text), text.len(), JSON_TIMES)
 }
 
+/// What several documents that are held together take: each is added
+/// before it is parsed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sum {
+    weight: u64,
+    len: usize,
+}
+
+impl Sum {
+    /// Adds a document of JSON, and whether all of them still fit.
+    pub fn json(&mut self, text: &[u8]) -> bool {
+        self.weight = self.weight.saturating_add(json(text));
+        self.len = self.len.saturating_add(text.len());
+        fits(self.weight, self.len, JSON_TIMES)
+    }
+
+    /// The same of an object's member, with its key.
+    pub fn member(&mut self, key: &str, text: &[u8]) -> bool {
+        self.weight = self.weight.saturating_add(130 + key.len() as u64);
+        self.len = self.len.saturating_add(key.len());
+        self.json(text)
+    }
+}
+
+/// A listing in HTML: how many bytes each link takes once it is a file,
+/// and how many times its length the page may take. A row of CRAN's
+/// archive or of PyPI's page is some 200 bytes.
+const LINK: u64 = 1200;
+pub const HTML_TIMES: u64 = 24;
+
+/// [`fits`] for a page with that many links.
+pub fn html_fits(text: &str, links: usize) -> bool {
+    let weight = (links as u64).saturating_mul(LINK);
+    fits(weight + text.len() as u64, text.len(), HTML_TIMES)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,6 +108,12 @@ mod tests {
         assert!(json_fits(readme.as_bytes()), "text is not values");
         let after = format!(r#"["\\",{}0]"#, "{\"a\":0},".repeat(200_000));
         assert!(!json_fits(after.as_bytes()), "a string ends at its quote");
+        // 245 MiB as `serde_json` holds them.
+        let arrays = format!(
+            "[{}0]",
+            ("[".repeat(100) + &"]".repeat(100) + ",").repeat(20_000)
+        );
+        assert!(json(arrays.as_bytes()) >= 245 << 20);
         // As a packument is, at any size.
         let version = r#""1.0.0":{"name":"x","dependencies":{"some-package":"^1.2.3","another-package":"~4.5.6"},"dist":{"shasum":"0123456789012345678901234567890123456789","tarball":"https://registry.example/x/-/x-1.0.0.tgz"}},"#;
         assert!(json_fits(version.repeat(100_000).as_bytes()));

@@ -219,12 +219,13 @@ package's documents are larger.
 
 `[limits] max_parsed_doc` (default `64MiB`; `0B` is refused at load) is
 the memory a document from outside may take once it is parsed, about,
-besides 16 times its own size (24 times for an R `PACKAGES` index): npm
-packuments and publish documents, Python simple pages and SBOMs. A few
+besides 16 times its own size (24 times for an R `PACKAGES` index and for
+an HTML listing): npm packuments and publish documents, Python simple
+pages, the listings of CRAN's archive and SBOMs. A few
 megabytes of very small values can take hundreds once parsed, so a document
 out of all proportion is refused before that: an upload with `400`, an
 upstream's as `proxy.upstream_unreachable`, saying that it holds too many
-values (or paragraphs) for its size. Raise it if a real one is refused.
+values (or paragraphs, or links) for its size. Raise it if a real one is refused.
 
 A package document (`npm publish`) holds its tarball in memory, base64 and
 decoded (about 2.4 times `limits.max_upload`), so it takes one of the
@@ -349,9 +350,10 @@ administrators of the installation) and the log name the limit. A higher
 `max_index` raises every limit of a registry with it; a small machine whose
 upstreams are small can lower it. One Julia registry is in memory
 at a time per process, until its first sync has rendered the repository's
-root: the sync of another proxy waits in the queue. While one waits, up to
-256 MiB of downloaded registries may be in memory besides, whatever
-`max_index` is.
+root: the sync of another proxy waits in the queue. Those that wait may keep what
+they downloaded meanwhile: up to 385 MiB in all, whatever `max_index` is
+(256 MiB, and one registry of the largest size for the first in line). A
+sync that finds none of that left comes back ten seconds later.
 
 **What a fetched version lists.** A live view lists General's current
 deps, compat and yank for every version, fetched or not, and keeps the

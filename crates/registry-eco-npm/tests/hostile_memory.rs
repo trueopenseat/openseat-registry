@@ -83,4 +83,41 @@ fn a_small_file_does_not_take_much_memory() {
         });
         assert!(most < 8, "{what}: {most} MiB");
     }
+    // Many long top directories, each with a file that is looked for.
+    let gz = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut b = tar::Builder::new(gz);
+    let dir = "d".repeat(2_900);
+    for i in 0..30_000 {
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(0o644);
+        h.set_size(0);
+        b.append_data(&mut h, format!("{i}{dir}/binding.gyp"), &b""[..])
+            .unwrap();
+    }
+    let tar = ArchiveReader::from_bytes(b.into_inner().unwrap().finish().unwrap());
+    let most = took(|| {
+        assert_eq!(
+            tarball::read(&tar).unwrap_err().code,
+            "npm.missing_manifest"
+        );
+    });
+    assert!(most < 32, "many directories: {most} MiB");
+    // A publish document: what is little in each member is much in all.
+    let objects = "{\"a\":0},".repeat(70_000);
+    let members: String = (0..16).map(|i| format!("\"k{i}\":[{objects}0],")).collect();
+    let keys: String = (0..1_500_000).map(|i| format!("\"{i}\":0,")).collect();
+    for (what, body) in [
+        ("members", format!("{{{members}\"name\":\"a\"}}")),
+        (
+            "attachments",
+            format!("{{\"name\":\"a\",\"_attachments\":{{{keys}\"x\":0}}}}"),
+        ),
+    ] {
+        let most = took(|| {
+            let e = registry_eco_npm::publish::package_write("a", body.as_bytes(), &[]);
+            let e = e.unwrap_err();
+            assert!(e.message.contains("max_parsed_doc"), "{what}: {e:?}");
+        });
+        assert!(most < 80, "{what}: {most} MiB");
+    }
 }

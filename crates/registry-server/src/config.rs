@@ -920,7 +920,8 @@ pub struct LimitsCfg {
     pub max_package_doc: Size,
     /// The memory a document from outside may take once it is parsed,
     /// about, besides 16 times its own size: npm packuments and publish
-    /// documents, Python simple pages, SBOMs, and R indexes (24 times).
+    /// documents, Python simple pages, SBOMs, and R indexes and HTML
+    /// listings (24 times).
     /// One that would take more is refused before it is parsed.
     pub max_parsed_doc: Size,
     /// Story 8.3 code review F183: npm's bulk advisory request (`npm

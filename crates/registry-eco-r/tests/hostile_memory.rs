@@ -69,4 +69,14 @@ fn a_small_file_does_not_take_much_memory() {
         assert!(e.message.contains("paragraphs"), "{e:?}");
     });
     assert!(most < 64, "short stanzas: {most} MiB");
+    let links: String = (0..700_000)
+        .map(|i| format!("href=\"a_{i}.tar.gz\""))
+        .collect();
+    let page = format!("<html>{links}");
+    drop(links);
+    let most = took(|| {
+        let e = CranCodec.parse_package("a", page.as_bytes()).unwrap_err();
+        assert!(e.message.contains("max_parsed_doc"), "{e:?}");
+    });
+    assert!(most < 32, "a listing of links: {most} MiB");
 }

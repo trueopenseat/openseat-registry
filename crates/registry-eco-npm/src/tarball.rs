@@ -5,6 +5,7 @@
 use openseat_archive::{Go, Refused};
 use registry_repo::types::{ArchiveReader, TypeError};
 use serde_json::{Map, Value};
+use std::hash::BuildHasher as _;
 use std::io::Read;
 
 /// The largest `package.json` read: the upstream codec's limit on a
@@ -60,7 +61,10 @@ pub fn read(a: &ArchiveReader) -> Result<Package, TypeError> {
     // takes to see that there are too many: two under `package/`, and two
     // elsewhere.
     let mut manifests: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut gyp_tops: std::collections::BTreeSet<String> = Default::default();
+    // The top directories with a `binding.gyp`, by hash: a name can be
+    // thousands of bytes, and there can be as many as members.
+    let mut gyp_tops: std::collections::HashSet<u64> = Default::default();
+    let hash = std::hash::RandomState::new();
     let (mut file_count, mut unpacked_size) = (0u64, 0u64);
     // The type's own refusal, when it is one.
     let mut refusal: Option<TypeError> = None;
@@ -93,7 +97,7 @@ pub fn read(a: &ArchiveReader) -> Result<Package, TypeError> {
         };
         match rest {
             "binding.gyp" if is_file => {
-                gyp_tops.insert(top.to_owned());
+                gyp_tops.insert(hash.hash_one(top));
             }
             "package.json" => {
                 if !is_file {
@@ -168,7 +172,7 @@ pub fn read(a: &ArchiveReader) -> Result<Package, TypeError> {
         manifest,
         file_count,
         unpacked_size,
-        binding_gyp: gyp_tops.contains(&top),
+        binding_gyp: gyp_tops.contains(&hash.hash_one(top.as_str())),
     })
 }
 

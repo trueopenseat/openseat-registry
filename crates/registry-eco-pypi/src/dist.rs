@@ -244,7 +244,7 @@ fn zip_entries(a: &ArchiveReader) -> Result<Vec<ZipEntry>, TypeError> {
         let raw_name = cd[i + 46..end].to_vec();
         let name = String::from_utf8_lossy(&raw_name).into_owned();
         // A repeated path is ambiguous: extractors disagree on the winner.
-        if !seen.insert(raw_name.clone()) {
+        if !seen.insert(&cd[i + 46..end]) {
             return Err(unreadable(format!("the zip lists `{name}` twice")));
         }
         out.push(ZipEntry {

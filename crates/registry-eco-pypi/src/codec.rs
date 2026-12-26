@@ -203,6 +203,13 @@ impl UpstreamCodec for PypiCodec {
                 })
                 .collect()
         } else {
+            let links = text.matches("<a").count() + text.matches("<A").count();
+            if !weight::html_fits(text, links) {
+                return Err(TypeError::new(
+                    "pypi.bad_upstream",
+                    "the page has too many links for its size (`[limits] max_parsed_doc`)",
+                ));
+            }
             anchors(text)
                 .into_iter()
                 .filter_map(|(tag, text)| {
