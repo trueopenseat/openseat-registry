@@ -146,10 +146,19 @@ async fn crit1_a_valid_attestation_publishes_with_provenance() {
             assert_eq!(again.status, StatusCode::NOT_MODIFIED);
         }
         // HTML carries it too (PEP 740 `data-provenance`).
-        let html = reg
-            .get_with("/default/py/simple/acmeutils/", &[("accept", "text/html")])
-            .await;
-        let text = String::from_utf8(html.body).unwrap();
+        // A render stores the page's formats one after the other, the JSON
+        // first, so the HTML can be one render behind for a moment.
+        let mut text = String::new();
+        for _ in 0..400 {
+            let html = reg
+                .get_with("/default/py/simple/acmeutils/", &[("accept", "text/html")])
+                .await;
+            text = String::from_utf8(html.body).unwrap();
+            if text.matches(".whl</a>").count() + text.matches(".tar.gz</a>").count() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
         assert_eq!(text.matches("data-provenance=\"").count(), 2, "{text}");
         // Recorded and audited once per file.
         let recorded = events_of(reg, before, "attestation.recorded").await;

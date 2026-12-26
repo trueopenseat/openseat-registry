@@ -13,6 +13,7 @@ pub mod identity;
 pub mod imports;
 pub mod jobs;
 pub mod links;
+pub mod rebuild;
 pub mod reopen;
 pub mod signin_logs;
 pub mod supersede;
@@ -28,7 +29,23 @@ use registry_types::{DecisionState, Digest, OrgState, Principal, RepoKind, RepoS
 use std::future::Future;
 
 /// Runs every case, each on a store of its own.
+///
+/// In parts, each in a box: a debug build keeps room on the stack for every
+/// case that one function awaits, and all of them do not fit in a test's
+/// thread.
 pub async fn run<S, F, Fut>(open: F)
+where
+    S: Store + Send + Sync,
+    F: Fn() -> Fut,
+    Fut: Future<Output = S>,
+{
+    Box::pin(records(&open)).await;
+    Box::pin(sources(&open)).await;
+    Box::pin(builds(&open)).await;
+    Box::pin(races(&open)).await;
+}
+
+async fn records<S, F, Fut>(open: &F)
 where
     S: Store + Send + Sync,
     F: Fn() -> Fut,
@@ -76,6 +93,14 @@ where
     signin_logs::pending_sign_ins_are_single_use_and_expire(&open().await).await;
     signin_logs::download_rows_and_aggregates(&open().await).await;
     signin_logs::audit_search_filters_the_event_log(&open().await).await;
+}
+
+async fn sources<S, F, Fut>(open: &F)
+where
+    S: Store + Send + Sync,
+    F: Fn() -> Fut,
+    Fut: Future<Output = S>,
+{
     upstream::upstream_observations(&open().await).await;
     upstream::current_decision_of_a_file(&open().await).await;
     crud::documents_of_a_changed_package_are_not_taken(&open().await).await;
@@ -94,6 +119,18 @@ where
     views::memberships_at_a_seq(&open().await).await;
     views::view_cache(&open().await).await;
     views::days_close_once_and_exactly(&open().await).await;
+    imports::import_sources_and_binary_imports(&open().await).await;
+    links::links_are_written_with_the_staging(&open().await).await;
+    links::unread_files_are_found_until_read(&open().await).await;
+    links::a_better_reader_reads_again(&open().await).await;
+}
+
+async fn builds<S, F, Fut>(open: &F)
+where
+    S: Store + Send + Sync,
+    F: Fn() -> Fut,
+    Fut: Future<Output = S>,
+{
     build::build_keys_are_written_once(&open().await).await;
     build::build_writes_are_fenced(&open().await).await;
     build::build_waits_release_and_block(&open().await).await;
@@ -126,7 +163,6 @@ where
     build::a_scope_and_a_publication_never_miss_each_other(&open().await).await;
     build::the_bioconductor_switch_is_part_of_the_scope(&open().await).await;
     build::release_sources_are_planned_and_found(&open().await).await;
-    imports::import_sources_and_binary_imports(&open().await).await;
     supersede::a_rebuild_takes_the_name_over(&open().await).await;
     supersede::a_superseded_file_is_read_for_what_it_names(&open().await).await;
     supersede::a_lost_race_writes_nothing(&open().await).await;
@@ -137,9 +173,17 @@ where
     supersede::a_verdict_in_between_is_seen(&open().await).await;
     supersede::a_move_between_two_pages_is_not_missed(&open().await).await;
     supersede::one_name_two_rebuilds(&open().await).await;
-    links::links_are_written_with_the_staging(&open().await).await;
-    links::unread_files_are_found_until_read(&open().await).await;
-    links::a_better_reader_reads_again(&open().await).await;
+    rebuild::a_built_key_commits_its_plans(&open().await).await;
+    rebuild::what_holds_a_binary(&open().await).await;
+    rebuild::a_refusal_is_told_once(&open().await).await;
+}
+
+async fn races<S, F, Fut>(open: &F)
+where
+    S: Store + Send + Sync,
+    F: Fn() -> Fut,
+    Fut: Future<Output = S>,
+{
     concurrency::one_row_two_writers(&open().await).await;
     concurrency::concurrent_events_get_distinct_consecutive_seqs(&open().await).await;
     concurrency::concurrent_leases_grant_each_job_once(&open().await).await;

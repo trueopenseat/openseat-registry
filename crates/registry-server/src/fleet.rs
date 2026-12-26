@@ -173,10 +173,7 @@ impl FleetGuard {
     }
 
     fn too_old(&self, floor: i64) -> StoreError {
-        StoreError::SchemaTooNew {
-            db: floor,
-            binary: self.level(),
-        }
+        self.store.too_new(floor)
     }
 
     /// What is known without a look.
