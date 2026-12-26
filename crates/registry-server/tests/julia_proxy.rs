@@ -1255,13 +1255,6 @@ async fn syncs_wait_for_another_node_in_the_queue_not_on_a_worker() {
     syncs_wait_in_the_queue(Awaited::Lease).await;
 }
 
-/// The same when the downloads of other registries take all the memory
-/// there is for them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn syncs_wait_for_memory_in_the_queue_not_on_a_worker() {
-    syncs_wait_in_the_queue(Awaited::Downloads).await;
-}
-
 /// The root's first render takes as much memory as the index it follows, so
 /// a first sync keeps the turn until it is recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1304,126 +1297,11 @@ async fn a_first_sync_keeps_its_turn_until_it_is_done() {
     }
 }
 
-/// Whether `name` ended a sync after `since`.
-async fn synced_after(reg: &Reg, name: &str, since: Option<i64>) -> bool {
-    use registry_store::UpstreamRepo as _;
-    let repo = repository(reg, name).await;
-    let at = reg.state().store.upstream_checked_at(repo.id, "").await;
-    at.unwrap() > since
-}
-
-/// Reads of proxies that never synced keep what they downloaded until
-/// their turn. The first in line, whose job goes back to the queue rather
-/// than wait, needs nothing of that: else it would ask for ever, and with
-/// it nobody would ever sync (PR #61).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_first_in_line_syncs_though_others_hold_all_downloads() {
-    use registry_store::UpstreamRepo as _;
-    for b in backends() {
-        let g = general().await;
-        let (reg, clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
-        let repos = reg.state().repos.clone();
-        julia::proxy(&reg, "first", &g.up.url, json!({})).await;
-        julia::wait_registries(&reg, "/default/first", |r| r.len() == 1).await;
-        let first = repository(&reg, "first").await;
-        let store = reg.state().store.clone();
-        let before = store.upstream_checked_at(first.id, "").await.unwrap();
-        let turn = repos
-            .hold_index_turn(registry_types::id::RepoId::new())
-            .unwrap();
-        // Due again, its job asks for the turn and goes back.
-        clock.set(registry_types::time::now_ms() + 3 * DAY_MS);
-        loop {
-            let jobs = reg.jobs("proxy.sync").await;
-            let back = |j: &serde_json::Value| {
-                j["state"] == "queued" && j["not_before"].as_str() > j["created_at"].as_str()
-            };
-            if jobs.iter().any(back) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        // Two reads take the last of the memory and wait.
-        let _most = repos.hold_downloads(2, false).unwrap();
-        let mut reads = Vec::new();
-        for name in ["second", "third"] {
-            julia::proxy(&reg, name, &g.up.url, json!({})).await;
-            let (repos, repo) = (repos.clone(), repository(&reg, name).await);
-            reads.push(tokio::spawn(async move {
-                let _ = repos.prepare_proxy_root(&repo).await;
-            }));
-        }
-        while repos.hold_downloads(255, false).is_some() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        drop(turn);
-        let mut done = [false; 3];
-        for _ in 0..300 {
-            done = [
-                synced_after(&reg, "first", before).await,
-                synced_after(&reg, "second", None).await,
-                synced_after(&reg, "third", None).await,
-            ];
-            if done == [true; 3] {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        assert_eq!(done, [true; 3], "{b:?}");
-        reg.stop().await;
-        g.up.stop();
-    }
-}
-
-/// The same with nothing queued: two reads of proxies that never synced,
-/// on a node that runs no jobs, and memory for one download. The one that
-/// finds none is told to come back, and does.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_first_reads_with_memory_for_one_both_end() {
-    for b in backends() {
-        let g = general().await;
-        let dir = tempfile::tempdir().unwrap();
-        let text = common::config_text_timed(b, dir.path(), "", common::TIMINGS).await;
-        let listen = "listen = \"127.0.0.1:0\"";
-        let text = text.replacen(listen, &format!("{listen}\nroles = [\"serve\"]"), 1);
-        assert!(text.contains("roles"));
-        let reg = common::start_text(b, dir, &text).await;
-        let repos = reg.state().repos.clone();
-        let turn = repos
-            .hold_index_turn(registry_types::id::RepoId::new())
-            .unwrap();
-        let _most = repos.hold_downloads(1, false).unwrap();
-        let mut reads = Vec::new();
-        for name in ["one", "two"] {
-            julia::proxy(&reg, name, &g.up.url, json!({ "allow_unscanned": true })).await;
-            let (repos, repo) = (repos.clone(), repository(&reg, name).await);
-            reads.push(tokio::spawn(async move {
-                while repos.prepare_proxy_root(&repo).await.is_err() {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-            }));
-        }
-        while repos.hold_downloads(255, false).is_some() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        drop(turn);
-        for read in reads {
-            tokio::time::timeout(Duration::from_secs(60), read)
-                .await
-                .unwrap_or_else(|_| panic!("{b:?}: a read never ends"))
-                .unwrap();
-        }
-        reg.stop().await;
-        g.up.stop();
-    }
-}
-
 /// What the Julia proxies' syncs wait for.
 #[derive(Clone, Copy, PartialEq)]
 enum Awaited {
     Turn,
     Lease,
-    Downloads,
 }
 
 async fn syncs_wait_in_the_queue(awaited: Awaited) {
@@ -1437,9 +1315,6 @@ async fn syncs_wait_in_the_queue(awaited: Awaited) {
         let mut held = repos
             .hold_index_turn(registry_types::id::RepoId::new())
             .unwrap();
-        if awaited == Awaited::Downloads {
-            held = repos.hold_downloads(0, true).unwrap();
-        }
         let names: Vec<String> = (0..6).map(|i| format!("general-{i}")).collect();
         for name in &names {
             julia::proxy(&reg, name, &g.up.url, json!({})).await;

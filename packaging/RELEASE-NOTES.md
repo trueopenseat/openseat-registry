@@ -27,8 +27,8 @@
 
 - **`limits.max_parsed_doc` (new, default 64 MiB) bounds what a document
   from outside takes in memory.** An npm packument or publish document, a
-  Python simple page, an SBOM or an R index that holds far more values than
-  its size suggests is refused before it is parsed, and so is a tarball
+  Python simple page, a listing of CRAN's archive, an SBOM or an R index
+  that holds far more than its size suggests is refused before it is parsed, and so is a tarball
   with a sparse member or a name of more than 256 KiB. See README.md,
   "Limits: package documents".
 - **`npm audit` reports versions without an OSV verdict.** The bulk

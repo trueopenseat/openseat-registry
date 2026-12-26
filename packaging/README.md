@@ -350,10 +350,9 @@ administrators of the installation) and the log name the limit. A higher
 `max_index` raises every limit of a registry with it; a small machine whose
 upstreams are small can lower it. One Julia registry is in memory
 at a time per process, until its first sync has rendered the repository's
-root: the sync of another proxy waits in the queue. Those that wait may keep what
-they downloaded meanwhile: up to 385 MiB in all, whatever `max_index` is
-(256 MiB, and one registry of the largest size for the first in line). A
-sync that finds none of that left comes back ten seconds later.
+root: the sync of another proxy waits in the queue. Each
+that waits may hold its registry as it was downloaded (128 MiB at most,
+whatever `max_index` is).
 
 **What a fetched version lists.** A live view lists General's current
 deps, compat and yank for every version, fetched or not, and keeps the

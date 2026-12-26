@@ -331,7 +331,6 @@ pub struct Repos<S> {
     parts_spliced: Arc<std::sync::atomic::AtomicU64>,
     /// Which sync holds a whole upstream index in memory now.
     index_turns: index_turn::IndexTurns,
-    downloads: proxy::Downloads,
     elsewhere: proxy::Elsewhere,
     /// One permit per package that root renders render now for having no
     /// documents ([`Repos::render_never_rendered`]).
@@ -451,7 +450,6 @@ impl<S: Store + Send + Sync> Repos<S> {
             parts_read: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             parts_spliced: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             index_turns: index_turn::IndexTurns::default(),
-            downloads: proxy::Downloads::default(),
             elsewhere: proxy::Elsewhere::default(),
             fills: Arc::new(Semaphore::new(1)),
             max_fills: 1,
