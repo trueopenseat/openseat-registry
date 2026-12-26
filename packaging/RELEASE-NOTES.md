@@ -39,6 +39,12 @@
   The request limits are `[limits] max_audit_*`; see README.md, "Limits:
   npm audit".
 
+- **Upgrade every node before Julia clients use a proxy.** A Julia proxy
+  no longer stores a document for each version its upstream lists: it finds
+  the file when a client asks for it. A node of an earlier build answers
+  `404` for every version of a proxy that a new node synced first, and for
+  versions listed since, until it is upgraded; Pkg then fails that install.
+  Versions fetched before are not affected.
 - **The fleet floor: some features wait until older replicas are gone.**
   `openseat-registry fleet status` shows the replicas and what waits. SQLite
   and stores created by this version need no step. A Postgres store created

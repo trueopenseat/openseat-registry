@@ -394,6 +394,10 @@ jobs:
       # Pkg server, virtual registries with shadowing, dated views.
       - name: Julia proxy, virtuals and dated views (story 9.2) on Postgres ${{ matrix.postgres }}
         run: cargo test -p registry-server --features test-fixtures --test julia_proxy --test julia_links --locked
+      # E09 story 3: every tree-hash path a served registry names is found,
+      # though no document is stored for a version that was not fetched.
+      - name: Julia tree-hash paths (E09 story 3) on Postgres ${{ matrix.postgres }}
+        run: cargo test -p registry-server --features test-fixtures --test julia_aliases --locked
       # E09 story 3: new packages are written in bulk, with a ceiling on the
       # statements, and a first sync renders each package once.
       - name: Bulk index syncs (E09 story 3) on Postgres ${{ matrix.postgres }}

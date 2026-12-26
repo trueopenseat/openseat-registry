@@ -44,7 +44,7 @@ fn view(t: &JuliaType, p: &Pkg, at: i64, yanked: bool) -> MemberFileView {
     MemberFileView {
         version: p.version.clone(),
         filename: p.filename(),
-        digest: None,
+        digest: Some(registry_types::Digest::from_bytes([1; 32])),
         size: 0,
         yanked,
         facts: t.facts(&v, &a).unwrap(),
@@ -158,6 +158,22 @@ fn a_package_renders_a_part_and_aliases() {
     let docs = t.render_package(&ctx(), "AcmeUtils", &files).unwrap();
     let aliases: Vec<&Doc> = docs.iter().filter(|d| d.variant == ALIAS_VARIANT).collect();
     assert_eq!(aliases.len(), 2);
+    // A version an upstream lists and nobody fetched has none, and is
+    // found among the files as the registry lists them.
+    let mut unfetched = files.clone();
+    for f in &mut unfetched {
+        f.digest = None;
+    }
+    let of_none = t.render_package(&ctx(), "AcmeUtils", &unfetched).unwrap();
+    assert!(of_none.iter().all(|d| d.variant == PART_VARIANT));
+    for (i, version) in ["0.3.0", "0.4.0"].iter().enumerate() {
+        let found = t.files_under_alias(&aliases[i].key, &unfetched);
+        let file = format!("AcmeUtils-{version}.tar.gz");
+        assert_eq!(found, [((*version).to_owned(), file)]);
+    }
+    let other = files[2].facts["extra"]["git_tree_sha1"].as_str().unwrap();
+    let other = format!("package/22222222-2222-4222-8222-222222222222/{other}");
+    assert_eq!(t.files_under_alias(&other, &unfetched), []);
     let tree = files[0].facts["extra"]["git_tree_sha1"].as_str().unwrap();
     assert_eq!(aliases[0].key, format!("package/{U}/{tree}"));
     let body: Value = serde_json::from_slice(&aliases[0].bytes).unwrap();

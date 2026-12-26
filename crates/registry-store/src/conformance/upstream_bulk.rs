@@ -457,70 +457,112 @@ where
     assert_eq!(s.queue_depth("index.render").await.unwrap(), 240);
 }
 
-/// An observed file is found by its whole upstream URL, in its repository;
-/// a URL two files share names neither.
+/// The observed files of a URL are found by its place beside the index the
+/// last sync read, in their repository: every one, up to the number asked
+/// for.
 pub async fn an_observed_file_is_found_by_its_url<S: Store>(s: &S) {
     let o = org("acme");
     s.insert_org(&o, Outbox::new(), T0).await.unwrap();
     let (r, other) = (proxy(s, &o, "proxy").await, proxy(s, &o, "other").await);
+    const AT: &str = "http://upstream.invalid/pkg/";
     // Longer than Postgres lets an index entry be, and nothing it could
     // compress; and two that differ only past what the index holds.
     let mut n: u64 = 7;
-    let noise: String = (0..9_000)
+    let long: String = (0..9_000)
         .map(|_| {
             n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             char::from(b'a' + u8::try_from((n >> 33) % 26).unwrap())
         })
         .collect();
-    let long = format!("http://upstream.invalid/{noise}");
-    let near = format!("http://upstream.invalid/{}", "é".repeat(600));
-    let at = |v: &str, url: &str| {
+    let near = "é".repeat(600);
+    let at = |v: &str, path: &str| {
         let mut f = seen(v, &format!("pkg-{v}.tar.gz"));
-        f.url = url.to_owned();
+        f.url = format!("{AT}{path}");
         f
     };
-    let files = [
-        at("1", "http://upstream.invalid/package/u/t1"),
-        at("2", "http://upstream.invalid/shared"),
-        at("3", "http://upstream.invalid/shared"),
-        at("4", &long),
-        at("5", &format!("{near}/a")),
-        at("6", &format!("{near}/b")),
+    // The record of a sync that read its index there.
+    let record = |url: &str| {
+        let mut f = seen("", "");
+        f.url = url.to_owned();
+        [f]
+    };
+    let paths = [
+        "package/u/t1".to_owned(),
+        "shared".to_owned(),
+        "shared".to_owned(),
+        long.clone(),
+        format!("{near}/a"),
+        format!("{near}/b"),
     ];
+    let files: Vec<_> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| at(&(i + 1).to_string(), p))
+        .collect();
+    let find = |repo: RepoId, path: &str, most: usize| {
+        let path = path.to_owned();
+        async move {
+            s.upstream_files_by_url(repo, &path, most)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|f| {
+                    assert_eq!(f.repo_id, repo);
+                    format!("{} {}", f.package, f.version)
+                })
+                .collect::<Vec<_>>()
+        }
+    };
     s.observe_upstream(r.id, "pkg", &files, Outbox::new(), T0)
         .await
         .unwrap();
+    assert!(find(r.id, "shared", 9).await.is_empty(), "never synced");
+    let index = record(&format!("{AT}registries"));
+    for repo in [r.id, other.id] {
+        s.observe_upstream(repo, "", &index, Outbox::new(), T0)
+            .await
+            .unwrap();
+    }
     s.observe_upstream(other.id, "pkg", &files[..2], Outbox::new(), T0)
         .await
         .unwrap();
-    let find = |repo: RepoId, url: String| async move {
-        s.upstream_file_by_url(repo, &url)
-            .await
-            .unwrap()
-            .map(|f| (f.repo_id, f.version))
-    };
-    for i in [0, 3, 4, 5] {
-        assert_eq!(
-            find(r.id, files[i].url.clone()).await,
-            Some((r.id, files[i].version.clone()))
-        );
+    for (i, path) in paths
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| ![1, 2].contains(i))
+    {
+        assert_eq!(find(r.id, path, 9).await, [format!("pkg {}", i + 1)]);
     }
-    let shared = files[1].url.clone();
-    assert_eq!(find(r.id, shared.clone()).await, None, "two files' URL");
-    assert_eq!(
-        find(other.id, shared).await,
-        Some((other.id, "2".to_owned())),
-        "one file's there"
-    );
-    assert_eq!(find(other.id, long).await, None);
-    assert_eq!(find(r.id, near).await, None, "the start of a URL");
-    assert_eq!(find(r.id, String::new()).await, None);
-    // It follows the observation: moved, then gone.
-    s.observe_upstream(r.id, "pkg", &[at("1", "http://m/x")], Outbox::new(), T1)
+    for (package, there) in [("pkg", true), ("pk", false), ("none", false)] {
+        let any = s.has_upstream_files(r.id, package).await.unwrap();
+        assert_eq!(any, there, "{package}");
+    }
+    // One tree in two versions, then in another package too.
+    assert_eq!(find(r.id, "shared", 9).await, ["pkg 2", "pkg 3"]);
+    assert_eq!(find(other.id, "shared", 9).await, ["pkg 2"]);
+    s.observe_upstream(r.id, "a", &[at("9", "shared")], Outbox::new(), T0)
         .await
         .unwrap();
-    assert_eq!(find(r.id, files[0].url.clone()).await, None);
-    assert!(find(r.id, "http://m/x".to_owned()).await.is_some());
+    assert_eq!(find(r.id, "shared", 9).await, ["a 9", "pkg 2", "pkg 3"]);
+    assert_eq!(find(r.id, "shared", 2).await.len(), 2, "any two");
+    assert!(find(other.id, &long, 9).await.is_empty());
+    for no in [near.as_str(), "", "registries", "ared"] {
+        assert!(find(r.id, no, 9).await.is_empty(), "{no}");
+    }
+    // It follows the observation: moved, then gone; and the index's place.
+    s.observe_upstream(r.id, "pkg", &[at("1", "x")], Outbox::new(), T1)
+        .await
+        .unwrap();
+    assert!(find(r.id, &paths[0], 9).await.is_empty());
+    assert_eq!(find(r.id, "x", 9).await, ["pkg 1"]);
+    let moved = record("http://elsewhere.invalid/registries");
+    s.observe_upstream(r.id, "", &moved, Outbox::new(), T1)
+        .await
+        .unwrap();
+    assert!(find(r.id, "x", 9).await.is_empty());
+    s.observe_upstream(r.id, "", &index, Outbox::new(), T1)
+        .await
+        .unwrap();
     s.forget_upstream(r.id, Outbox::new(), T1).await.unwrap();
-    assert_eq!(find(r.id, "http://m/x".to_owned()).await, None);
+    assert!(find(r.id, "x", 9).await.is_empty());
 }

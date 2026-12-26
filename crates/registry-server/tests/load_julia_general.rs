@@ -795,14 +795,28 @@ fn no_comparison(doc: &Value) -> Vec<String> {
     let rows = doc["compared"].as_array().map_or(&[][..], Vec::as_slice);
     for (profile, order) in doc["compare"].as_object().into_iter().flatten() {
         let ran: Vec<&Value> = rows.iter().filter(|r| r["profile"] == **profile).collect();
+        let ended = |r: &Value| {
+            !cell(&r["gate"]).starts_with("broken")
+                && !r["served_ms"].is_null()
+                && r["sync"]["finished"] == true
+        };
+        let base_ended = ran
+            .iter()
+            .any(|r| r["compared_build"] == "base" && ended(r));
         for (i, build) in order.as_array().into_iter().flatten().enumerate() {
             let why = match ran.get(i) {
                 None => "did not run",
                 Some(r) if cell(&r["gate"]).starts_with("broken") => "broke",
                 Some(r) if r["served_ms"].is_null() || r["sync"]["finished"] != true => {
                     let limit = cell(&doc["compared_give_up_after"]);
+                    // A slow runner slows both builds.
+                    let means = if build == "this" && base_ended {
+                        "the base ended on the same machine, so this build may be slower"
+                    } else {
+                        "which a slow runner explains: not a finding of a regression"
+                    };
                     out.push(format!(
-                        "{profile} proxy, run {} ({}): it met the time limit of {limit} before it ended, which a slow runner explains: not a finding of a regression",
+                        "{profile} proxy, run {} ({}): it met the time limit of {limit} before it ended, {means}",
                         i + 1,
                         cell(build)
                     ));
@@ -949,7 +963,7 @@ fn page(doc: &Value) -> String {
 /// What the numbers do and do not say, kept with them.
 const NOTES: [&str; 6] = [
     "Statements, transactions and blob counts are of the phases that ended: of a sync not finished they leave out the phase it was in. They are the server process's while each phase ran, everything else it did then included: the renders at the proxy's creation, a virtual's, and the render jobs the sync queued. BEGIN, COMMIT and the connection pool's liveness pings are not among the statements.",
-    "Documents checked are index documents (every alias, part and root) as a render stores them, documents written those not stored before: a document checked twice was rendered twice. package_render holds each package's own store reads and writes; store holds the root's documents only. blob_time_ms sums concurrent writers.",
+    "Documents checked are index documents (parts and roots, and an alias for each fetched version) as a render stores them, documents written those not stored before: a document checked twice was rendered twice. package_render holds each package's own store reads and writes; store holds the root's documents only. blob_time_ms sums concurrent writers.",
     "The upstream is generated and served from 127.0.0.1 on the same machine: index_fetch holds no real network, and its shapes are General's figures of the day named under `general`, not General.",
     "postgres-s3 is SeaweedFS on the same machine, without a network's latency: against a real object store, count the blob checks and writes.",
     "One sample per row, the profiles one after another on one machine and one Postgres: the report says nothing of the spread.",
@@ -1146,6 +1160,7 @@ async fn the_harness_measures_a_small_first_sync() {
         "{verdicts:?}"
     );
     let versions = doc["fixture"]["versions"].as_u64().unwrap();
+    let packages = doc["fixture"]["packages"].as_u64().unwrap();
     let runs = doc["runs"].as_array().unwrap();
     assert_eq!(runs.len(), file.runs.profiles.len() * 2);
     for r in runs {
@@ -1196,12 +1211,12 @@ async fn the_harness_measures_a_small_first_sync() {
         };
         // The packages are written in bulk, in one transaction at least
         // (`bulk_sync.rs` holds the sync to how few statements), and
-        // at least one alias blob per version rendered (the root render's
-        // own, or a render job's before it).
+        // each package's part is a document; its versions are none (PR 3c).
         assert!(n(&phase("observe")["statements"]) >= 4, "{r:#}");
         assert!(n(&phase("observe")["transactions"]) >= 1, "{r:#}");
         assert!(r["sync"]["longest_bulk_write_ms"].is_u64(), "{r:#}");
-        assert!(n(&r["sync"]["blob_writes"]) >= versions, "{r:#}");
+        let written = n(&r["sync"]["blob_writes"]);
+        assert!(written >= packages && written < versions, "{r:#}");
         assert!(n(&r["sync"]["blob_checks"]) >= n(&r["sync"]["blob_writes"]));
         assert!(n(&r["peak_rss_kb"]) >= n(&r["peak_rss_when_served_kb"]));
         assert!(n(&r["peak_rss_when_served_kb"]) >= n(&r["rss_before_kb"]));
@@ -1358,7 +1373,7 @@ fn the_page_shows_a_miss() {
         assert!(text.contains(want), "{want}: {text}");
     }
     // At the top, before any number.
-    let no = "**No comparison with the base:** sqlite-fs proxy, run 2 (this): it met the time limit of 20m before it ended, which a slow runner explains";
+    let no = "**No comparison with the base:** sqlite-fs proxy, run 2 (this): it met the time limit of 20m before it ended, the base ended on the same machine, so this build may be slower.";
     let at = text.find(no).unwrap_or_else(|| panic!("{text}"));
     assert!(at < text.find("Commit").unwrap(), "{text}");
 }
@@ -1391,6 +1406,15 @@ fn a_comparison_needs_every_run_of_it() {
             [format!("postgres-fs proxy, run 2 (base): {why}")]
         );
     }
+    // A runner too slow for this build alone is no excuse for it.
+    let slower = missing(vec![
+        row("this", Value::Null, false, "missed"),
+        good("base"),
+        good("this"),
+    ]);
+    assert_eq!(slower.len(), 1);
+    assert!(slower[0].contains("may be slower"), "{slower:?}");
+    assert!(!slower[0].contains("not a finding"), "{slower:?}");
     assert_eq!(missing(vec![good("this"), good("base")]).len(), 1);
     // No base to compare with, on a run that should have one.
     assert_eq!(missing(Vec::new()).len(), 3);
