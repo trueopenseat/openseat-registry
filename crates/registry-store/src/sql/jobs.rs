@@ -573,6 +573,12 @@ impl SqlStore {
     }
 }
 
+/// What the leased jobs of a kind require, read by `jobs_reap`. Every lease
+/// of a capped kind asks, in its write transaction; with `kind` as it is,
+/// SQLite read every job of the kind (story 6.5).
+pub(crate) const LEASED_OF_KIND: &str = "SELECT capabilities_required FROM jobs
+     WHERE kind || '' = $1 AND state = 'leased' AND lease_expires_at > $2";
+
 /// The leases that ran out, the oldest first: in the order of `jobs_reap`.
 /// Asked in the order of their ids, SQLite read every job (story 6.5).
 pub(crate) fn expired_sql() -> String {
@@ -675,15 +681,12 @@ impl JobRepo for SqlStore {
                     .await
                     .map_err(map_error)?;
             }
-            let rows = sqlx::query(
-                "SELECT capabilities_required FROM jobs
-                 WHERE kind = $1 AND state = 'leased' AND lease_expires_at > $2",
-            )
-            .bind(cap.kind.clone())
-            .bind(now)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(map_error)?;
+            let rows = sqlx::query(LEASED_OF_KIND)
+                .bind(cap.kind.clone())
+                .bind(now)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(map_error)?;
             capped_leased = rows.len();
             for r in &rows {
                 if let Some(i) = prefix_of(cap, &json(r, "capabilities_required")?) {

@@ -1040,6 +1040,7 @@ mod tests {
                 &["decisions_file_claim", "decisions_repo_state"][..],
             ),
             (jobs::expired_sql(), &["jobs_reap"][..]),
+            (jobs::LEASED_OF_KIND.to_owned(), &["jobs_reap"][..]),
             // The primary key, from the last id on.
             (
                 build::plannable_sql(&[crate::PlannedSources {

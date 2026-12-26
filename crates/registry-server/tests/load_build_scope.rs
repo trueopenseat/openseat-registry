@@ -541,7 +541,7 @@ async fn finish_builds(reg: &Reg, targets: usize, minors: usize, over: &AtomicBo
     let mut built = Vec::new();
     for (i, t) in SUPPORTED.iter().take(targets).enumerate() {
         if t.ends_with("x86_64") {
-            built.push(format!("capabilities_required LIKE '%build:{t}:%'"));
+            built.push(format!("'{t}'"));
             writeln!(
                 text,
                 "[[targets]]\nname = \"{t}\"\nimages = {{ {} }}",
@@ -556,14 +556,18 @@ async fn finish_builds(reg: &Reg, targets: usize, minors: usize, over: &AtomicBo
     ));
     let engine = Arc::new(FakeEngine::new().on_platform("linux/amd64"));
     let runner = Runner::new(client, engine, RunnerConfig::parse(&text).unwrap()).unwrap();
-    let waiting = format!(
-        "SELECT COUNT(*) FROM jobs WHERE kind = 'build' AND state = 'queued' AND priority = {} AND ({})",
-        registry_types::event::priority::BUILD,
-        built.join(" OR ")
+    // Asked by the index on target, R minor and package: counting what waits
+    // would cost more the further the pass is.
+    let of: Vec<String> = MINORS.iter().take(minors).map(|m| quoted(m)).collect();
+    let asked_for = format!(
+        "SELECT COUNT(*) FROM build_subjects WHERE target IN ({}) AND r_minor IN ({})
+            AND package >= 'during' AND package < 'durinh'",
+        built.join(", "),
+        of.join(", ")
     );
     let mut finished = 0;
     while finished == 0 || !over.load(Ordering::SeqCst) {
-        if count(reg, &waiting).await == 0 {
+        if count(reg, &asked_for).await <= i64::try_from(finished).unwrap() {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         }
