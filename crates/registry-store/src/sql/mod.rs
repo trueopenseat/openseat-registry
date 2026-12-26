@@ -945,6 +945,9 @@ pub(crate) fn dead_event(job: &crate::model::Job, error: &str) -> NewEvent {
 
 pub(crate) use rows::*;
 
+#[doc(hidden)]
+pub use lifecycle::digest_statements;
+
 #[cfg(test)]
 mod tests {
     use super::*;
