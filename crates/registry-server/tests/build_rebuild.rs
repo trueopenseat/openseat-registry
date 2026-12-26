@@ -2286,3 +2286,44 @@ async fn the_report_tells_of_the_failure_that_is_wanted_now() {
         reg.stop().await;
     }
 }
+
+/// An image is put back: the build wanted then is older than the one served,
+/// and is counted all the same when it is not publishable here.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_report_counts_an_older_build_not_publishable_here() {
+    for b in backends() {
+        let (reg, clock, text) = sched::start_text(b, &["4.5"], POLICY, "", None).await;
+        for (r, v) in [("other", "1.2"), ("cran", "1.0")] {
+            sched::hosted(&reg, r).await;
+            publish(&reg, r, "depq", v, "").await;
+        }
+        publish(&reg, "other", "appr", "1.0", "Imports: depq\n").await;
+        quiet(&reg).await;
+        build_on(&reg, image("4.5"), "4.5.1").await;
+        // `cran` alone wants the build on the other image, with its `depq`.
+        let path = "/api/v1/orgs/default/repos/other";
+        let revision = reg.admin_get(path).await.json()["revision"].clone();
+        let archived = json!({ "state": "archived", "revision": revision });
+        assert_eq!(reg.send_patch(path, archived).await.status, StatusCode::OK);
+        publish(&reg, "cran", "appr", "1.0", "Imports: depq\n").await;
+        quiet(&reg).await;
+        assert_eq!(counts(&report(&reg, &["appr"]).await), (0, 0, 0), "{b:?}");
+        let refreshed = text.replace(image("4.5"), &new_image());
+        let reg = reg.restart_clocked(&refreshed, clock.clone()).await;
+        wait_builds(&reg, 60, |j| of(j, "appr").len() == 2).await;
+        quiet(&reg).await;
+        build_on(&reg, &new_image(), "4.5.2").await;
+        let t = report(&reg, &["appr"]).await;
+        assert_eq!(
+            (counts(&t), reason_of(&t, "appr")),
+            ((0, 0, 0), Value::Null),
+            "{b:?}: served"
+        );
+        let reg = reg.restart_clocked(&text, clock.clone()).await;
+        quiet(&reg).await;
+        let t = report(&reg, &["appr"]).await;
+        assert_eq!(counts(&t), (0, 1, 0), "{b:?}: {t}");
+        assert_eq!(reason_of(&t, "appr"), Value::Null, "{b:?}: served still");
+        reg.stop().await;
+    }
+}

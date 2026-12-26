@@ -676,7 +676,7 @@ again. `registry.build.untriaged_failures{target}` is untriaged failures of
 attempted builds over attempted builds, without superseded failures. A
 failure is superseded when it is of a version that a newer one replaced (a
 newer version has a build on that target and R minor, built or not), or of a
-build that another of the same version replaced: one planned later (a new
+build that another of the same source replaced: one planned later (a new
 version of a `LinkingTo` dependency, a rebuild without a quarantined one), or
 any on the image configured now where the failed one ran on an earlier image.
 It is listed with `superseded: true` and counted in neither share.
@@ -754,8 +754,11 @@ replace it, and lists 50 of each kind with repository, package and version:
 | `failed` | failed, and a quarantined dependency holds the binary meanwhile (`403 artifact.quarantined`) | triage the failure (`failure_id`). It ends with the quarantine cleared, a new version of the package or of a `LinkingTo` dependency, another image digest, another of the binary's dependencies quarantined, or a changed list of system requirements. Also when another repository started the rebuild |
 
 A refusal is counted while the binary it was to replace is still there and the
-rebuild is still wanted: not after the hold it was built for ended, nor for an
-image that is not configured any more. `complete: false`: more than 5,000 names
+image of the rebuild is configured, and, for a held binary, until the hold
+ends. It is still counted when the rebuild is no longer wanted for another
+reason, as when the `LinkingTo` version it was built with is yanked.
+`not_publishable` can miss a name in that case too: after such a yank, when the
+wanted build is older than the one served. `complete: false`: more than 5,000 names
 of a target would have to be looked into, so the last two are at least what is
 counted. The `r_minors[].missing` list gives a held package the reason
 `rebuild_refused` (with the code), or `held` while there is nothing to build it
