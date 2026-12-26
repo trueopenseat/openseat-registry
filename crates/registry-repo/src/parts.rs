@@ -208,9 +208,13 @@ impl<S: Store + Send + Sync> Repos<S> {
         render: Render,
         texts: Arc<Texts>,
     ) -> Result<GroupMade> {
+        // Declared first: it goes after the documents.
+        let _turn = texts.turn.clone();
         let shared = of.clone();
         // Off the runtime's threads: rendering is work for the processor.
         let (docs, seen, mut made) = tokio::task::spawn_blocking(move || {
+            // `texts`, and with it a sync's turn, until this is through.
+            let texts = texts;
             let (repo, t, ctx) = &*shared;
             let mut made = GroupMade::default();
             let mut docs = Vec::new();

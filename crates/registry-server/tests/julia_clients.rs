@@ -1432,9 +1432,10 @@ async fn a_fresh_depot_whose_first_registry_read_answers_503() {
     let Some(bin) = julia_bin() else { return };
     for b in backends() {
         let g = common::julia_upstream::general().await;
-        // The first sync takes as long as the test runs.
+        // The first sync takes as long as the test runs, and is let to: past
+        // `index_timeout` it would fail and another begin.
         g.up.delay_registries(1_800_000);
-        let (reg, _scan) = julia::start(b, "").await;
+        let (reg, _scan) = julia::start(b, "\n[proxy]\nindex_timeout = \"30m\"\n").await;
         julia::proxy(
             &reg,
             "general-proxy",

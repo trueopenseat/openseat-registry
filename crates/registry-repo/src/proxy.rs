@@ -8,8 +8,8 @@
 //! requests are capped per replica. Bytes are never served before
 //! `published`, except where the repository declared `serve_then_scan`.
 
-use crate::index_turn::MAX_TURN;
 use crate::settings::RepoSettings;
+use crate::texts::Kept;
 use crate::types::{IndexPackage, RepoType, UpstreamCodec, UpstreamEntry};
 use crate::upstream::{file_url_allowed, resolve, same_origin, unreachable};
 use crate::{Repos, Served, Uploaded};
@@ -66,10 +66,18 @@ pub struct ProxyConfig {
     pub metadata_ttl: Duration,
     /// The largest upstream document read.
     pub max_doc: u64,
+    /// The most files one package may have upstream (`[limits]
+    /// max_upstream_files`): each takes about 10 KB while the package is
+    /// read and rendered.
+    pub max_files: usize,
     /// How much an upstream index may say, for a type that bounds it, in
     /// bytes: what its entries come to in the store (`[proxy]
     /// max_index`; Julia).
     pub max_index: u64,
+    /// How long the documents of such an index may take to arrive, all
+    /// together: no other of its kind is read meanwhile (`[proxy]
+    /// index_timeout`).
+    pub index_timeout: Duration,
     /// The shortest metadata refresh and sync cadence a repository may
     /// set (`[proxy]`; F22): shorter ones are refused, never clamped.
     pub min_metadata_refresh: Duration,
@@ -80,8 +88,16 @@ pub struct ProxyConfig {
     pub type_timings: std::collections::BTreeMap<String, TypeTimings>,
 }
 
+/// The default of `[limits] max_upstream_files`: four times `ddtrace`, which
+/// has 48,000 (December 2026).
+pub const DEFAULT_MAX_FILES: usize = 200_000;
+
 /// The default of `[proxy] max_index`.
 pub const DEFAULT_MAX_INDEX: u64 = 2 << 30;
+/// The default of `[proxy] index_timeout`, and the most it may be: well
+/// under what a whole sync may take ([`crate::index_turn::MAX_TURN`]).
+pub const DEFAULT_INDEX_TIMEOUT: Duration = Duration::from_secs(60);
+pub const MAX_INDEX_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 impl Default for ProxyConfig {
     fn default() -> Self {
@@ -92,7 +108,9 @@ impl Default for ProxyConfig {
             follow_interval: Duration::from_millis(250),
             metadata_ttl: Duration::from_secs(300),
             max_doc: 16 << 20,
+            max_files: DEFAULT_MAX_FILES,
             max_index: DEFAULT_MAX_INDEX,
+            index_timeout: DEFAULT_INDEX_TIMEOUT,
             min_metadata_refresh: Duration::from_secs(60),
             min_sync: Duration::from_secs(3600),
             type_timings: std::collections::BTreeMap::new(),
@@ -115,11 +133,18 @@ const MIN_REFRESH_GAP: Duration = Duration::from_secs(2);
 /// it, by URL.
 type Indexes = std::collections::BTreeMap<String, Vec<(String, Box<dyn IndexPackage>)>>;
 
+/// [`Indexes`] that work off the async runtime can hold on to when its sync
+/// is stopped: the turn goes when the last of them does.
+struct HeldIndexes {
+    packages: Indexes,
+    _turn: Option<Arc<crate::index_turn::Turn>>,
+}
+
 /// What the indexes list of `names`, from each document that lists it, the
 /// URLs resolved against it: a filename once, the first document's. Off the
 /// async runtime: a package of many versions takes seconds to make.
 async fn listed_files(
-    index: &Arc<Indexes>,
+    index: &Arc<HeldIndexes>,
     names: Vec<String>,
 ) -> Result<std::collections::BTreeMap<String, Vec<UpstreamEntry>>> {
     let index = index.clone();
@@ -127,7 +152,7 @@ async fn listed_files(
         let of = |name: &String| {
             let mut seen = std::collections::HashSet::new();
             let mut out = Vec::new();
-            for (url, package) in index.get(name).into_iter().flatten() {
+            for (url, package) in index.packages.get(name).into_iter().flatten() {
                 for mut e in package.entries() {
                     if seen.insert(e.filename.clone()) {
                         e.url = resolve(url, &e.url);
@@ -177,7 +202,7 @@ fn as_stored(
 }
 
 /// [`listed_files`] of one package.
-async fn listed_files_of(index: &Arc<Indexes>, name: &str) -> Result<Vec<UpstreamEntry>> {
+async fn listed_files_of(index: &Arc<HeldIndexes>, name: &str) -> Result<Vec<UpstreamEntry>> {
     let mut files = listed_files(index, vec![name.to_owned()]).await?;
     Ok(files.remove(name).unwrap_or_default())
 }
@@ -254,6 +279,15 @@ pub(crate) type Refreshes =
 /// Per repository on this process: the sync a root pre-scan round last
 /// ran for, and the name it stopped at (review F28).
 pub(crate) type RootPrescans = Arc<Mutex<HashMap<RepoId, (Option<Millis>, Option<String>)>>>;
+
+/// Per package of [`PRESCANNED_ONCE`] files or more on this process: when its
+/// upstream, and its repository's index, was read that it was pre-scanned
+/// for (and any package's, while its pre-scan runs).
+pub(crate) type Prescans = Arc<Mutex<HashMap<(RepoId, String), (Millis, Option<Millis>)>>>;
+
+/// From how many files a package is pre-scanned once for each read of its
+/// upstream.
+const PRESCANNED_ONCE: usize = 1_000;
 
 /// The most packages one root pre-scan round looks at (review F28): a hard
 /// cap on what a `PACKAGES` read can queue.
@@ -507,6 +541,41 @@ fn observed(doc_url: &str, e: UpstreamEntry) -> ObservedFile {
     }
 }
 
+/// A package's files from every document that lists it: a file listed twice
+/// keeps its first listing whose URL is allowed.
+#[derive(Default)]
+struct Merged {
+    files: Vec<ObservedFile>,
+    seen: std::collections::HashSet<(String, String)>,
+}
+
+impl Merged {
+    /// Adds what the document at `url` lists. Gives the files whose URL is
+    /// off the origin of `base`: they are left out.
+    fn add(&mut self, base: &str, url: &str, entries: Vec<UpstreamEntry>) -> Vec<String> {
+        let mut refused = Vec::new();
+        for e in entries {
+            if !file_url_allowed(base, &resolve(url, &e.url)) {
+                refused.push(e.filename);
+            } else if self.seen.insert((e.version.clone(), e.filename.clone())) {
+                self.files.push(observed(url, e));
+            }
+        }
+        refused
+    }
+}
+
+/// The refusal of a package of more files than `[limits]
+/// max_upstream_files`.
+fn too_many_files(url: &str, files: usize, most: usize) -> Error {
+    let why = format!(
+        "the package has {files} files upstream, more than `[limits] max_upstream_files` ({most})"
+    );
+    let mut e = unreachable(url, &why);
+    e.message = why;
+    e
+}
+
 /// The key of a repository's first placeholder-free root document.
 fn root_key<S: Store + Send + Sync>(repos: &Repos<S>, repo: &Repository) -> Result<String> {
     let t = repos.repo_type(repo)?;
@@ -734,12 +803,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let index_urls = codec.index_urls(base);
         if !index_urls.is_empty() {
             let mut gap = self.metadata_refresh(repo);
-            if self
-                .store
-                .upstream_files(repo.id, package)
-                .await?
-                .is_empty()
-            {
+            if !self.store.has_upstream_files(repo.id, package).await? {
                 gap = gap.min(UNLISTED_RESYNC);
             }
             if !self.checked_within(repo, SYNC_KEY, gap).await?
@@ -748,9 +812,10 @@ impl<S: Store + Send + Sync> Repos<S> {
                 tracing::warn!(repo = %repo.id, error = %e, "upstream index sync failed; using what is known");
             }
         }
-        // Every document listing the package, merged; a file listed twice
-        // keeps its first listing.
-        let mut files: Vec<ObservedFile> = Vec::new();
+        // Every document listing the package, merged.
+        let mut merged = Merged::default();
+        let mut read = 0;
+        let most = self.proxy.max_files;
         for url in codec.package_urls(base, package) {
             if index_urls.contains(&url) {
                 continue;
@@ -767,28 +832,39 @@ impl<S: Store + Send + Sync> Repos<S> {
             else {
                 continue;
             };
-            let entries = codec
-                .parse_package(package, &body)
+            read += body.len();
+            let room = self.room.take(crate::room::weight(0, body.len())).await;
+            // Off the async runtime: a page can be tens of megabytes.
+            let (pt, name) = (t.clone(), package.to_owned());
+            let parsed = tokio::task::spawn_blocking(move || -> Result<_> {
+                let codec = crate::proxy::codec(&pt)?;
+                let count = codec.count_files(&body);
+                if count > most {
+                    return Ok((room, Err(count)));
+                }
+                let entries = codec.parse_package(&name, &body);
+                Ok((room, Ok(entries)))
+            })
+            .await
+            .map_err(|e| unreachable(&url, e))??;
+            let (_room, entries) = parsed;
+            let entries = entries
+                .map_err(|n| too_many_files(&url, n, most))?
                 .map_err(|e| unreachable(&url, format!("{}: {}", e.code, e.message)))?;
-            for e in entries {
-                if files
-                    .iter()
-                    .any(|f| f.version == e.version && f.filename == e.filename)
-                {
-                    continue;
-                }
-                if !file_url_allowed(base, &resolve(&url, &e.url)) {
-                    tracing::warn!(
-                        repo = %repo.id,
-                        package,
-                        file = %e.filename,
-                        "an upstream file URL off the upstream's origin was ignored"
-                    );
-                    continue;
-                }
-                files.push(observed(&url, e));
+            for file in merged.add(base, &url, entries) {
+                tracing::warn!(
+                    repo = %repo.id,
+                    package,
+                    file = %file,
+                    "an upstream file URL off the upstream's origin was ignored"
+                );
+            }
+            if merged.files.len() > most {
+                return Err(too_many_files(&url, merged.files.len(), most));
             }
         }
+        let files = merged.files;
+        let _room = self.room.take(crate::room::weight(files.len(), read)).await;
         let mut ob = Outbox::new();
         ob.job(registry_store::kinds::render_job(repo.id, Some(package)));
         ob.job(registry_store::kinds::render_job(repo.id, None));
@@ -914,7 +990,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// `proxy.first_fetch_pending`.
     async fn sync_index_rendered(&self, repo: &Repository, wait: bool) -> Result<(bool, bool)> {
         if self.synced(repo).await? {
-            return self.sync_index_as(repo, None, wait).await;
+            return self.sync_index_in_turn(repo, None, wait).await;
         }
         // The first sync is one for every node (E09 story 3): another waits
         // for it, and finds it done or takes it up where it was left.
@@ -928,7 +1004,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             .await?
         };
         let done = match self.synced(repo).await {
-            Ok(false) => self.sync_index_as(repo, Some(&turn), wait).await,
+            Ok(false) => self.sync_index_in_turn(repo, Some(&turn), wait).await,
             Ok(true) => Ok((true, true)),
             Err(e) => Err(e),
         };
@@ -992,12 +1068,51 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(())
     }
 
-    /// The sync itself; `first`: none has ended yet.
-    async fn sync_index_as(
+    /// [`Repos::sync_index_as`], for a type that asks for it with the turn
+    /// of the one index in memory, taken before the first request. A sync
+    /// that has it too long is stopped: what it read, the turn and its
+    /// lease go with it.
+    async fn sync_index_in_turn(
         &self,
         repo: &Repository,
         turn_of_first: Option<&crate::turn::Turn<S>>,
         wait: bool,
+    ) -> Result<(bool, bool)> {
+        if !codec(&self.repo_type(repo)?)?.one_index_at_a_time() {
+            return self.sync_index_as(repo, turn_of_first, None).await;
+        }
+        let turn = if wait {
+            self.index_turns.take(repo.id).await
+        } else {
+            let turn = self.index_turns.try_take(repo.id);
+            turn.ok_or_else(|| pending(false, None))?
+        };
+        // Its lease may have run out while it waited here: before the
+        // download, not after it.
+        if let Some(first) = turn_of_first {
+            first.still_held().await?;
+        }
+        let sync = self.sync_index_as(repo, turn_of_first, Some(Arc::new(turn)));
+        let most = self.max_turn;
+        tokio::time::timeout(most, sync).await.map_err(|_| {
+            tracing::error!(repo = %repo.id, seconds = most.as_secs(), "a sync took too long and was stopped");
+            let why = format!("the sync took more than {} s and was stopped", most.as_secs());
+            Error::new(RegistryCode::ProxyUpstreamUnreachable, why.clone())
+                .with_detail(json!({ "reason": why }))
+        })?
+    }
+
+    /// The sync itself; `turn_of_first`: none has ended yet, and this is
+    /// the turn of who does the first. `turn`: held as long as anything
+    /// read of the index is in memory, and until a first sync's packages
+    /// and root are rendered, also by what still runs of a sync that is
+    /// stopped ([`crate::texts::Texts`]). (Of that one, a document on its
+    /// way to the blob store can outlive the turn by its write.)
+    async fn sync_index_as(
+        &self,
+        repo: &Repository,
+        turn_of_first: Option<&crate::turn::Turn<S>>,
+        turn: Option<Arc<crate::index_turn::Turn>>,
     ) -> Result<(bool, bool)> {
         let first = turn_of_first.is_some();
         // A first sync that lost its turn writes nothing more (E09 story 3):
@@ -1024,15 +1139,8 @@ impl<S: Store + Send + Sync> Repos<S> {
         // Each index's entries, their URLs resolved against it (story 5.2:
         // a Bioconductor release has one per tree). An index the upstream
         // does not have adds nothing, unless it has none of them.
-        let alone = codec.one_index_at_a_time();
         let group_weight = group_weight(self.proxy.max_index);
-        if alone && !wait && self.index_turns.anothers(repo.id) {
-            // Its place among those who wait.
-            let _ = self.index_turns.try_take(repo.id, MAX_TURN);
-            return Err(pending(false, None));
-        }
-        // Declared before the index, so it is given up after it.
-        let mut turn: Option<crate::index_turn::Turn> = None;
+        let until = std::time::Instant::now() + self.proxy.index_timeout;
         let mut index = Indexes::new();
         let mut found = false;
         // The directories of the indexes the upstream lacks this time
@@ -1052,12 +1160,30 @@ impl<S: Store + Send + Sync> Repos<S> {
         // How many indexes a redirecting document named, and the ones read
         // (code review 9.2 F364).
         let mut listed: Option<(usize, Vec<String>)> = None;
+        let get = async |url: &str| match &turn {
+            None => self.upstream.get_doc(base, url, max, codec.accept()).await,
+            Some(turn) => {
+                let accept = codec.accept();
+                let read = self
+                    .upstream
+                    .get_index(base, url, max, accept, until, turn.clone())
+                    .await;
+                if read.is_err() && std::time::Instant::now() >= until {
+                    let most = self.proxy.index_timeout.as_secs();
+                    let why = format!(
+                        "the index did not arrive within {most} s (`[proxy] index_timeout` allows more)"
+                    );
+                    let mut e = unreachable(url, &why);
+                    if let Some(d) = e.detail.as_mut() {
+                        d["reason"] = json!(why);
+                    }
+                    return Err(e);
+                }
+                read
+            }
+        };
         for url in &urls {
-            let Some(body) = self
-                .upstream
-                .get_doc(base, url, max, codec.accept())
-                .await?
-            else {
+            let Some(body) = get(url).await? else {
                 missing.push(url.rsplit_once('/').map_or(url.as_str(), |(dir, _)| dir));
                 continue;
             };
@@ -1067,6 +1193,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             let docs: Vec<(String, Vec<u8>)> = match codec.index_redirects(url, &body) {
                 None => vec![(url.clone(), body)],
                 Some(redirects) => {
+                    drop(body);
                     let mut docs = Vec::new();
                     let read = listed.get_or_insert_with(|| (0, Vec::new()));
                     read.0 += redirects.listed.max(redirects.hrefs.len());
@@ -1076,11 +1203,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                             tracing::warn!(repo = %repo.id, "an upstream index named off the upstream's origin was ignored");
                             continue;
                         }
-                        let Some(b) = self
-                            .upstream
-                            .get_doc(base, &target, max, codec.accept())
-                            .await?
-                        else {
+                        let Some(b) = get(&target).await? else {
                             return Err(unreachable(&target, "the index it names is gone"));
                         };
                         read.1.push(crate::upstream::redact(&target));
@@ -1095,21 +1218,13 @@ impl<S: Store + Send + Sync> Repos<S> {
             phases.end("index_fetch", &self.blobs);
             for (url, body) in docs {
                 found = true;
-                if alone && turn.is_none() {
-                    turn = if wait {
-                        Some(self.index_turns.take(repo.id, MAX_TURN).await)
-                    } else {
-                        self.index_turns.try_take(repo.id, MAX_TURN)
-                    };
-                    if turn.is_none() {
-                        return Err(pending(false, None));
-                    }
-                }
                 // Off the async runtime (code review 9.2 F346): a whole
                 // registry parses for seconds.
                 let (pt, purl, pin) = (t.clone(), url.clone(), pinned.clone());
                 let most = self.proxy.max_index;
+                let held = turn.clone();
                 let (parsed, meta) = tokio::task::spawn_blocking(move || {
+                    let _held = held;
                     crate::proxy::codec(&pt)
                         .map(|c| c.parse_index_meta(&purl, &body, pin.as_ref(), most))
                 })
@@ -1196,7 +1311,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         for (name, stored) in self.store.upstream_weights(repo.id).await? {
             *weights.entry(name).or_default() += stored;
         }
-        let index = Arc::new(index);
+        let index = Arc::new(HeldIndexes {
+            packages: index,
+            _turn: turn.clone(),
+        });
         phases.end("load_known", &self.blobs);
         // A first sync queues no render job for a package: it renders its
         // root, and that renders every package that never was, once.
@@ -1231,7 +1349,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             let (place, now, ctx) = self.begin_render(repo.id).await?;
             let of = Arc::new((now, t.clone(), ctx));
             making = Some((
-                self.making(of, place, crate::texts::Kept::new(&self.scratch)),
+                self.making(of, place, Kept::new(&self.scratch, turn.clone())),
                 self.touched(repo).await?,
                 fill,
             ));
@@ -1369,18 +1487,17 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
         }
         // Not read again: its memory is the root render's to use.
-        let listed: std::collections::BTreeSet<String> = index.keys().cloned().collect();
+        let listed: std::collections::BTreeSet<String> = index.packages.keys().cloned().collect();
         drop(index);
-        if !first {
-            // Another sync may hold an index now. After a first one the
-            // root's render takes as much, so the turn goes on.
-            drop(turn.take());
-        }
+        // Another sync may hold an index now. After a first one the groups
+        // still at work and the root's render take as much, so the turn
+        // goes on.
+        let turn = turn.filter(|_| first);
         phases.end("observe", &self.blobs);
         // A package that failed has none, nor has one that something changed
         // meanwhile: the root's render makes it, or leaves it out as any
         // other that fails.
-        let mut kept = crate::texts::Kept::new(&self.scratch);
+        let mut kept = Kept::new(&self.scratch, turn.clone());
         if let Some((making, _, fill)) = making {
             kept = making.end().await?.kept;
             fill.end().await;
@@ -1411,6 +1528,8 @@ impl<S: Store + Send + Sync> Repos<S> {
         self.store
             .observe_upstream(repo.id, SYNC_KEY, &record, ob, self.clock.now())
             .await?;
+        // Not before the sync is recorded.
+        drop(turn);
         phases.end("record", &self.blobs);
         (self.notify_jobs)();
         Ok((changed, first))
@@ -1453,8 +1572,11 @@ impl<S: Store + Send + Sync> Repos<S> {
             // `sync_index_rendered`); this worker does not.
             let alone = codec(&self.repo_type(&repo)?)?.one_index_at_a_time();
             if alone && self.index_turns.anothers(repo.id) {
-                let _ = self.index_turns.try_take(repo.id, MAX_TURN);
-                return Ok(self.sync_later(&repo));
+                match self.index_turns.try_take(repo.id) {
+                    None => return Ok(self.sync_later(&repo)),
+                    // Free since: the shared sync takes it.
+                    Some(turn) => turn.hand_on(repo.id),
+                }
             }
             let read = self.sync_shared(&repo);
             loop {
@@ -1484,20 +1606,29 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(Outbox::new())
     }
 
+    /// These, with syncs stopped after `most` instead of an hour (tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_max_turn(mut self, most: Duration) -> Self {
+        self.max_turn = most;
+        self
+    }
+
     /// Keeps the turn of the one upstream index in memory for `repo` until
     /// the result is dropped (tests: a sync that is still at it); `None`
     /// when it is taken.
     #[doc(hidden)]
     pub fn hold_index_turn(&self, repo: RepoId) -> Option<Box<dyn std::any::Any + Send>> {
-        let turn = self.index_turns.try_take(repo, MAX_TURN)?;
+        let turn = self.index_turns.try_take(repo)?;
         Some(Box::new(turn))
     }
 
     /// The same job again in ten seconds: another index is in memory now,
-    /// and a worker that waited for it would keep every other sync waiting,
-    /// other types' too. The job is done and queued anew, so its attempts
-    /// start again: having waited is no failure. It keeps its place among
-    /// those who wait ([`crate::index_turn`]).
+    /// or another node is at this proxy's first sync, and a worker that
+    /// waited for either would keep every other sync waiting, other types'
+    /// too. The job is done and queued anew, so its attempts start again:
+    /// having waited is no failure. It keeps its place among those who wait
+    /// ([`crate::index_turn`]).
     fn sync_later(&self, repo: &Repository) -> Outbox {
         let mut job = registry_store::kinds::proxy_sync_job(repo.id);
         job.not_before = Some(self.clock.now() + ms(crate::index_turn::ASK_AGAIN));
@@ -1722,31 +1853,64 @@ impl<S: Store + Send + Sync> Repos<S> {
         Ok(at.is_some_and(|at| self.clock.now().saturating_sub(at) < ms(gap)))
     }
 
-    /// The package's observations, refreshed when it was never asked
-    /// upstream or last asked more than `metadata_ttl` ago (found or not);
-    /// `true` with them when they were refreshed. A failed refresh falls
-    /// back to what is known.
-    pub(crate) async fn observed(
-        &self,
-        repo: &Repository,
-        package: &str,
-    ) -> Result<(Vec<UpstreamFile>, bool)> {
-        let known = self.store.upstream_files(repo.id, package).await?;
+    /// Whether the upstream has files of the package, asked again when it
+    /// never was or was last asked more than `metadata_ttl` ago (found or
+    /// not); and whether it was asked again. A failed refresh falls back to
+    /// what is known. Never the files: a read of a page that is fresh has
+    /// no use for tens of thousands of them.
+    pub(crate) async fn observed(&self, repo: &Repository, package: &str) -> Result<(bool, bool)> {
+        let known = || self.store.has_upstream_files(repo.id, package);
         if self
             .checked_within(repo, package, self.metadata_refresh(repo))
             .await?
         {
-            return Ok((known, false));
+            return Ok((known().await?, false));
         }
         match Self::await_refresh(self.refresh_shared(repo, package), None).await {
-            Some(Ok(_)) => Ok((self.store.upstream_files(repo.id, package).await?, true)),
-            Some(Err(e)) if !known.is_empty() => {
+            Some(Ok(_)) => Ok((known().await?, true)),
+            Some(Err(e)) => {
+                if !known().await? {
+                    return Err(e);
+                }
                 tracing::warn!(repo = %repo.id, package, error = %e, "upstream refresh failed; serving what is known");
-                Ok((known, false))
+                Ok((true, false))
             }
-            Some(Err(e)) => Err(e),
-            None => Ok((known, false)),
+            None => Ok((known().await?, false)),
         }
+    }
+
+    /// Whether one of the package's documents was never rendered.
+    async fn lacks_docs(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn crate::types::RepoType>,
+        package: &str,
+    ) -> Result<bool> {
+        for (key, variant) in t.package_doc_keys(package) {
+            let doc = self.store.index_doc(repo.id, &key, &variant).await?;
+            if doc.is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// A render of `package`, shared with every other request of this
+    /// process that waits for one of the same `since`: what each saw
+    /// before it asked for it.
+    pub(crate) async fn render_package_shared(
+        &self,
+        repo: &Repository,
+        package: &str,
+        since: &str,
+    ) -> Result<()> {
+        let (this, r, p) = (self.clone(), repo.clone(), package.to_owned());
+        let key = format!("{package}\0docs {since}");
+        let render = self.shared(repo, &key, async move {
+            this.render_docs(&r, Some(&p)).await.map(|()| true)
+        });
+        Self::await_refresh(render, None).await.transpose()?;
+        Ok(())
     }
 
     /// Before a proxy's package document is served: bring its upstream
@@ -1758,29 +1922,29 @@ impl<S: Store + Send + Sync> Repos<S> {
         let package = t
             .normalise_name(package)
             .map_err(|_| Error::new(RegistryCode::RequestNotFound, "no such index document"))?;
-        let (files, refreshed) = self.observed(repo, &package).await?;
         // A request that found the observations fresh because another one
         // just read them may come before that one's render is stored (a
-        // large project renders for seconds): it renders too, rather than
-        // serve no document (story 7.1 review, found by F25).
-        let missing = !refreshed && !files.is_empty() && {
-            let mut missing = false;
-            for (key, variant) in t.package_doc_keys(&package) {
-                if self
-                    .store
-                    .index_doc(repo.id, &key, &variant)
-                    .await?
-                    .is_none()
-                {
-                    missing = true;
-                    break;
-                }
-            }
-            missing
-        };
-        if refreshed || missing {
-            self.render_docs(repo, Some(&package)).await?;
+        // large project renders for seconds): it waits for that render, or
+        // renders, rather than serve no document (story 7.1 review, found
+        // by F25).
+        if self
+            .checked_within(repo, &package, self.metadata_refresh(repo))
+            .await?
+            && (!self.lacks_docs(repo, &t, &package).await?
+                || !self.store.has_upstream_files(repo.id, &package).await?)
+        {
+            return Ok(());
         }
+        // One read of the upstream and one render for all who wait now.
+        let (this, r, p) = (self.clone(), repo.clone(), package.clone());
+        let ready = self.shared(repo, &format!("{package}\0docs"), async move {
+            let (known, refreshed) = this.observed(&r, &p).await?;
+            if refreshed || (known && this.lacks_docs(&r, &t, &p).await?) {
+                this.render_docs(&r, Some(&p)).await?;
+            }
+            Ok(true)
+        });
+        Self::await_refresh(ready, None).await.transpose()?;
         Ok(())
     }
 
@@ -1793,8 +1957,41 @@ impl<S: Store + Send + Sync> Repos<S> {
         let Ok(package) = t.normalise_name(package) else {
             return Ok(0);
         };
-        let files = self.store.upstream_files(repo.id, &package).await?;
-        let picked = self.newest(&t, &files, self.proxy.prescan_versions);
+        // A large package is looked at once for each time its upstream was
+        // read, not at every read of its page.
+        let Some(at) = self.store.upstream_checked_at(repo.id, &package).await? else {
+            return self.prescan_now(repo, &t, &package).await.map(|(n, _)| n);
+        };
+        let synced = match self.has_index(repo) {
+            true => self.store.upstream_checked_at(repo.id, SYNC_KEY).await?,
+            false => None,
+        };
+        let key = (repo.id, package);
+        {
+            let mut done = self.prescans.lock().unwrap_or_else(|e| e.into_inner());
+            if done.insert(key.clone(), (at, synced)) == Some((at, synced)) {
+                return Ok(0);
+            }
+        }
+        let out = self.prescan_now(repo, &t, &key.1).await;
+        if !matches!(out, Ok((_, files)) if files >= PRESCANNED_ONCE) {
+            let mut done = self.prescans.lock().unwrap_or_else(|e| e.into_inner());
+            done.remove(&key);
+        }
+        out.map(|(n, _)| n)
+    }
+
+    /// Queues the pre-scan of `package`: how many fetches, and how many
+    /// files the package has.
+    async fn prescan_now(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn crate::types::RepoType>,
+        package: &str,
+    ) -> Result<(u64, usize)> {
+        let _room = self.room_for(repo, package).await?;
+        let files = self.package_observations(repo.id, package).await?;
+        let picked = self.newest(t, &files, self.proxy.prescan_versions);
         let (ob, n, _) = self
             .plan_fetches(repo, &picked, priority::PRESCAN, Source::Prescan, true)
             .await?;
@@ -1802,7 +1999,43 @@ impl<S: Store + Send + Sync> Repos<S> {
             self.store.write_outbox(ob, self.clock.now()).await?;
             (self.notify_jobs)();
         }
-        Ok(n)
+        Ok((n, files.len()))
+    }
+
+    /// The files observed of one package, counted
+    /// ([`Repos::observations_read`]).
+    pub(crate) async fn package_observations(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> Result<Vec<UpstreamFile>> {
+        let files = self.store.upstream_files(repo, package).await?;
+        self.observations_read
+            .fetch_add(files.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(files)
+    }
+
+    /// Room for what the upstream lists of `package`, to load its files and
+    /// render them; of a virtual, by the member that has most of them.
+    pub(crate) async fn room_for(
+        &self,
+        repo: &Repository,
+        package: &str,
+    ) -> Result<crate::room::Held> {
+        let weight = match repo.kind {
+            RepoKind::Hosted => 0,
+            RepoKind::Proxy => self.store.upstream_weight(repo.id, package).await?,
+            RepoKind::Virtual => {
+                let mut most = 0;
+                for m in self.members(repo).await? {
+                    if m.repo.kind == RepoKind::Proxy {
+                        most = most.max(self.store.upstream_weight(m.repo.id, package).await?);
+                    }
+                }
+                most
+            }
+        };
+        Ok(self.room.take(weight).await)
     }
 
     /// The files of the `n` newest versions, by the type's version order,
@@ -1829,6 +2062,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             .collect();
         let files = if finals.is_empty() { listed } else { finals };
         let mut versions: Vec<&str> = files.iter().map(|f| f.version.as_str()).collect();
+        versions.dedup();
         versions.sort_by(|a, b| codec.version_order(b, a));
         versions.dedup();
         versions.truncate(n);
@@ -3035,6 +3269,99 @@ mod top_list_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Making a package's entries goes on when its sync is stopped, and the
+    /// turn with it.
+    #[tokio::test]
+    async fn entries_being_made_keep_the_turn() {
+        #[derive(Debug)]
+        struct Slow(
+            std::sync::mpsc::SyncSender<()>,
+            Mutex<std::sync::mpsc::Receiver<()>>,
+        );
+        impl IndexPackage for Slow {
+            fn weight(&self) -> u64 {
+                0
+            }
+            fn entries(&self) -> Vec<UpstreamEntry> {
+                let _ = self.0.send(());
+                let _ = self.1.lock().unwrap().recv();
+                Vec::new()
+            }
+        }
+        let (began, begins) = std::sync::mpsc::sync_channel(1);
+        let (end, ends) = std::sync::mpsc::sync_channel(1);
+        let slow: Box<dyn IndexPackage> = Box::new(Slow(began, Mutex::new(ends)));
+        let (turns, repo) = (crate::index_turn::IndexTurns::default(), RepoId::new());
+        let index = Arc::new(HeldIndexes {
+            packages: Indexes::from([("p".to_owned(), vec![(String::new(), slow)])]),
+            _turn: turns.try_take(repo).map(Arc::new),
+        });
+        let sync = tokio::spawn(async move { listed_files(&index, vec!["p".to_owned()]).await });
+        tokio::task::spawn_blocking(move || begins.recv().unwrap())
+            .await
+            .unwrap();
+        sync.abort();
+        assert!(sync.await.is_err());
+        assert!(turns.anothers(RepoId::new()), "it is still at it");
+        end.send(()).unwrap();
+        while turns.anothers(RepoId::new()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn entry(filename: String, url: &str) -> UpstreamEntry {
+        UpstreamEntry {
+            version: "1".to_owned(),
+            filename,
+            url: url.to_owned(),
+            sha256: None,
+            size: None,
+            yanked: None,
+            upload_time: None,
+            prerelease: false,
+            facts_extra: BTreeMap::new(),
+            meta: Value::Null,
+        }
+    }
+
+    #[test]
+    fn a_refused_url_does_not_hide_a_later_listing_of_the_file() {
+        let (base, url) = ("https://up.example", "https://up.example/a/");
+        let mut m = Merged::default();
+        let first = vec![
+            entry("x".to_owned(), "http://127.0.0.1/x"),
+            entry("y".to_owned(), "1/y"),
+        ];
+        assert_eq!(m.add(base, url, first), ["x"]);
+        let second = vec![entry("x".to_owned(), "2/x"), entry("y".to_owned(), "2/y")];
+        assert!(m.add(base, url, second).is_empty());
+        let got: Vec<&str> = m.files.iter().map(|f| f.url.as_str()).collect();
+        assert_eq!(
+            got,
+            ["https://up.example/a/1/y", "https://up.example/a/2/x"]
+        );
+    }
+
+    /// With each file compared with every other, these are 90 billion
+    /// comparisons, minutes of work; it takes some seconds in a debug build.
+    #[test]
+    fn files_listed_twice_are_looked_up_not_searched_for() {
+        const FILES: usize = 300_000;
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (base, url) = ("https://up.example", "https://up.example/a/");
+            let mut m = Merged::default();
+            for page in ["1", "2"] {
+                let files = (0..FILES).map(|i| entry(format!("{i:0>9}"), page));
+                m.add(base, url, files.collect());
+            }
+            let first = m.files.iter().all(|f| f.url.ends_with('1'));
+            let _ = done.send((m.files.len(), first));
+        });
+        let got = wait.recv_timeout(Duration::from_secs(60));
+        assert_eq!(got.expect("within a minute"), (FILES, true));
+    }
 
     #[test]
     fn a_group_is_bounded_by_packages_and_by_weight() {

@@ -15,6 +15,7 @@ mod parts;
 mod phases;
 pub mod proxy;
 pub mod publish;
+mod room;
 pub mod sbom;
 pub mod search;
 pub mod settings;
@@ -320,6 +321,11 @@ pub struct Repos<S> {
     refreshes: proxy::Refreshes,
     /// Root pre-scan rounds (story 5.1 review F28).
     root_prescans: proxy::RootPrescans,
+    prescans: proxy::Prescans,
+    /// Room for the packages of very many files.
+    room: room::Room,
+    /// How many observed files renders and pre-scans have loaded.
+    observations_read: Arc<std::sync::atomic::AtomicU64>,
     signer: Option<Signer>,
     /// Wakes this process's job workers after an enqueue.
     notify_jobs: Arc<dyn Fn() + Send + Sync>,
@@ -336,6 +342,7 @@ pub struct Repos<S> {
     /// Which sync holds a whole upstream index in memory now.
     index_turns: index_turn::IndexTurns,
     elsewhere: proxy::Elsewhere,
+    max_turn: std::time::Duration,
     /// One permit per package that root renders render now for having no
     /// documents ([`Repos::render_never_rendered`]).
     fills: Arc<Semaphore>,
@@ -449,6 +456,9 @@ impl<S: Store + Send + Sync> Repos<S> {
             upstream,
             refreshes: proxy::Refreshes::default(),
             root_prescans: proxy::RootPrescans::default(),
+            prescans: proxy::Prescans::default(),
+            room: room::Room::default(),
+            observations_read: Arc::default(),
             signer: None,
             notify_jobs: Arc::new(|| {}),
             view_renders: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -458,6 +468,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             parts_spliced: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             index_turns: index_turn::IndexTurns::default(),
             elsewhere: proxy::Elsewhere::default(),
+            max_turn: index_turn::MAX_TURN,
             fills: Arc::new(Semaphore::new(1)),
             max_fills: 1,
             last_sync: Arc::default(),
@@ -2065,7 +2076,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             repo,
             package,
             &mut phases,
-            texts::Kept::new(&self.scratch),
+            texts::Kept::new(&self.scratch, None),
             None,
         )
         .await
@@ -2081,6 +2092,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         kept: texts::Kept,
         turn: Option<&turn::Turn<S>>,
     ) -> Result<()> {
+        let room = match package {
+            Some(pkg) => self.room_for(repo, pkg).await?,
+            None => None,
+        };
         // Its place first: everything read after it is at least as new. The
         // repository too, whose settings say what it lists: the caller's
         // copy can be from before a change (a read that waited for a sync).
@@ -2092,7 +2107,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         // The aggregate document of a type deriving its root from it.
         let mut on_disk = None;
         let (mut docs, derived) = match package {
-            Some(pkg) => return self.render_package_docs(repo, &t, &ctx, pkg, render).await,
+            Some(pkg) => {
+                return self
+                    .render_package_docs(repo, &t, &ctx, pkg, render, room)
+                    .await;
+            }
             None => {
                 if repo.kind == RepoKind::Virtual {
                     without = self.unsynced_note(repo).await?;
@@ -2346,9 +2365,12 @@ impl<S: Store + Send + Sync> Repos<S> {
                 ended(r)?;
             }
             let (this, shared, since) = (self.clone(), shared.clone(), since.clone());
+            let turn = made.kept.texts.turn.clone();
             running.spawn(async move {
                 let _permit = permit;
-                let done = this.render_alone(&shared, &since, &pkg, render).await;
+                let done = this
+                    .render_alone(&shared, &since, &pkg, render, &turn)
+                    .await;
                 (pkg, done)
             });
         }
@@ -2407,12 +2429,15 @@ impl<S: Store + Send + Sync> Repos<S> {
         since: &(Vec<RepoId>, registry_store::PackageStates),
         pkg: &str,
         render: Render,
+        turn: &Option<Arc<index_turn::Turn>>,
     ) -> Result<()> {
         let (repo, t, ctx) = shared;
         let name = [pkg.to_owned()];
         let mut seen = self.store.package_states(&since.0, &name).await?;
         seen.settings = since.1.settings;
-        let docs = self.package_docs(repo, t, ctx, pkg, render).await?;
+        let docs = self
+            .package_docs(repo, t, ctx, pkg, render, turn.clone())
+            .await?;
         let mut done = self
             .store_unchanged(repo, t, (&since.0, seen), pkg, docs, render)
             .await?;
@@ -2424,7 +2449,9 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             let (repos, seen) = self.states_of(repo.id, &name).await?;
             let (render, repo, ctx) = self.begin_render(repo.id).await?;
-            let docs = self.package_docs(&repo, t, &ctx, pkg, render).await?;
+            let docs = self
+                .package_docs(&repo, t, &ctx, pkg, render, turn.clone())
+                .await?;
             done = self
                 .store_unchanged(&repo, t, (&repos, seen), pkg, docs, render)
                 .await?;
@@ -2614,8 +2641,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 let t = self.repo_type(repo)?;
                 if t.keeps_upstream_meta() {
                     let now: BTreeMap<(String, String), registry_store::UpstreamFile> = self
-                        .store
-                        .upstream_files(repo.id, pkg)
+                        .package_observations(repo.id, pkg)
                         .await?
                         .into_iter()
                         .map(|u| ((u.version.clone(), u.filename.clone()), u))
@@ -2675,12 +2701,20 @@ impl<S: Store + Send + Sync> Repos<S> {
         ctx: &RenderCtx,
         pkg: &str,
         render: Render,
+        room: room::Held,
     ) -> Result<()> {
-        let docs = self.package_docs(repo, t, ctx, pkg, render).await?;
-        self.store_docs(repo, t, docs, render).await
+        // Its documents take room too, until they are stored.
+        let docs = self
+            .package_docs(repo, t, ctx, pkg, render, room.clone())
+            .await?;
+        let stored = self.store_docs(repo, t, docs, render).await;
+        drop(room);
+        stored
     }
 
     /// The documents of one package, those that it has no more removed.
+    /// `held`: the room its files take, or the turn of the sync it is
+    /// rendered in: kept until it is rendered, also when nobody waits.
     async fn package_docs(
         &self,
         repo: &Repository,
@@ -2688,6 +2722,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         ctx: &RenderCtx,
         pkg: &str,
         render: Render,
+        held: impl Send + 'static,
     ) -> Result<Vec<types::Doc>> {
         // What a build before this stored of a package goes with its render.
         let files = if from_members_roots(repo, t.as_ref()) {
@@ -2739,7 +2774,10 @@ impl<S: Store + Send + Sync> Repos<S> {
             return Ok(Vec::new());
         }
         let (call_ctx, call_pkg) = (ctx.clone(), pkg.to_owned());
-        let run = move |t: &dyn RepoType| parts::render_caught(t, &call_ctx, &call_pkg, &files);
+        let run = move |t: &dyn RepoType| {
+            let _held = held;
+            parts::render_caught(t, &call_ctx, &call_pkg, &files)
+        };
         // Off the runtime's threads, a native type too: a package of
         // hundreds of versions is work, and several render at once.
         let rendered = if t.script_digest().is_none() {
@@ -2893,6 +2931,14 @@ impl<S: Store + Send + Sync> Repos<S> {
                 created_at: now,
             },
         )
+    }
+
+    /// How many observed upstream files renders and pre-scans have loaded: a
+    /// project can have tens of thousands, so a read of a page that is
+    /// fresh loads none.
+    pub fn observations_read(&self) -> u64 {
+        self.observations_read
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// How many aggregate parts root renders read from the blob store,
@@ -3584,7 +3630,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
         let t = self.repo_type(repo)?;
         let members = self.member_views(repo, pkg).await?;
-        let rows = self.store.upstream_files(repo.id, pkg).await?;
+        let rows = self.package_observations(repo.id, pkg).await?;
         Ok(listed_upstream(
             t.as_ref(),
             repo,

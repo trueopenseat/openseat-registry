@@ -50,7 +50,7 @@ const MAX_REASON: usize = 600;
 
 /// The `last_error` of a failed internal job: the error's code, which
 /// operators and tests match. Only a `proxy.sync` whose upstream index the
-/// type refused has the type's code and reason after it: nothing else in
+/// type refused, or that took too long, has the reason after it: nothing else in
 /// the API says why a proxy no longer follows its upstream. Bounded, and
 /// without control characters: part of it can be the upstream's text.
 fn last_error(kind: &str, e: &Error) -> String {
@@ -58,6 +58,10 @@ fn last_error(kind: &str, e: &Error) -> String {
     match (kind, said("type_code"), said("type_message")) {
         (registry_types::event::kind::PROXY_SYNC, Some(code), Some(why)) => {
             registry_types::text::one_line(&format!("{}: {code}: {why}", e.code), MAX_REASON)
+        }
+        // The registry's own words: the index took too long.
+        (registry_types::event::kind::PROXY_SYNC, None, None) if said("reason").is_some() => {
+            format!("{}: {}", e.code, said("reason").unwrap_or_default())
         }
         _ => e.code.as_str().to_owned(),
     }
@@ -740,6 +744,16 @@ mod tests {
         let said = last_error("proxy.sync", &e);
         assert!(said.starts_with("proxy.upstream_unreachable: julia.bad_registry: a  [31mxxx"));
         assert_eq!(said.chars().count(), MAX_REASON);
+        let late = Error::new(RegistryCode::ProxyUpstreamUnreachable, "no")
+            .with_detail(serde_json::json!({ "reason": "it took too long" }));
+        assert_eq!(
+            last_error("proxy.sync", &late),
+            "proxy.upstream_unreachable: it took too long"
+        );
+        assert_eq!(
+            last_error("proxy.fetch", &late),
+            "proxy.upstream_unreachable"
+        );
         let plain = Error::new(RegistryCode::ProxyUpstreamUnreachable, "no");
         assert_eq!(
             last_error("proxy.sync", &plain),

@@ -656,6 +656,13 @@ pub trait UpstreamRepo: Send + Sync {
         repo: RepoId,
         packages: &[String],
     ) -> impl Future<Output = StoreResult<Vec<UpstreamFile>>> + Send;
+    /// About how many bytes the package's observed files take
+    /// ([`Self::upstream_weights`]); 0 without any.
+    fn upstream_weight(
+        &self,
+        repo: RepoId,
+        package: &str,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
     /// Every package with an observed file, by name, and about how many
     /// bytes its files take: a sync makes its groups by it.
     fn upstream_weights(

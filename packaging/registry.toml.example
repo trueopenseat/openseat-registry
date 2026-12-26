@@ -77,6 +77,9 @@ roles = ["serve", "scheduler"]
 # # 16 times its size (an R index or an HTML listing: 24 times). Raise it
 # # if a real one is refused for too many values, paragraphs or links.
 # max_parsed_doc = "64MiB"
+# # The most files a proxied package may have upstream; each takes about
+# # 10 KB of memory while the package's page is read and rendered.
+# max_upstream_files = 200000
 # # `npm audit` (the bulk advisory request): sent, decoded, and the most
 # # package names and versions per request (more is 413); answered at
 # # once, and the longest one may take (then 503 with Retry-After).
@@ -96,6 +99,9 @@ roles = ["serve", "scheduler"]
 # # the proxy goes on with the last one it read. A small machine can lower
 # # it.
 # max_index = "2GiB"
+# # How long a Julia registry may take to arrive. No other is downloaded
+# # meanwhile. A link slower than about 200 KiB/s needs more for General.
+# index_timeout = "60s"
 
 # --- PEP 740 attestations and npm provenance (preview; packaging/README.md,
 # "Attestations") ---------------------------------------------------------

@@ -170,6 +170,13 @@ pub trait UpstreamCodec: Send + Sync {
     /// The URL of one package's document under the upstream `base`.
     fn package_url(&self, base: &str, package: &str) -> String;
     fn parse_package(&self, package: &str, body: &[u8]) -> Result<Vec<UpstreamEntry>, TypeError>;
+    /// How many files [`Self::parse_package`]'s document lists, about, by
+    /// a look at its text: one of too many (`[limits] max_upstream_files`)
+    /// is refused before it is parsed. The default does not look; the files
+    /// are counted once parsed.
+    fn count_files(&self, _body: &[u8]) -> usize {
+        0
+    }
     /// The URL listing the upstream's most popular packages, if it has one.
     fn top_url(&self, base: &str, n: u32) -> Option<String>;
     fn parse_top(&self, body: &[u8]) -> Result<Vec<String>, TypeError>;

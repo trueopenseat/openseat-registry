@@ -1283,10 +1283,7 @@ async fn a_first_sync_keeps_its_turn_until_it_is_done() {
             let (repos, repo) = (repos.clone(), repo.clone());
             async move { repos.sync_index(&repo).await }
         });
-        // It has read its index and waits.
-        while g.up.hits("/registries") == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        // It has a place in the line and waits.
         tokio::time::sleep(Duration::from_secs(2)).await;
         // The next in line gets the turn when the sync ends, no sooner.
         let next = RepoId::new();

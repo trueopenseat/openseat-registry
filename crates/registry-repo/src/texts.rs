@@ -6,6 +6,7 @@
 //! in a directory of the server's own data: an installation need not have
 //! any other place to write.
 
+use crate::index_turn::Turn;
 use bytes::Bytes;
 use futures_util::StreamExt as _;
 use registry_blob::ByteStream;
@@ -45,6 +46,11 @@ const STEP: usize = 1 << 20;
 /// last user.
 #[derive(Debug)]
 pub(crate) struct Texts {
+    /// Of a first sync's: the turn it has. Whatever makes texts or reads
+    /// them for it, or renders beside that, takes as much as the index did,
+    /// and can go on for a while when the sync is stopped: the turn goes
+    /// with the last of them.
+    pub(crate) turn: Option<Arc<Turn>>,
     dir: Arc<Path>,
     file: Mutex<Option<File>>,
     end: AtomicU64,
@@ -52,8 +58,9 @@ pub(crate) struct Texts {
 }
 
 impl Texts {
-    fn new(dir: &Path) -> Arc<Self> {
+    fn new(dir: &Path, turn: Option<Arc<Turn>>) -> Arc<Self> {
         Arc::new(Self {
+            turn,
             dir: dir.into(),
             file: Mutex::default(),
             end: AtomicU64::default(),
@@ -167,10 +174,11 @@ pub(crate) struct Kept {
 }
 
 impl Kept {
-    /// None yet; their file will be in `dir`.
-    pub(crate) fn new(dir: &Path) -> Self {
+    /// None yet; their file will be in `dir`. `turn`: of the sync they are
+    /// for.
+    pub(crate) fn new(dir: &Path, turn: Option<Arc<Turn>>) -> Self {
         Self {
-            texts: Texts::new(dir),
+            texts: Texts::new(dir, turn),
             at: HashMap::new(),
         }
     }
@@ -204,7 +212,7 @@ impl PartTexts {
     /// None yet; their file will be in `dir`.
     pub fn new(dir: &Path) -> Self {
         Self {
-            texts: Texts::new(dir),
+            texts: Texts::new(dir, None),
             parts: Vec::new(),
         }
     }

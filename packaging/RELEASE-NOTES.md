@@ -31,6 +31,15 @@
   that holds far more than its size suggests is refused before it is parsed, and so is a tarball
   with a sparse member or a name of more than 256 KiB. See README.md,
   "Limits: package documents".
+- **`proxy.index_timeout` (new, default 60 s) bounds how long a Julia
+  registry may take to arrive.** It was 30 minutes for each document. A link
+  slower than about 200 KiB/s needs a longer one to go on syncing General
+  after the upgrade: set it (at most `30m`) before, or the sync fails and
+  the proxy goes on with the last registry it read. See README.md, "Julia
+  proxies".
+- **`limits.max_upstream_files` (new, default 200,000) bounds how many files
+  a proxied package may have upstream**, for every repository type. See
+  README.md, "Limits: package documents".
 - **`npm audit` reports versions without an OSV verdict.** The bulk
   advisory API answers every audited version the registry has no OSV
   verdict for (not scanned, scanned only by another adapter, an unfetched
