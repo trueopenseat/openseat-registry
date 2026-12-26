@@ -5,6 +5,7 @@
 //! ETag.
 
 pub mod advisories;
+pub mod aliases;
 pub mod ext_pool;
 pub mod git;
 mod index_turn;
@@ -2402,48 +2403,6 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
         }
         Ok(())
-    }
-
-    /// The file an alias names (story 9.1; [`types::RouteKind::Alias`]):
-    /// the package whose render stored an alias document under `key`, and
-    /// the version and file name it holds. `None` when no package's
-    /// document is there, or more than one's (never a guess: the path is
-    /// then unknown).
-    pub async fn alias_target(
-        &self,
-        repo: &Repository,
-        key: &str,
-    ) -> Result<Option<(String, String, String)>> {
-        let owners: Vec<String> = self
-            .store
-            .index_doc_variants(repo.id, key)
-            .await?
-            .into_iter()
-            .filter_map(|v| {
-                v.strip_prefix(types::ALIAS_VARIANT)
-                    .and_then(|r| r.strip_prefix(':'))
-                    .map(str::to_owned)
-            })
-            .collect();
-        let [pkg] = owners.as_slice() else {
-            if owners.len() > 1 {
-                tracing::warn!(repo = %repo.id, key, packages = ?owners, "an alias names files of more than one package; not served");
-            }
-            return Ok(None);
-        };
-        let Some(doc) = self
-            .store
-            .index_doc(repo.id, key, &format!("{}:{pkg}", types::ALIAS_VARIANT))
-            .await?
-        else {
-            return Ok(None);
-        };
-        let body: serde_json::Value =
-            serde_json::from_slice(&self.doc_bytes(doc.digest).await?).unwrap_or_default();
-        match (body["version"].as_str(), body["filename"].as_str()) {
-            (Some(v), Some(f)) => Ok(Some((pkg.clone(), v.to_owned(), f.to_owned()))),
-            _ => Ok(None),
-        }
     }
 
     /// The files one package's documents are rendered from.

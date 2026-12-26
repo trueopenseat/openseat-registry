@@ -269,6 +269,14 @@ pub trait UpstreamCodec: Send + Sync {
     fn synthesize(&self, _base: &str, _package: &str) -> Option<Vec<UpstreamEntry>> {
         None
     }
+    /// The upstream URL of the file an alias path names (E09 story 3; a
+    /// type whose renders return [`ALIAS_VARIANT`] documents), relative to
+    /// its index: a proxy then has alias documents only for files it
+    /// fetched, and finds the others by it. `None`: no such path, or a type
+    /// without them.
+    fn alias_url(&self, _key: &str) -> Option<String> {
+        None
+    }
     /// What one package's observations become after an index sync:
     /// `current` from the index, `known` as recorded before. The default
     /// keeps what the index lists; a type whose index omits older files
@@ -1812,6 +1820,13 @@ pub trait RepoType: Send + Sync + 'static {
     /// other type is `ext.bad_result`.
     fn renders_aliases(&self) -> bool {
         false
+    }
+    /// The version and filename of each of a package's `files` that the
+    /// alias path `key` names, highest version first: those the package's
+    /// render lists, and no others (E09 story 3). Needed with
+    /// [`UpstreamCodec::alias_url`].
+    fn files_under_alias(&self, _key: &str, _files: &[MemberFileView]) -> Vec<(String, String)> {
+        Vec::new()
     }
     /// Root documents derived from the assembled aggregate documents of a
     /// live root render (story 9.1: Julia's registry tarball, named by its
