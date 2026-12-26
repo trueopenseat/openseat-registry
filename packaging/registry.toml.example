@@ -89,8 +89,9 @@ roles = ["serve", "scheduler"]
 # --- Proxies (packaging/README.md, "Julia proxies") -----------------------
 # [proxy]
 # # How much an upstream's Julia registry may say, about: what the entries
-# # of all its versions come to in the store. Not a limit of memory: a
-# # sync of a registry made to be costly can take about four times as much.
+# # of all its versions come to in the store, and five times the text it
+# # is rendered to. Not a limit of memory: a sync of a registry made to be
+# # costly can take twice as much.
 # # Its other limits grow with it. A larger registry fails the sync, and
 # # the proxy goes on with the last one it read. A small machine can lower
 # # it.

@@ -256,7 +256,7 @@ pub trait UpstreamCodec: Send + Sync {
         Ok((held.collect(), None))
     }
     /// Whether a process holds one index of this type at a time, from its
-    /// parse until its sync ends: one can take several times the memory
+    /// parse until its sync ends: one can take twice the memory
     /// of what the operator lets it say (`[proxy] max_index`; Julia).
     fn one_index_at_a_time(&self) -> bool {
         false

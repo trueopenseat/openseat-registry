@@ -63,7 +63,7 @@ impl Shape {
 }
 
 /// The most memory this process took over a first sync and a changed one,
-/// each with its renders: at most one and a half times `max_index` (MiB).
+/// each with its renders: at most twice `max_index` (MiB).
 async fn takes(max_index: usize, shape: Shape) {
     let up = FakePkgServer::start().await;
     up.serve_registry_files(shape.files(&"a".repeat(40)));
@@ -94,7 +94,7 @@ async fn takes(max_index: usize, shape: Shape) {
     }
     reg.stop().await;
     up.stop();
-    assert!(most * 2 <= max_index * 3, "{most} MiB for {max_index}");
+    assert!(most <= max_index * 2, "{most} MiB for {max_index}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

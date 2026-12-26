@@ -333,16 +333,17 @@ another proxy. The name follows the upstream.
 administrator of its organisation) chooses its upstream, and a registry of
 a few KB can stand for gigabytes: it names a dependency once for a range of
 versions. So how much a registry may say is bounded. `[proxy] max_index`
-(default `"2GiB"`) is about what the entries of all its versions may come
-to in the store. General of December 2026 comes to 0.9 GiB, from its own
-server or from another OpenSeat, and its first sync takes 1.2 to 1.4 GiB of
-memory. **`max_index` is not a limit of the server's memory.** A registry made
-to cost as much as it can takes several times `max_index` while the proxy's
-own registry is rendered: 3.9 GiB was measured at the default, with little
-more than a third of what may be said, and about 8 GiB is possible by
-estimate. Where an upstream is not trusted, set `max_index` to a quarter of
-the memory the server may use, or less, and give the process a limit of its
-own. A registry past a limit fails the sync, and the proxy goes on serving the last one it read, without
+(default `"2GiB"`) limits two things, about: what the entries of all its
+versions come to in the store, and five times the text this server renders
+of them. General
+of December 2026 comes to 0.9 GiB either way, from its own server or from
+another OpenSeat. **A sync can take twice `max_index` in memory.** Of
+registries made to cost as much as they can, a first sync took 1.0 to 1.3
+times `max_index`, and a later one with the root's render after it 1.9
+times (3.8 GiB at the default). Where an upstream is not trusted, set
+`max_index` to a third of the memory the server may use, or less, and give
+the process a limit of its own. A registry past a limit fails the sync,
+and the proxy goes on serving the last one it read, without
 new versions; the `last_error` of its `proxy.sync` job (`/api/v1/jobs`, for
 administrators of the installation) and the log name the limit. A higher
 `max_index` raises every limit of a registry with it; a small machine whose

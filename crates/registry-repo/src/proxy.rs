@@ -68,7 +68,7 @@ pub struct ProxyConfig {
     pub max_doc: u64,
     /// How much an upstream index may say, for a type that bounds it, in
     /// bytes: what its entries come to in the store (`[proxy]
-    /// max_index`; Julia). Its sync may take several times as much memory,
+    /// max_index`; Julia). Its sync may take twice as much memory,
     /// for the root's render.
     pub max_index: u64,
     /// The shortest metadata refresh and sync cadence a repository may
