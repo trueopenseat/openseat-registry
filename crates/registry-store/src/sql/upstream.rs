@@ -492,6 +492,30 @@ impl UpstreamRepo for SqlStore {
         Ok(())
     }
 
+    async fn upstream_files_among(
+        &self,
+        repo: RepoId,
+        packages: &[String],
+    ) -> StoreResult<Vec<UpstreamFile>> {
+        let packages = packages.iter().cloned().collect();
+        let files = self.files_of(repo, packages).await?;
+        Ok(files.into_iter().flat_map(|(_, f)| f).collect())
+    }
+
+    async fn upstream_weights(&self, repo: RepoId) -> StoreResult<Vec<(String, u64)>> {
+        let rows = sqlx::query(
+            "SELECT package, CAST(COUNT(*) * 1024 + COALESCE(SUM(LENGTH(meta)), 0) AS BIGINT) AS weight
+             FROM upstream_files WHERE repo_id = $1 GROUP BY package ORDER BY package",
+        )
+        .bind(repo.to_string())
+        .fetch_all(&self.readers)
+        .await
+        .map_err(map_error)?;
+        rows.iter()
+            .map(|r| Ok((get(r, "package")?, get::<i64>(r, "weight")?.unsigned_abs())))
+            .collect()
+    }
+
     async fn upstream_packages(
         &self,
         repo: RepoId,

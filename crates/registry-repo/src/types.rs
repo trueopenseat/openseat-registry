@@ -138,6 +138,29 @@ pub struct IndexRedirects {
 /// One package's entries in an upstream's whole index.
 pub type UpstreamIndex = BTreeMap<String, Vec<UpstreamEntry>>;
 
+/// One package of an index as a sync holds it. A type whose index writes
+/// much in little (a Julia registry names a dependency once for a range of
+/// versions) makes the entries when the package's turn comes.
+pub trait IndexPackage: Send + Sync + std::fmt::Debug {
+    fn entries(&self) -> Vec<UpstreamEntry>;
+    /// About what they take, in bytes: a sync has the entries of several
+    /// packages at once, and makes the groups by this.
+    fn weight(&self) -> u64;
+}
+
+impl IndexPackage for Vec<UpstreamEntry> {
+    fn entries(&self) -> Vec<UpstreamEntry> {
+        self.clone()
+    }
+
+    fn weight(&self) -> u64 {
+        self.len() as u64 * 2048
+    }
+}
+
+/// An [`UpstreamIndex`] as a sync holds it.
+pub type HeldIndex = BTreeMap<String, Box<dyn IndexPackage>>;
+
 /// How a type reads its ecosystem's upstream metadata (arch-epic E01
 /// `UpstreamCodec`; a native-only hook pending E04, OQ-24). Pure: the host
 /// does the HTTP.
@@ -216,14 +239,27 @@ pub trait UpstreamCodec: Send + Sync {
     /// ([`RenderCtx::upstream_index`]; Julia: the registry's UUID and
     /// name). `pinned` is what the proxy's sync record keeps already: a
     /// type refuses an index that is another's (Julia: a registry of
-    /// another UUID, `julia.bad_registry`). The default reports nothing.
+    /// another UUID, `julia.bad_registry`), and one that is larger than
+    /// `most` allows (`[proxy] max_index`). The default reports nothing
+    /// and bounds nothing.
     fn parse_index_meta(
         &self,
         url: &str,
         body: &[u8],
         _pinned: Option<&Value>,
-    ) -> Result<(UpstreamIndex, Option<Value>), TypeError> {
-        Ok((self.parse_index_at(url, body)?, None))
+        _most: u64,
+    ) -> Result<(HeldIndex, Option<Value>), TypeError> {
+        let index = self.parse_index_at(url, body)?;
+        let held = index
+            .into_iter()
+            .map(|(name, e)| (name, Box::new(e) as Box<dyn IndexPackage>));
+        Ok((held.collect(), None))
+    }
+    /// Whether a process holds one index of this type at a time, from its
+    /// parse until its sync ends: one can take several times the memory
+    /// of what the operator lets it say (`[proxy] max_index`; Julia).
+    fn one_index_at_a_time(&self) -> bool {
+        false
     }
     /// Native only (story 9.2): the files of `package` named by the name
     /// alone, without reading an upstream document (a Julia artifact,
