@@ -12,8 +12,8 @@
 //! tree hash is checked against the one it was observed under before it
 //! is kept. Pure, as every codec is: the host does the HTTP.
 
-use crate::bounds::{self, over};
-use crate::{name, tarball_name, tree};
+use crate::{bounds, name, tarball_name, tree};
+use openseat_archive::{Go, over};
 use registry_repo::types::{
     FetchCheck, FetchRefusal, HeldIndex, IndexPackage, IndexRedirects, TypeError, UpstreamCodec,
     UpstreamEntry, UpstreamIndex,
@@ -45,6 +45,9 @@ pub struct Limits {
     /// and what they say, the same said of several ranges once. 190
     /// and 510 MB.
     pub held: usize,
+    /// The text of the registry this server renders of it, which its first
+    /// sync holds [`RENDERS`] times: 187 MB of both.
+    pub written: usize,
     /// Members of the tarball, and what their data unpacks to: 80,000 of
     /// both, 30 and 155 MB.
     pub members: usize,
@@ -77,6 +80,7 @@ impl Default for Limits {
             kept: 2 << 30,
             package: 128 << 20,
             held: 1 << 30,
+            written: (2 << 30) / RENDERS,
             members: 500_000,
             unpacked: 640 << 20,
             paths: 16 << 20,
@@ -106,6 +110,7 @@ impl Limits {
             kept,
             package: kept / 16,
             held: kept / 2,
+            written: kept / RENDERS,
             members: more(d.members),
             unpacked: d.unpacked.saturating_mul(times as u64),
             paths: more(d.paths),
@@ -131,6 +136,14 @@ const HELD_PACKAGE: usize = 1024;
 const HELD_VERSION: usize = 256;
 const HELD_RANGE: usize = 256;
 const HELD_ENTRY: usize = 128;
+
+/// What a version's own lines are in a rendered file, besides its text: its
+/// tree hash, and a header in each of five files.
+const VERSION_TEXT: usize = 128;
+/// How many times the text of a registry the root's render holds at once:
+/// its parts, those joined, parsed, the files and the tarball; and what a
+/// sync takes besides.
+const RENDERS: usize = 5;
 
 /// The codec of the `julia` type.
 #[derive(Clone, Copy, Debug, Default)]
@@ -161,6 +174,7 @@ struct Budget {
     steps: usize,
     kept: usize,
     held: usize,
+    written: usize,
 }
 
 const HELD: &str = "the memory it takes to hold";
@@ -179,6 +193,7 @@ impl Budget {
             steps: limits.steps,
             kept: limits.kept,
             held: limits.held,
+            written: limits.written,
         }
     }
 
@@ -209,6 +224,11 @@ impl Budget {
 
     fn hold(&mut self, n: usize) -> Result<(), TypeError> {
         spend(&mut self.held, n, HELD)
+    }
+
+    /// The text one package is rendered to.
+    fn write(&mut self, n: usize) -> Result<(), TypeError> {
+        spend(&mut self.written, n, "the text it is rendered to")
     }
 
     /// The entries of one package.
@@ -287,6 +307,31 @@ fn size_of(v: &Value) -> usize {
         Value::Array(a) => a.iter().map(|v| ENTRY_SIZE / 2 + size_of(v)).sum(),
         _ => 0,
     }
+}
+
+/// The bytes of a string as a render writes it: quoted in TOML, which is
+/// itself a JSON string in the package's part.
+fn written(s: &str) -> usize {
+    let one = |b: u8| match b {
+        b'"' | b'\\' => 4,
+        0..0x20 | 0x7f => 7,
+        _ => 1,
+    };
+    s.bytes().map(one).sum::<usize>() + 4
+}
+
+/// The bytes of a dependency's line in a rendered file.
+fn line_of(dep: &str, value: &Value) -> usize {
+    let value = match value {
+        Value::String(s) => written(s),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| 2 + written(s))
+            .sum(),
+        _ => 0,
+    };
+    written(dep) + value + 5
 }
 
 /// Dependencies (or their compat): the name, the value and the bytes of
@@ -370,33 +415,43 @@ struct Package {
 impl Package {
     /// Counts what [`IndexPackage::entries`] would make, without making it.
     fn count(&mut self, budget: &mut Budget) -> Result<(), TypeError> {
-        let text = |v: &Version| VERSION_SIZE + 4 * v.version.len() + self.name.len();
-        let mut most: usize = self.versions.iter().map(text).sum();
+        let kept = |v: &Version| VERSION_SIZE + 4 * v.version.len() + self.name.len();
+        let mut most: usize = self.versions.iter().map(kept).sum();
+        let header = |v: &Version| VERSION_TEXT + written(&v.version);
+        let mut text: usize = self.versions.iter().map(header).sum();
         for file in &self.files {
             // As if no range said a dependency again that another did …
-            let mut all = 0usize;
+            let (mut all, mut wrote) = (0usize, 0usize);
             for r in file {
-                let entries = r.entries.iter();
-                let size: usize = entries.map(|(d, _, n)| ENTRY_SIZE + d.len() + n).sum();
+                let (mut size, mut lines) = (0usize, 0usize);
+                for (dep, value, n) in r.entries.iter() {
+                    size += ENTRY_SIZE + dep.len() + n;
+                    lines += line_of(dep, value);
+                }
                 let holds = |v: &&Version| in_range(v.numbers, &r.range);
                 let n = self.versions.iter().filter(holds).count();
                 budget.work(self.versions.len() + n.saturating_mul(r.entries.len()))?;
                 all = all.saturating_add(n.saturating_mul(size));
+                wrote = wrote.saturating_add(n.saturating_mul(lines));
             }
             // … and at most every dependency there is in every version.
             if all > budget.limits.package {
-                let mut there: BTreeMap<&str, usize> = BTreeMap::new();
-                for (dep, _, n) in file.iter().flat_map(|r| r.entries.iter()) {
+                let mut there: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+                for (dep, value, n) in file.iter().flat_map(|r| r.entries.iter()) {
                     let most = there.entry(dep).or_default();
-                    *most = (*most).max(ENTRY_SIZE + dep.len() + n);
+                    most.0 = most.0.max(ENTRY_SIZE + dep.len() + n);
+                    most.1 = most.1.max(line_of(dep, value));
                 }
-                let each: usize = there.values().sum();
-                all = all.min(each.saturating_mul(self.versions.len()));
+                let of = |each: usize| each.saturating_mul(self.versions.len());
+                all = all.min(of(there.values().map(|e| e.0).sum()));
+                wrote = wrote.min(of(there.values().map(|e| e.1).sum()));
             }
             most = most.saturating_add(all);
+            text = text.saturating_add(wrote);
         }
         self.size = most;
-        budget.keep(&self.name, most)
+        budget.keep(&self.name, most)?;
+        budget.write(text)
     }
 }
 
@@ -466,17 +521,17 @@ fn unpack(body: &[u8], budget: &mut Budget) -> Result<BTreeMap<String, String>, 
     let limits = budget.limits;
     let mut out = BTreeMap::new();
     let mut paths = 0usize;
-    bounds::members(body, limits.members, limits.unpacked, |e| {
+    openseat_archive::members(body, limits.members, limits.unpacked, |e| {
         if !matches!(
             e.header().entry_type(),
             tar::EntryType::Regular | tar::EntryType::Continuous
         ) {
-            return Ok(());
+            return Ok(Go::On);
         }
         let path = String::from_utf8_lossy(&e.path_bytes()).into_owned();
         let path = path.trim_start_matches("./");
         if !is_read(path) {
-            return Ok(());
+            return Ok(Go::On);
         }
         paths += path.len();
         if path.len() > tree::MAX_PATH || paths > limits.paths {
@@ -503,7 +558,7 @@ fn unpack(body: &[u8], budget: &mut Budget) -> Result<BTreeMap<String, String>, 
         if let Ok(text) = String::from_utf8(text) {
             out.insert(path.to_owned(), text);
         }
-        Ok(())
+        Ok(Go::On)
     })
     .map_err(|e| {
         if e.limit {

@@ -1245,14 +1245,74 @@ async fn hostile_text_in_a_refusal_is_recorded_as_one_plain_line() {
 /// they run when the turn is free.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn syncs_wait_for_their_turn_in_the_queue_not_on_a_worker() {
+    syncs_wait_in_the_queue(Awaited::Turn).await;
+}
+
+/// The same when another node is at the proxies' first syncs, or waits
+/// there for its own turn: it has their lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn syncs_wait_for_another_node_in_the_queue_not_on_a_worker() {
+    syncs_wait_in_the_queue(Awaited::Lease).await;
+}
+
+/// The root's first render takes as much memory as the index it follows, so
+/// a first sync keeps the turn until it is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_sync_keeps_its_turn_until_it_is_done() {
+    use registry_store::UpstreamRepo as _;
+    use registry_types::id::RepoId;
+    for b in backends() {
+        let g = general().await;
+        let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        let repos = reg.state().repos.clone();
+        let held = repos.hold_index_turn(RepoId::new()).unwrap();
+        julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
+        let repo = repository(&reg, "general-proxy").await;
+        let sync = tokio::spawn({
+            let (repos, repo) = (repos.clone(), repo.clone());
+            async move { repos.sync_index(&repo).await }
+        });
+        // It has read its index and waits.
+        while g.up.hits("/registries") == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // The next in line gets the turn when the sync ends, no sooner.
+        let next = RepoId::new();
+        assert!(repos.hold_index_turn(next).is_none());
+        drop(held);
+        let turn = loop {
+            if let Some(turn) = repos.hold_index_turn(next) {
+                break turn;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        let store = reg.state().store.clone();
+        let synced = store.upstream_checked_at(repo.id, "").await.unwrap();
+        assert!(synced.is_some(), "{b:?}");
+        drop(turn);
+        sync.await.unwrap().unwrap();
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// What the Julia proxies' syncs wait for.
+#[derive(Clone, Copy, PartialEq)]
+enum Awaited {
+    Turn,
+    Lease,
+}
+
+async fn syncs_wait_in_the_queue(awaited: Awaited) {
+    use registry_store::LeaseRepo as _;
     for b in backends() {
         let g = general().await;
         let cran = common::cran_upstream::CranUpstream::start().await;
         cran.add_package("praise", "1.0.0", "");
         let (reg, clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
-        let held = reg
-            .state()
-            .repos
+        let repos = reg.state().repos.clone();
+        let mut held = repos
             .hold_index_turn(registry_types::id::RepoId::new())
             .unwrap();
         let names: Vec<String> = (0..6).map(|i| format!("general-{i}")).collect();
@@ -1280,13 +1340,35 @@ async fn syncs_wait_for_their_turn_in_the_queue_not_on_a_worker() {
         };
         let cran_id = r.json()["id"].as_str().unwrap().to_owned();
         let mut jobs = Vec::new();
+        let mut leases = Vec::new();
+        let mut since = None;
         for _ in 0..600 {
             jobs = reg.jobs("proxy.sync").await;
             let waiting = jobs
                 .iter()
                 .filter(|j| j["state"] == "queued" && j["attempts"] == 0)
                 .filter(|j| j["not_before"].as_str() > j["created_at"].as_str())
+                .filter(|j| j["created_at"].as_str() > since.as_deref())
                 .count();
+            if awaited == Awaited::Lease && since.is_none() && waiting == names.len() {
+                // None is at it here: another node takes them all.
+                let store = reg.state().store.clone();
+                for name in &names {
+                    let lease = format!("proxy.first_sync:{}", repository(&reg, name).await.id);
+                    let now = registry_types::time::now_ms();
+                    let got = store.acquire_lease(&lease, "another", HOUR, now).await;
+                    got.unwrap().expect("nobody has it");
+                    leases.push(lease);
+                }
+                held = Box::new(());
+                since = jobs
+                    .iter()
+                    .filter_map(|j| j["created_at"].as_str())
+                    .max()
+                    .map(str::to_owned);
+                clock.set(registry_types::time::now_ms() + 30_000);
+                continue;
+            }
             if of(&jobs, &cran_id)["state"] == "done" && waiting == names.len() {
                 break;
             }
@@ -1296,7 +1378,12 @@ async fn syncs_wait_for_their_turn_in_the_queue_not_on_a_worker() {
         let done = jobs.iter().filter(|j| j["state"] == "done").count();
         assert_eq!(done, 1, "{b:?}: {jobs:#?}");
         drop(held);
-        clock.set(registry_types::time::now_ms() + 60_000);
+        for lease in leases {
+            let now = registry_types::time::now_ms();
+            let store = reg.state().store.clone();
+            store.release_lease(&lease, "another", now).await.unwrap();
+        }
+        clock.set(registry_types::time::now_ms() + 90_000);
         for name in &names {
             julia::wait_registries(&reg, &format!("/default/{name}"), |r| r.len() == 1).await;
         }

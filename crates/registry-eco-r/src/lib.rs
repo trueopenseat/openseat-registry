@@ -28,6 +28,7 @@ pub mod fixture;
 pub mod ppm;
 
 use md5::Digest as _;
+use openseat_archive::Go;
 use registry_repo::types::*;
 use registry_types::Error;
 use serde_json::{Map, Value, json};
@@ -271,33 +272,6 @@ fn refuse(code: &str, message: impl Into<String>) -> TypeError {
     TypeError::new(code, message)
 }
 
-/// The inflated bytes of an archive, cut at [`MAX_UNPACKED`]: past it a
-/// read fails, and `hit` says why.
-struct Capped<R> {
-    inner: R,
-    left: u64,
-    hit: std::rc::Rc<std::cell::Cell<bool>>,
-}
-
-impl<R: Read> Read for Capped<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.left == 0 {
-            let mut probe = [0u8; 1];
-            if self.inner.read(&mut probe)? == 0 {
-                return Ok(0);
-            }
-            self.hit.set(true);
-            return Err(std::io::Error::other("the archive inflates past the limit"));
-        }
-        let max = usize::try_from(self.left)
-            .unwrap_or(usize::MAX)
-            .min(buf.len());
-        let n = self.inner.read(&mut buf[..max])?;
-        self.left -= n as u64;
-        Ok(n)
-    }
-}
-
 /// Reads `<package>/DESCRIPTION` out of a `.tar.gz` without extracting
 /// anything. With `every_entry` (validation) the whole archive is walked:
 /// every entry must sit under the package's single top-level directory,
@@ -307,82 +281,75 @@ fn read_description(
     package: &str,
     every_entry: bool,
 ) -> Result<String, TypeError> {
-    let hit = std::rc::Rc::new(std::cell::Cell::new(false));
-    let too_large = || {
-        refuse(
-            "cran.too_large",
-            format!("the archive inflates past {} MiB", MAX_UNPACKED >> 20),
-        )
-    };
-    let not_archive = |e: std::io::Error| {
-        if hit.get() {
-            too_large()
-        } else {
-            refuse("cran.not_an_archive", format!("not a .tar.gz: {e}"))
-        }
-    };
-    let gz = Capped {
-        inner: flate2::read::MultiGzDecoder::new(archive.stream()),
-        left: MAX_UNPACKED,
-        hit: hit.clone(),
-    };
-    let mut tar = tar::Archive::new(gz);
-    let entries = tar.entries().map_err(not_archive)?;
     let wanted = format!("{package}/DESCRIPTION");
     let mut found: Option<String> = None;
-    for (i, entry) in entries.enumerate() {
-        if i >= MAX_ENTRIES {
-            return Err(refuse(
+    let mut entries = 0usize;
+    // The type's own refusal, when it is one.
+    let mut refusal: Option<TypeError> = None;
+    let mut no = |code: &str, why: String| {
+        refusal = Some(refuse(code, why));
+        openseat_archive::Refused::from(String::new())
+    };
+    let walked = openseat_archive::members(archive.stream(), usize::MAX, MAX_UNPACKED, |entry| {
+        entries += 1;
+        if entries > MAX_ENTRIES {
+            return Err(no(
                 "cran.too_many_entries",
-                "the archive has too many entries",
+                "the archive has too many entries".to_owned(),
             ));
         }
-        let entry = entry.map_err(not_archive)?;
         let raw = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
         if raw.starts_with('/') || raw.split('/').any(|c| c == "..") {
-            return Err(refuse(
+            let shown: String = raw.chars().take(200).collect();
+            return Err(no(
                 "cran.unsafe_path",
-                format!("the archive holds `{raw}`, outside its package directory"),
+                format!("the archive holds `{shown}`, outside its package directory"),
             ));
         }
         let path = raw.trim_start_matches("./").to_owned();
         let top = path.split('/').next().unwrap_or("");
         let global = path.starts_with("pax_global_header");
         if !global && !path.is_empty() && top != package {
-            return Err(refuse(
+            let shown: String = top.chars().take(200).collect();
+            return Err(no(
                 "cran.package_mismatch",
                 format!(
-                    "field `Package`: the archive holds `{top}/`, not `{package}/` as the file name says"
+                    "field `Package`: the archive holds `{shown}/`, not `{package}/` as the file name says"
                 ),
             ));
         }
         if path != wanted || found.is_some() {
-            continue;
+            return Ok(Go::On);
         }
         if !entry.header().entry_type().is_file() {
-            return Err(refuse(
+            return Err(no(
                 "cran.description_invalid",
-                "DESCRIPTION is not a regular file",
+                "DESCRIPTION is not a regular file".to_owned(),
             ));
         }
         let mut bytes = Vec::new();
         entry
             .take(MAX_DESCRIPTION + 1)
             .read_to_end(&mut bytes)
-            .map_err(not_archive)?;
+            .map_err(|e| openseat_archive::Refused::from(e.to_string()))?;
         if bytes.len() as u64 > MAX_DESCRIPTION {
-            return Err(refuse(
+            return Err(no(
                 "cran.description_invalid",
                 format!("DESCRIPTION is larger than {} KiB", MAX_DESCRIPTION >> 10),
             ));
         }
         found = Some(String::from_utf8_lossy(&bytes).into_owned());
-        if !every_entry {
-            break;
-        }
-    }
-    if hit.get() {
-        return Err(too_large());
+        Ok(if every_entry { Go::On } else { Go::Stop })
+    });
+    if let Err(e) = walked {
+        return Err(match refusal {
+            Some(r) => r,
+            None if e.limit => refuse(
+                "cran.too_large",
+                format!("the archive inflates past {} MiB", MAX_UNPACKED >> 20),
+            ),
+            None => refuse("cran.not_an_archive", format!("not a .tar.gz: {}", e.why)),
+        });
     }
     found.ok_or_else(|| {
         refuse(

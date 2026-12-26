@@ -13,6 +13,7 @@ name = "openseat-registry-adapter-skillspector"
 path = "src/bin/main.rs"
 
 [dependencies]
+openseat-archive.workspace = true
 registry-worker-kit.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["process"] }

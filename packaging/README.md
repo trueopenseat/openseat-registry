@@ -217,6 +217,16 @@ dist-tag counts against it too. Existing PyPI, CRAN, Bioconductor and
 Starlark repositories get the rule as well: raise it before upgrading if a
 package's documents are larger.
 
+`[limits] max_parsed_doc` (default `64MiB`; `0B` is refused at load) is
+the memory a document from outside may take once it is parsed, about,
+besides 16 times its own size (24 times for an R `PACKAGES` index and for
+an HTML listing): npm packuments and publish documents, Python simple
+pages, the listings of CRAN's archive and SBOMs. A few
+megabytes of very small values can take hundreds once parsed, so a document
+out of all proportion is refused before that: an upload with `400`, an
+upstream's as `proxy.upstream_unreachable`, saying that it holds too many
+values (or paragraphs, or links) for its size. Raise it if a real one is refused.
+
 A package document (`npm publish`) holds its tarball in memory, base64 and
 decoded (about 2.4 times `limits.max_upload`), so it takes one of the
 `limits.max_concurrent_uploads` permits before its body is read, as a raw
@@ -324,21 +334,25 @@ another proxy. The name follows the upstream.
 administrator of its organisation) chooses its upstream, and a registry of
 a few KB can stand for gigabytes: it names a dependency once for a range of
 versions. So how much a registry may say is bounded. `[proxy] max_index`
-(default `"2GiB"`) is about what the entries of all its versions may come
-to in the store. General of December 2026 comes to 0.9 GiB, from its own
-server or from another OpenSeat, and its first sync takes 1.2 to 1.4 GiB of
-memory. **`max_index` is not a limit of the server's memory.** A registry made
-to cost as much as it can takes several times `max_index` while the proxy's
-own registry is rendered: 3.9 GiB was measured at the default, with little
-more than a third of what may be said, and about 8 GiB is possible by
-estimate. Where an upstream is not trusted, set `max_index` to a quarter of
-the memory the server may use, or less, and give the process a limit of its
-own. A registry past a limit fails the sync, and the proxy goes on serving the last one it read, without
+(default `"2GiB"`) limits two things, about: what the entries of all its
+versions come to in the store, and five times the text this server renders
+of them. General
+of December 2026 comes to 0.9 GiB either way, from its own server or from
+another OpenSeat. **A sync can take twice `max_index` in memory.** Of
+registries made to cost as much as they can, a first sync took 1.0 to 1.3
+times `max_index`, and a later one with the root's render after it 1.9
+times (3.8 GiB at the default). Where an upstream is not trusted, set
+`max_index` to a third of the memory the server may use, or less, and give
+the process a limit of its own. A registry past a limit fails the sync,
+and the proxy goes on serving the last one it read, without
 new versions; the `last_error` of its `proxy.sync` job (`/api/v1/jobs`, for
 administrators of the installation) and the log name the limit. A higher
 `max_index` raises every limit of a registry with it; a small machine whose
-upstreams are small can lower it. One Julia registry is read at a time per
-process: the sync of another proxy waits in the queue.
+upstreams are small can lower it. One Julia registry is in memory
+at a time per process, until its first sync has rendered the repository's
+root: the sync of another proxy waits in the queue. Each
+that waits may hold its registry as it was downloaded (128 MiB at most,
+whatever `max_index` is).
 
 **What a fetched version lists.** A live view lists General's current
 deps, compat and yank for every version, fetched or not, and keeps the

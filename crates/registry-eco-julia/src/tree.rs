@@ -23,9 +23,9 @@
 //! A tree is hashed, compared and freed by recursion, so how deep a path
 //! goes is bounded before anything is kept of it; so are the memory its
 //! names and directories take in all, and what the tar reader reads into
-//! memory by itself (`bounds`).
+//! memory by itself (`openseat_archive`).
 
-use crate::bounds::{self, over};
+use openseat_archive::{Go, Refused, over};
 use std::collections::BTreeMap;
 use std::io::Read;
 use unicode_normalization::UnicodeNormalization as _;
@@ -332,7 +332,7 @@ impl Tree {
 
     /// Counts one member's path, and refuses more names than a package
     /// tarball may have (a member adds at most its path's).
-    fn count(&mut self, path: Option<&String>) -> Result<(), bounds::Refused> {
+    fn count(&mut self, path: Option<&String>) -> Result<(), Refused> {
         self.paths += path.map_or(0, String::len);
         if self.paths > MAX_PATHS {
             return Err(over(format!(
@@ -460,8 +460,12 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
     let (mut julia_project, mut project) = (None, None);
     let mut artifacts = ArtifactFiles::default();
     let (mut files, mut unpacked) = (0usize, 0u64);
-    bounds::members(reader, MAX_ENTRIES, MAX_UNPACKED, |e| {
+    openseat_archive::members(reader, MAX_ENTRIES, MAX_UNPACKED, |e| {
         let kind = e.header().entry_type();
+        if matches!(kind, tar::EntryType::XGlobalHeader) {
+            // `git archive`'s (the commit id): no member.
+            return Ok(Go::On);
+        }
         let path = member_path(&e.path_bytes())?;
         tree.count(path.as_ref())?;
         let mode = e
@@ -533,7 +537,7 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                 exec_bits(&p, mode)?;
                 let m = file_mode(mode);
                 if m != target_mode {
-                    return Err(bounds::Refused::from(format!(
+                    return Err(Refused::from(format!(
                         "`{p}` is a hard link whose owner execute bit is not that of `{target}`"
                     )));
                 }
@@ -545,13 +549,14 @@ pub fn walk(reader: impl Read) -> Result<Walked, String> {
                 files += 1;
             }
             other => {
-                return Err(bounds::Refused::from(format!(
+                return Err(Refused::from(format!(
                     "a member of kind {other:?} is neither file, directory nor link"
                 )));
             }
         }
         // The directories this member made.
-        tree.count(None)
+        tree.count(None)?;
+        Ok(Go::On)
     })
     .map_err(|e| e.why)?;
 
