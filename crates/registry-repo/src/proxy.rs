@@ -172,99 +172,6 @@ fn group_weight(max_index: u64) -> u64 {
     (max_index / 64).clamp(1 << 20, 32 << 20)
 }
 
-/// The largest index a type may read that holds one at a time.
-pub const LARGEST_INDEX: u64 = 128 << 20;
-
-/// The most bytes of indexes that this process holds as their upstreams
-/// sent them, for the types that hold one index at a time: a sync reads the
-/// next while another has the turn.
-const DOWNLOADS: usize = 256 << 20;
-/// What one download takes of it at a time.
-const PART: usize = 1 << 20;
-/// Kept besides for the first of those who wait for the turn: the largest
-/// index, and the part that finds its end. The others may keep what they
-/// read until their turn, so the first must need nothing they hold.
-const RESERVE: usize = LARGEST_INDEX as usize + PART;
-/// How long a download that goes on keeps its place in the line. After
-/// that an upstream that sends a little at a time lets the next go first.
-const KEEPS_PLACE: Duration = Duration::from_secs(5 * 60);
-
-/// What of [`DOWNLOADS`] and of [`RESERVE`] is free.
-#[derive(Clone)]
-pub(crate) struct Downloads {
-    all: Arc<tokio::sync::Semaphore>,
-    first: Arc<tokio::sync::Semaphore>,
-}
-
-impl Default for Downloads {
-    fn default() -> Self {
-        let of = |n| Arc::new(tokio::sync::Semaphore::new(n));
-        Self {
-            all: of(DOWNLOADS),
-            first: of(RESERVE),
-        }
-    }
-}
-
-/// Where the sync of `repo` takes the memory for its downloads.
-#[derive(Clone)]
-pub(crate) struct Room {
-    downloads: Downloads,
-    turns: crate::index_turn::IndexTurns,
-    repo: RepoId,
-}
-
-/// The memory a download takes, until it is dropped.
-pub(crate) struct Downloaded {
-    room: Room,
-    permits: Vec<tokio::sync::OwnedSemaphorePermit>,
-    began: Instant,
-    asked: Instant,
-}
-
-impl Downloaded {
-    pub(crate) fn new(room: Room) -> Self {
-        Self {
-            room,
-            permits: Vec::new(),
-            began: Instant::now(),
-            asked: Instant::now(),
-        }
-    }
-
-    /// How large the body may get with what it has.
-    pub(crate) fn bytes(&self) -> usize {
-        self.permits.len() * PART
-    }
-
-    /// Room for one part more; `None` when there is none.
-    pub(crate) fn more(&mut self) -> Option<usize> {
-        let take = |of: &Arc<tokio::sync::Semaphore>| {
-            let part = u32::try_from(PART).ok()?;
-            of.clone().try_acquire_many_owned(part).ok()
-        };
-        let Room {
-            downloads,
-            turns,
-            repo,
-        } = &self.room;
-        let part = take(&downloads.all).or_else(|| {
-            let first = turns.is_first(*repo);
-            first.then(|| take(&downloads.first)).flatten()
-        })?;
-        self.permits.push(part);
-        Some(PART)
-    }
-
-    /// Bytes came: the download goes on, and keeps its place.
-    pub(crate) fn came(&mut self) {
-        if self.asked.elapsed() >= Duration::from_secs(1) && self.began.elapsed() < KEEPS_PLACE {
-            self.asked = Instant::now();
-            self.room.turns.is_first(self.room.repo);
-        }
-    }
-}
-
 /// The proxies whose first sync waits here for another process's, or for a
 /// lease one left ([`crate::turn`]).
 #[derive(Clone, Default)]
@@ -367,7 +274,7 @@ fn not_found() -> Error {
     )
 }
 
-pub(crate) fn pending(held: bool, decision: Option<String>) -> Error {
+fn pending(held: bool, decision: Option<String>) -> Error {
     let mut detail = json!({ "held": held });
     if let Some(d) = decision {
         detail["decision_id"] = json!(d);
@@ -1089,9 +996,9 @@ impl<S: Store + Send + Sync> Repos<S> {
         // does not have adds nothing, unless it has none of them.
         let alone = codec.one_index_at_a_time();
         let group_weight = group_weight(self.proxy.max_index);
-        // Its place among those who wait, before it reads what it would
-        // have to let go of again.
-        if alone && !self.index_turns.is_next(repo.id) && !wait {
+        if alone && !wait && self.index_turns.anothers(repo.id) {
+            // Its place among those who wait.
+            let _ = self.index_turns.try_take(repo.id, MAX_TURN);
             return Err(pending(false, None));
         }
         // Declared before the index, so it is given up after it.
@@ -1115,15 +1022,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         // How many indexes a redirecting document named, and the ones read
         // (code review 9.2 F364).
         let mut listed: Option<(usize, Vec<String>)> = None;
-        let room = alone.then(|| Room {
-            downloads: self.downloads.clone(),
-            turns: self.index_turns.clone(),
-            repo: repo.id,
-        });
         for url in &urls {
-            let Some((body, held)) = self
+            let Some(body) = self
                 .upstream
-                .get_doc_within(base, url, max, codec.accept(), room.clone())
+                .get_doc(base, url, max, codec.accept())
                 .await?
             else {
                 missing.push(url.rsplit_once('/').map_or(url.as_str(), |(dir, _)| dir));
@@ -1132,13 +1034,9 @@ impl<S: Store + Send + Sync> Repos<S> {
             // Story 9.2: a document naming the indexes to read (a Pkg
             // server's `registries`): each is read in its place, on the
             // upstream's own origin only.
-            let docs: Vec<(String, Vec<u8>, Option<Downloaded>)> = match codec
-                .index_redirects(url, &body)
-            {
-                None => vec![(url.clone(), body, held)],
+            let docs: Vec<(String, Vec<u8>)> = match codec.index_redirects(url, &body) {
+                None => vec![(url.clone(), body)],
                 Some(redirects) => {
-                    // Read: its memory is for what it names.
-                    drop((body, held));
                     let mut docs = Vec::new();
                     let read = listed.get_or_insert_with(|| (0, Vec::new()));
                     read.0 += redirects.listed.max(redirects.hrefs.len());
@@ -1148,15 +1046,15 @@ impl<S: Store + Send + Sync> Repos<S> {
                             tracing::warn!(repo = %repo.id, "an upstream index named off the upstream's origin was ignored");
                             continue;
                         }
-                        let Some((b, held)) = self
+                        let Some(b) = self
                             .upstream
-                            .get_doc_within(base, &target, max, codec.accept(), room.clone())
+                            .get_doc(base, &target, max, codec.accept())
                             .await?
                         else {
                             return Err(unreachable(&target, "the index it names is gone"));
                         };
                         read.1.push(crate::upstream::redact(&target));
-                        docs.push((target, b, held));
+                        docs.push((target, b));
                     }
                     if docs.is_empty() {
                         return Err(unreachable(url, "it names no index"));
@@ -1165,7 +1063,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 }
             };
             phases.end("index_fetch", &self.blobs);
-            for (url, body, held) in docs {
+            for (url, body) in docs {
                 found = true;
                 if alone && turn.is_none() {
                     turn = if wait {
@@ -1182,7 +1080,6 @@ impl<S: Store + Send + Sync> Repos<S> {
                 let (pt, purl, pin) = (t.clone(), url.clone(), pinned.clone());
                 let most = self.proxy.max_index;
                 let (parsed, meta) = tokio::task::spawn_blocking(move || {
-                    let _held = held;
                     crate::proxy::codec(&pt)
                         .map(|c| c.parse_index_meta(&purl, &body, pin.as_ref(), most))
                 })
@@ -1489,9 +1386,6 @@ impl<S: Store + Send + Sync> Repos<S> {
                 let soon = Instant::now() + Duration::from_secs(1);
                 match Self::await_refresh(read.clone(), Some(soon)).await {
                     Some(Ok(_)) => return Ok(Outbox::new()),
-                    Some(Err(e)) if e.code == RegistryCode::ProxyFirstFetchPending => {
-                        return Ok(self.sync_later(&repo));
-                    }
                     Some(Err(e)) => return Err(e),
                     // Another index has the turn, or another node syncs
                     // this proxy, which may be waiting for its own turn.
@@ -1522,24 +1416,6 @@ impl<S: Store + Send + Sync> Repos<S> {
     pub fn hold_index_turn(&self, repo: RepoId) -> Option<Box<dyn std::any::Any + Send>> {
         let turn = self.index_turns.try_take(repo, MAX_TURN)?;
         Some(Box::new(turn))
-    }
-
-    /// Takes the memory there is for the downloads of indexes but for
-    /// `leave` parts of it, and with `reserve` what is kept for the first
-    /// in line, until the result is dropped (tests).
-    #[doc(hidden)]
-    pub fn hold_downloads(
-        &self,
-        leave: usize,
-        reserve: bool,
-    ) -> Option<Box<dyn std::any::Any + Send>> {
-        let take = |of: &Arc<tokio::sync::Semaphore>, n: usize| {
-            let n = u32::try_from(n).ok()?;
-            of.clone().try_acquire_many_owned(n).ok()
-        };
-        let all = take(&self.downloads.all, DOWNLOADS - leave * PART)?;
-        let first = take(&self.downloads.first, if reserve { RESERVE } else { 0 })?;
-        Some(Box::new((all, first)))
     }
 
     /// The same job again in ten seconds: another index is in memory now,
@@ -3084,44 +2960,6 @@ mod top_list_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A download keeps its place while bytes come, for a time; the first
-    /// in line finds memory when the others have it all.
-    #[tokio::test(start_paused = true)]
-    async fn a_download_keeps_its_place_and_the_first_has_room() {
-        let secs = |n| tokio::time::advance(Duration::from_secs(n));
-        let downloads = Downloads::default();
-        let turns = crate::index_turn::IndexTurns::default();
-        let of = |repo| {
-            Downloaded::new(Room {
-                downloads: downloads.clone(),
-                turns: turns.clone(),
-                repo,
-            })
-        };
-        let (a, b) = (RepoId::new(), RepoId::new());
-        assert!(turns.is_first(a));
-        let mut slow = of(a);
-        for _ in 0..29 {
-            assert!(!turns.is_first(b));
-            secs(10).await;
-            slow.came();
-        }
-        for _ in 0..3 {
-            secs(10).await;
-            slow.came();
-        }
-        assert!(turns.is_first(b), "after five minutes");
-
-        let mut others = of(RepoId::new());
-        while others.more().is_some() {}
-        assert_eq!(others.bytes(), DOWNLOADS, "nothing kept for the first");
-        let mut first = of(b);
-        while first.more().is_some() {}
-        assert_eq!(first.bytes(), LARGEST_INDEX as usize + PART);
-        drop(others);
-        assert!(first.more().is_some());
-    }
 
     #[test]
     fn a_group_is_bounded_by_packages_and_by_weight() {

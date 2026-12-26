@@ -2,7 +2,6 @@
 //! the CLI) runs on tokio's blocking pool; file bodies stream back through
 //! a bounded channel, so a large file never sits in memory whole.
 
-use crate::proxy::{Downloaded, Room, pending};
 use bytes::Bytes;
 use registry_blob::ByteStream;
 use registry_types::{Error, RegistryCode, Result};
@@ -412,26 +411,11 @@ impl Upstream {
         max: u64,
         accept: Option<&str>,
     ) -> Result<Option<Vec<u8>>> {
-        let doc = self.get_doc_within(base, url, max, accept, None).await?;
-        Ok(doc.map(|(body, _)| body))
-    }
-
-    /// [`Self::get_doc`], its bytes counted against `room` as they come,
-    /// until what is returned with it is dropped.
-    /// `proxy.first_fetch_pending` when others have taken all there is.
-    pub(crate) async fn get_doc_within(
-        &self,
-        base: &str,
-        url: &str,
-        max: u64,
-        accept: Option<&str>,
-        room: Option<Room>,
-    ) -> Result<Option<(Vec<u8>, Option<Downloaded>)>> {
         let this = self.clone();
         let base = base.to_owned();
         let target = url.to_owned();
         let accept = accept.map(str::to_owned);
-        tokio::task::spawn_blocking(move || -> Result<Option<(Vec<u8>, Option<Downloaded>)>> {
+        tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>> {
             let mut resp = this.call(&base, &target, accept.as_deref())?;
             let status = resp.status().as_u16();
             if status == 404 || status == 410 {
@@ -441,37 +425,15 @@ impl Upstream {
                 return Err(unreachable(&target, format!("status {status}")));
             }
             let mut body = Vec::new();
-            let mut reader = resp.body_mut().as_reader().take(max.saturating_add(1));
-            let mut held = room.map(Downloaded::new);
-            match held.as_mut() {
-                None => {
-                    reader
-                        .read_to_end(&mut body)
-                        .map_err(|e| unreachable(&target, e))?;
-                }
-                Some(held) => loop {
-                    let free = held.bytes() - body.len();
-                    if free == 0 {
-                        body.reserve_exact(held.more().ok_or_else(|| pending(false, None))?);
-                        continue;
-                    }
-                    let part = u64::try_from(free.min(CHUNK)).unwrap_or(1);
-                    let n = reader
-                        .by_ref()
-                        .take(part)
-                        .read_to_end(&mut body)
-                        .map_err(|e| unreachable(&target, e))?;
-                    if n == 0 {
-                        break;
-                    }
-                    held.came();
-                },
-            }
+            resp.body_mut()
+                .as_reader()
+                .take(max.saturating_add(1))
+                .read_to_end(&mut body)
+                .map_err(|e| unreachable(&target, e))?;
             if u64::try_from(body.len()).unwrap_or(u64::MAX) > max {
                 return Err(unreachable(&target, "the document is too large"));
             }
-            body.shrink_to_fit();
-            Ok(Some((body, held)))
+            Ok(Some(body))
         })
         .await
         .map_err(|e| unreachable(url, e))?

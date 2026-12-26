@@ -24,7 +24,7 @@ use std::io::Read;
 use std::sync::Arc;
 
 /// The largest registry tarball read (General's: 12 MB).
-pub const MAX_REGISTRY: u64 = registry_repo::proxy::LARGEST_INDEX;
+pub const MAX_REGISTRY: u64 = 128 << 20;
 
 /// What reading a registry may take. The two figures named are General's of
 /// December 2026 as its own server and as an OpenSeat proxy serves it: a
