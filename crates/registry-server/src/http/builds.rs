@@ -311,8 +311,8 @@ async fn list_failures(
         Some("triaged") => Some(true),
         Some(_) => return Err(invalid("state", "untriaged or triaged").into()),
     };
-    // Story 6.3 review F428: the failures of superseded versions (left out
-    // of the shares) listed apart.
+    // Story 6.3 review F428, story 6.7: the failures of superseded versions
+    // and builds (left out of the shares) listed apart.
     let superseded = match q.get("superseded").map(String::as_str) {
         None => None,
         Some("true") => Some(true),

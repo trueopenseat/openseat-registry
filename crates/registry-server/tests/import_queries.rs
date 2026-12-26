@@ -6,7 +6,8 @@
 //!   imports' records in one query whatever their number, and in none when
 //!   it holds no import, as no other type's package ever does.
 //! - `published_binaries` (the coverage metrics, every minute) runs the
-//!   same few statements whatever the number of binaries.
+//!   same few statements whatever the number of binaries, and the metrics
+//!   read nothing of the rebuilds that the coverage report counts.
 
 #![cfg(feature = "test-fixtures")]
 
@@ -165,6 +166,32 @@ async fn imports_cost_one_query_a_package_and_a_few_a_sweep() {
             (8, statements),
             "the same statements for 8 binaries as for 2"
         );
+
+        // Story 6.7: what the report says of rebuilds is read for the report
+        // alone, not every minute for the metrics.
+        let builds = {
+            use registry_build::coverage::{Coverage, Snapshot};
+            let index = "Package: appa\nVersion: 1.0\n";
+            let mut cfg = reg.state().builds.config().clone();
+            cfg.coverage = Some(std::sync::Arc::new(Coverage {
+                snapshot: Snapshot::parse("# source: s\n# date: 2026-12-01\nappa\n", index)
+                    .unwrap(),
+                top: 1,
+                ranking_file: "r".into(),
+                packages_file: "p".into(),
+            }));
+            let st = reg.state();
+            registry_build::Builds::new(store.clone(), st.repos.clone(), cfg, st.clock.clone())
+        };
+        let of_rebuilds = |seen: &[String]| {
+            let read = |s: &&String| s.contains("e.subject_id") || s.contains("k.r_minor");
+            seen.iter().filter(read).count()
+        };
+        let (m, seen) = counted(builds.metrics()).await;
+        assert_eq!((m.unwrap().len(), of_rebuilds(&seen)), (1, 0), "{seen:#?}");
+        let (r, seen) = counted(builds.coverage()).await;
+        assert!(r.unwrap().is_some());
+        assert_eq!(of_rebuilds(&seen), 2, "{seen:#?}");
 
         // A render of a package: one read of its imports; none for one
         // with no import.

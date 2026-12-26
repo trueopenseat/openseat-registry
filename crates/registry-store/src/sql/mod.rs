@@ -1041,7 +1041,7 @@ mod tests {
             }
         }
         let chosen = [
-            ("build.rs", 14),
+            ("build.rs", 16),
             ("imports.rs", 1),
             ("jobs.rs", 1),
             ("lifecycle.rs", 14),
@@ -1113,7 +1113,12 @@ mod tests {
         let s = SqlStore::open(&target, 1).await.unwrap();
         for sql in [
             build::HOLDERS.to_owned(),
+            build::HELD_BY.to_owned(),
             build::MISSING.to_owned(),
+            // The coverage report's: the events by their type, and for each
+            // the decisions and dependencies by their keys.
+            build::REFUSED.to_owned(),
+            build::unpublishable_sql(2),
             build::built_with_sql(false),
             build::built_with_sql(true),
         ] {
@@ -1129,6 +1134,13 @@ mod tests {
                 .iter()
                 .filter(|l| l.starts_with("SCAN") && *l != "SCAN w");
             assert_eq!(scans.count(), 0, "{plan:#?}");
+            // What a repository quarantines or does not publish of a build is
+            // asked by the digest of each dependency, never by going through
+            // all that it quarantines or publishes.
+            if sql.contains("CROSS JOIN") {
+                let by_digest = |l: &String| l.contains("artifacts_digest (digest=?)");
+                assert!(plan.iter().any(by_digest), "{plan:#?}");
+            }
             // Of many builds, in the order of the keys, with nothing to sort.
             if sql.contains("|| ''") {
                 let by = plan.iter().find(|l| l.contains("build_deps")).unwrap();

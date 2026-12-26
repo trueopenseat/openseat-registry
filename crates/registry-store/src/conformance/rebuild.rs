@@ -155,10 +155,78 @@ pub async fn what_holds_a_binary<S: Store>(s: &S) {
     built(s, "six", 30, &[a, 250, gone], Outbox::new(), 0)
         .await
         .unwrap();
+    let of = |keys: &[&str]| -> Vec<String> { keys.iter().map(|k| (*k).to_owned()).collect() };
+    let not = async |repo: &Repository, keys: &[&str]| {
+        let mut got = s.unpublishable(repo.id, &of(keys)).await.unwrap();
+        got.sort();
+        got
+    };
+    let asked = ["build:one", "build:five", "build:six", "build:none"];
+    assert_eq!(not(&other, &asked).await, ["build:six"]);
+    // Both dependencies are quarantined in the first repository.
+    let all = ["build:five", "build:one", "build:six"];
+    assert_eq!(not(&r, &asked).await, all);
+    assert!(not(&r, &[]).await.is_empty());
     let mut absent = vec![digest(gone), digest(250)];
     absent.sort_by_key(ToString::to_string);
     assert_eq!(missing(&other, "build:six").await, absent);
     assert!(missing(&other, "build:none").await.is_empty());
+}
+
+/// The report of refused rebuilds: those whose binary has its name still, also
+/// by a decision that was made for the same bytes since.
+pub async fn refusals_are_read_while_they_stand<S: Store>(s: &S) {
+    let (org, r) = org_and_repo(s, "standing").await;
+    let (_, source) = org_and_repo(s, "standing-too").await;
+    let file = |p: &str| format!("ubuntu-24.04-x86_64/4.5/{p}_1.0.tar.gz");
+    let mut all = Vec::new();
+    for (package, n) in [("kept", 120), ("gone", 130), ("also", 140)] {
+        let repo = if package == "also" { &source } else { &r };
+        let name = format!("{package}_1.0.tar.gz");
+        let src = publish_file(s, repo, package, "1.0", Some(&name), digest(n)).await;
+        let built =
+            super::supersede::publish_built(s, repo, &src, &file(package), digest(n + 1)).await;
+        let mut e = NewEvent::new(
+            BINARY_SUPERSEDE_REFUSED,
+            &registry_types::Principal::system(),
+            subject::DECISION,
+            built.id,
+            json!({ "served_digest": digest(n + 1).to_string(), "new_key": package }),
+        )
+        .repo(org.id, repo.id)
+        .digest(digest(n + 2))
+        .package(package);
+        e.reason = Some("policy.malicious".into());
+        let mut ob = Outbox::new();
+        ob.build(BuildWrite::Refused(Box::new(e)));
+        s.write_outbox(ob, T0 + i64::from(n)).await.unwrap();
+        all.push(built);
+    }
+    let read = async || {
+        let rows = s.refused_rebuilds().await.unwrap();
+        rows.into_iter()
+            .map(|x| (x.repo, x.decision, x.payload["new_key"].clone(), x.reason))
+            .collect::<Vec<_>>()
+    };
+    let is = |d: &Decision, key: &str| (d.repo_id, d.id, json!(key), "policy.malicious".to_owned());
+    let three = [
+        is(&all[0], "kept"),
+        is(&all[1], "gone"),
+        is(&all[2], "also"),
+    ];
+    assert_eq!(read().await, three);
+    super::supersede::supersede_by(s, &r, &all[1], digest(133)).await;
+    let close = MembershipOp::Close { event: 0 };
+    let (from, to) = (DecisionState::Published, DecisionState::Quarantined);
+    let q = step(&all[2], from, to, close);
+    s.transition(
+        &[q],
+        super::outbox(vec![super::event("m", all[2].id)]),
+        T0 + 200,
+    )
+    .await
+    .unwrap();
+    assert_eq!(read().await, three[..1], "replaced, and quarantined itself");
 }
 
 /// Ruling F786: the same refusal at every plan is one event; another reason,

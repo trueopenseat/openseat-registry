@@ -653,10 +653,13 @@ it read (409 `conflict.revision` if it kept changing). A misclassification
 is corrected in the note; the rule it names is where the runner's rules
 change. A build that fails again after a retry is a new failure, untriaged
 again. `registry.build.untriaged_failures{target}` is untriaged failures of
-attempted builds over attempted builds, counting each package's newest
-version on the target and R minor: a failure of a version a newer one
-supersedes (a newer version has a build on that target and R minor, built
-or not) is listed with `superseded: true` and counted in neither share.
+attempted builds over attempted builds, without superseded failures. A
+failure is superseded when it is of a version that a newer one replaced (a
+newer version has a build on that target and R minor, built or not), or of a
+build that another of the same version replaced: one planned later (a new
+version of a `LinkingTo` dependency, a rebuild without a quarantined one), or
+any on the image configured now where the failed one ran on an earlier image.
+It is listed with `superseded: true` and counted in neither share.
 The report's `failures.superseded` and the evidence give how many were
 left out; `GET /api/v1/builds/failures?superseded=true` lists them.
 
@@ -716,6 +719,31 @@ A runner keeps one local image per list of system requirements, now also for
 the lists of whole closures, until its base image leaves the runner's
 configuration: watch its disk.
 
+### Rebuilds that did not take their place
+
+The registry builds a binary again when what it was built from changes, and
+the old one stays until the new one replaces it. The report's
+`targets[].rebuilds` (and the evidence, under each target) counts the file
+names, of any package and not only the ranked ones, whose rebuild did not
+replace it, and lists 50 of each kind with repository, package and version:
+
+| | the rebuild | what to do |
+|---|---|---|
+| `refused` | was built, and what is known of its bytes, or the repository's policy, does not let it in; `by_code` counts the reasons | nobody can approve it: an exemption or a change of the policy lets it in at the next plan of the package |
+| `not_publishable` | was built with a version of a dependency that this repository does not publish (another repository does) | publish that version here, or leave it: the older binary stays served |
+| `failed` | failed, and a quarantined dependency holds the binary meanwhile (`403 artifact.quarantined`) | triage the failure (`failure_id`). It ends with the quarantine cleared, a new version of the package or of a `LinkingTo` dependency, another image digest, another of the binary's dependencies quarantined, or a changed list of system requirements. Also when another repository started the rebuild |
+
+A refusal is counted while the binary it was to replace is still there and the
+rebuild is still wanted: not after the hold it was built for ended, nor for an
+image that is not configured any more. `complete: false`: more than 5,000 names
+of a target would have to be looked into, so the last two are at least what is
+counted. The `r_minors[].missing` list gives a held package the reason
+`rebuild_refused` (with the code), or `held` while there is nothing to build it
+with; it no longer reads `built_with_other_dependencies`. A superseded
+failure is no reason there: the build that replaced it is. The metrics do not
+count any of this. The report reads every binary of the target, so ask for it
+when you need it, not every minute.
+
 ### Lease losses
 
 A build whose lease ran out (its runner died or could not heartbeat) is an
@@ -739,7 +767,7 @@ current R minor on this target: OKR-2 Passable not met" when it is not
 built), each proxy's last ranking (with "the ranked tier followed local
 downloads, not the snapshot" when its source was not the top list), the
 share per R minor against 85 %, the failures by class and triage state
-against 3 % (and how many failures of superseded versions are not
+against 3 % (and how many failures of superseded versions and builds are not
 counted), every package without a binary with its reason, and the install
 sample. Save it
 as `build-coverage-<date>-ranking-<snapshot date>.md` with the release

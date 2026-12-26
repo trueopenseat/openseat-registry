@@ -61,6 +61,11 @@ async fn source_and_binary<S: Store>(s: &S, repo: &Repository, n: u8) -> (Decisi
     (source, built)
 }
 
+/// The rebuild `d` takes the name of `old` over.
+pub(super) async fn supersede_by<S: Store>(s: &S, repo: &Repository, old: &Decision, d: Digest) {
+    supersede(s, &by_new(repo, old, d), T0 + 5).await;
+}
+
 /// The digest of a binary in `repo` that another replaced (of three from `n`).
 pub(super) async fn replaced<S: Store>(s: &S, repo: &Repository, n: u8) -> u8 {
     let (_, old) = source_and_binary(s, repo, n).await;
