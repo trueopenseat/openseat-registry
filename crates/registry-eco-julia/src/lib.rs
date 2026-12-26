@@ -21,6 +21,7 @@
 //! The type is pure (ADR-003): it reads tarballs, never extracts or runs
 //! them, and renders documents from what the host hands it.
 
+mod bounds;
 pub mod compat;
 #[cfg(feature = "fixtures")]
 pub mod fixture;
@@ -214,7 +215,7 @@ fn validate_upstream(
     let uuid = w
         .project
         .as_ref()
-        .and_then(|(_, text)| text.parse::<toml::Table>().ok())
+        .and_then(|(_, text)| project::table(text).ok())
         .and_then(|t| {
             t.get("uuid")
                 .and_then(toml::Value::as_str)
@@ -471,6 +472,10 @@ impl RepoType for JuliaType {
     /// file system.
     fn case_twin_code(&self) -> Option<&str> {
         Some("julia.case_twin")
+    }
+
+    fn files_under_alias(&self, key: &str, files: &[MemberFileView]) -> Vec<(String, String)> {
+        render::under_alias(key, files)
     }
 
     fn renders_aliases(&self) -> bool {

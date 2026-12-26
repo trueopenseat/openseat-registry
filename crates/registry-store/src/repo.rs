@@ -560,13 +560,25 @@ pub trait UpstreamRepo: Send + Sync {
         packages: &[NewUpstream],
         now: Millis,
     ) -> impl Future<Output = StoreResult<Vec<(String, Vec<UpstreamFile>)>>> + Send;
-    /// The one observed file of the repository at the upstream URL `url`;
-    /// `None` when no file or more than one is there (E09 story 3).
-    fn upstream_file_by_url(
+    /// Whether any upstream file of the package is recorded.
+    fn has_upstream_files(
         &self,
         repo: RepoId,
-        url: &str,
-    ) -> impl Future<Output = StoreResult<Option<UpstreamFile>>> + Send;
+        package: &str,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// The observed files whose URL is `path` in the directory of the
+    /// index the last sync read (E09 story 3), ordered by package, version
+    /// and filename; none before a first sync. Of more than `most` files
+    /// any `most` are given. Two files can have one URL: General names one
+    /// tree in two versions of a package. The index's URL is the sync record's, which rows and
+    /// lookups so share whatever the repository's upstream is set to now.
+    /// One statement: a path nobody knows costs one read.
+    fn upstream_files_by_url(
+        &self,
+        repo: RepoId,
+        path: &str,
+        most: usize,
+    ) -> impl Future<Output = StoreResult<Vec<UpstreamFile>>> + Send;
     fn upstream_file(
         &self,
         repo: RepoId,
@@ -602,6 +614,19 @@ pub trait UpstreamRepo: Send + Sync {
         &self,
         repo: RepoId,
     ) -> impl Future<Output = StoreResult<Vec<UpstreamFile>>> + Send;
+    /// The observed files of `packages`, by package, version and filename
+    /// (an index sync reads what it knows a group of packages at a time).
+    fn upstream_files_among(
+        &self,
+        repo: RepoId,
+        packages: &[String],
+    ) -> impl Future<Output = StoreResult<Vec<UpstreamFile>>> + Send;
+    /// Every package with an observed file, by name, and about how many
+    /// bytes its files take: a sync makes its groups by it.
+    fn upstream_weights(
+        &self,
+        repo: RepoId,
+    ) -> impl Future<Output = StoreResult<Vec<(String, u64)>>> + Send;
     /// Packages with at least one observed file, by name, names after
     /// `after`.
     fn upstream_packages(

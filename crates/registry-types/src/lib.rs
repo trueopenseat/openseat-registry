@@ -8,6 +8,7 @@ pub mod event;
 pub mod id;
 pub mod name;
 pub mod state;
+pub mod text;
 pub mod time;
 
 pub use code::RegistryCode;

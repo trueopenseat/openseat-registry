@@ -20,7 +20,7 @@
 use super::{GENERAL_UUID, tq};
 use crate::name;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 /// The figures of the real General, as counted.
@@ -156,6 +156,9 @@ struct Tables {
     arrays_per_10000: usize,
     spaced_per_10000: usize,
     yanked_per_million: usize,
+    /// Packages that name one tree in several versions, and the versions
+    /// beyond the first of each tree.
+    shared_trees: (usize, usize),
 }
 
 impl Tables {
@@ -206,6 +209,10 @@ impl Tables {
             arrays_per_10000: count(&t["compat_arrays_per_10000"]),
             spaced_per_10000: count(&t["spaced_keys_per_10000"]),
             yanked_per_million: count(&t["yanked_per_million"]),
+            shared_trees: {
+                let shared = &all["measured"]["shared_trees"];
+                (count(&shared["packages"]), count(&shared["versions"]))
+            },
         }
     }
 }
@@ -343,6 +350,9 @@ pub struct Generator {
     packages: Vec<(bool, usize, String, String)>,
     /// The packages by the length of their names.
     by_length: BTreeMap<usize, Vec<usize>>,
+    /// The packages whose last versions name the tree of the one before
+    /// them, and how many versions do.
+    repeated: BTreeMap<usize, usize>,
 }
 
 impl Generator {
@@ -356,6 +366,7 @@ impl Generator {
                 sizes.extend(std::iter::repeat_n((jll, *versions), *packages));
             }
         }
+        let several = sizes.iter().filter(|(_, versions)| *versions > 1).count();
         let n = scale.packages;
         assert!(n > 0 && n <= sizes.len(), "at most General's packages");
         let mut chosen: Vec<(bool, usize)> = (0..n).map(|i| sizes[i * sizes.len() / n]).collect();
@@ -376,11 +387,24 @@ impl Generator {
             let uuid = name::uuid_v5(GENERAL_UUID, &pname);
             packages.push((jll, versions, pname, uuid));
         }
+        // As many of the packages with several versions as in General, one
+        // at least: a tree in two versions is not to be missed by a test.
+        let those: Vec<usize> = (0..n).filter(|i| packages[*i].1 > 1).collect();
+        let shared = (tables.shared_trees.0 * those.len()).div_ceil(several);
+        let more = tables.shared_trees.1 - tables.shared_trees.0;
+        let repeated = (0..shared)
+            .map(|k| {
+                let i = those[k * those.len() / shared];
+                let two = k % tables.shared_trees.0.div_ceil(more) == 0 && packages[i].1 > 2;
+                (i, 1 + usize::from(two))
+            })
+            .collect();
         Self {
             scale,
             tables,
             packages,
             by_length,
+            repeated,
         }
     }
 
@@ -630,11 +654,20 @@ impl Generator {
 
         let mut versions = Vec::with_capacity(texts.len());
         let mut listed = String::new();
-        for (v, base) in texts {
-            let (tree, yanked) = (
-                rng.tree_hash(),
-                rng.chance(self.tables.yanked_per_million, 1_000_000),
-            );
+        let mut trees: Vec<(String, bool)> = texts
+            .iter()
+            .map(|_| {
+                (
+                    rng.tree_hash(),
+                    rng.chance(self.tables.yanked_per_million, 1_000_000),
+                )
+            })
+            .collect();
+        let repeats = self.repeated.get(&i).copied().unwrap_or(0);
+        for at in trees.len() - repeats..trees.len() {
+            trees[at].0 = trees[at - 1].0.clone();
+        }
+        for ((v, base), (tree, yanked)) in texts.into_iter().zip(trees) {
             if !listed.is_empty() {
                 listed.push('\n');
             }
@@ -668,6 +701,13 @@ impl Generator {
             files: text,
             sections,
         }
+    }
+
+    /// The package of the most versions: about as many versions, and
+    /// entries in each, as General's largest.
+    pub fn largest(&self) -> Package {
+        let most = (0..self.packages.len()).max_by_key(|i| self.packages[*i].1);
+        self.package(most.unwrap_or_default())
     }
 
     /// The whole registry.
@@ -717,6 +757,9 @@ struct Counted {
     jlls: usize,
     builds: usize,
     yanked: usize,
+    /// Packages that name one tree in several versions, and the versions
+    /// beyond the first of each tree.
+    shared_trees: (usize, usize),
     bytes: BTreeMap<&'static str, usize>,
     keys: BTreeMap<String, usize>,
     /// Per version: the bytes of its entries as compact JSON, and how many
@@ -741,6 +784,10 @@ impl Counted {
             .filter(|v| v.version.contains('+'))
             .count();
         self.yanked += p.versions.iter().filter(|v| v.yanked).count();
+        let trees: BTreeSet<&str> = p.versions.iter().map(|v| v.tree.as_str()).collect();
+        let repeats = p.versions.len() - trees.len();
+        self.shared_trees.0 += usize::from(repeats > 0);
+        self.shared_trees.1 += repeats;
         let bases = p.versions.last().map_or(0, |v| v.base + 1);
         // `[{},{},{},{}]`.
         let mut bytes = vec![13; bases];
@@ -793,6 +840,10 @@ impl Counted {
             "jll_packages": self.jlls,
             "build_versions": self.builds,
             "yanked": self.yanked,
+            "shared_trees": {
+                "packages": self.shared_trees.0,
+                "versions": self.shared_trees.1,
+            },
             "registry_files": files,
             "bytes": self.bytes,
             "range_keys": self.keys,
@@ -907,6 +958,15 @@ mod tests {
         for exact in ["packages", "versions", "jll_packages"] {
             assert_eq!(got[exact], want[exact], "{exact}");
         }
+        let shared = |v: &Value, of: &str| v["shared_trees"][of].clone();
+        assert_eq!(shared(got, "packages"), shared(want, "packages"));
+        near(
+            "shared_trees",
+            &shared(got, "versions"),
+            &shared(want, "versions"),
+            0,
+            2,
+        );
         for (what, per_cent) in [
             ("build_versions", 5),
             ("yanked", 20),
@@ -970,13 +1030,25 @@ mod tests {
         }
     }
 
+    /// Lookups by tree hash are tested on what General has, whatever the
+    /// scale.
+    #[test]
+    fn the_smallest_registry_has_a_tree_in_two_versions() {
+        let r = Generator::new(Scale {
+            packages: 40,
+            seed: 9,
+        })
+        .registry();
+        assert_eq!(r.figures["shared_trees"]["packages"], 1);
+    }
+
     /// The same scale gives the same registry on every machine: its tree
     /// hash is pinned, so a report names one input. Another seed gives
     /// another registry.
     #[test]
     fn the_same_scale_gives_the_same_registry() {
         let hash = |s: Scale| Generator::new(s).registry().tarball().0;
-        assert_eq!(hash(SMALL), "93ca172c67584e03aab4ffa209094be31726ff1e");
+        assert_eq!(hash(SMALL), "d5c040092f638ba4d6e8261bf6b30268dd3953cd");
         assert_ne!(hash(Scale { seed: 2, ..SMALL }), hash(SMALL));
     }
 }

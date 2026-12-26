@@ -57,6 +57,12 @@
   retry sweep queues it, after `[build] retry_after` and its doublings, and
   what depends on it is blocked until then.
 
+- **Upgrade every node before Julia clients use a proxy.** A Julia proxy
+  no longer stores a document for each version its upstream lists: it finds
+  the file when a client asks for it. A node of an earlier build answers
+  `404` for every version of a proxy that a new node synced first, and for
+  versions listed since, until it is upgraded; Pkg then fails that install.
+  Versions fetched before are not affected.
 - **The fleet floor: some features wait until older replicas are gone.**
   `openseat-registry fleet status` shows the replicas and what waits. SQLite
   and stores created by this version need no step. A Postgres store created
@@ -120,10 +126,11 @@
   minutes. One that cannot be (its source is not published, say) is named in
   the log at every pass, every 10 minutes (`build.binary_unpublished`).
 
-- **R build targets: eight names, switched by configuration.**
-  `[[build.targets]]` takes `ubuntu-24.04`, `ubuntu-22.04`, `rhel-9` and
-  `rhel-8`, each for `x86_64` and `arm64`, with `enabled` and an optional
-  `max_concurrent` per target.
+- **R build targets are switched by configuration; enable one.**
+  `[[build.targets]]` takes one of eight names: `ubuntu-24.04`,
+  `ubuntu-22.04`, `rhel-9` or `rhel-8`, each for `x86_64` or `arm64`. More
+  than one enabled target is not supported yet ("Known limitations" below).
+  Each target has `enabled` and an optional `max_concurrent`.
   An image digest used for two targets or R minors is now refused
   (`config.invalid`). Queued builds whose target, R minor or image leaves
   the configuration are cancelled instead of waiting for good. When the
@@ -217,14 +224,15 @@
 ### Known limitations
 
 - **Enable one R build target. More than one is not supported yet.**
-  Planning the builds has been measured with 20,000
-  packages on eight targets and three R minors, about 480,000 builds, and
+  Planning the builds of 20,000
+  packages on eight targets and three R minors, about 480,000 builds, was
+  measured on an earlier build of this version. It
   did not end within the test's 5 hours: 124,200 builds were planned on
   Postgres and 270,360 on SQLite, more slowly the more there were. The
   longest commit took 4.7 s on Postgres and 1.6 s on SQLite, and a
-  publication waits for it. The test ran the scheduler's sweeps more often
-  than the default settings do, so an installation may do better; how much
-  has not been measured. Serving packages does not depend on it.
+  publication waits for it. Planning has been made faster since, and the
+  test, which ran the scheduler's sweeps more often than the default
+  settings do, corrected; at that size it has not been measured again. Serving packages does not depend on it.
 - **A Starlark script can still end the server by the values it makes.** Two
   ways are known: a value nested tens of thousands deep that the script
   keeps or prints, and one very large allocation (`[0] * 2147483647`).

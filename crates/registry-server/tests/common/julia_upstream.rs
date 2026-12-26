@@ -160,6 +160,11 @@ impl FakePkgServer {
             .unwrap_or(0)
     }
 
+    /// Requests of any path.
+    pub fn requests(&self) -> usize {
+        self.inner.hits.lock().unwrap().values().sum()
+    }
+
     /// The registry tarball the server names now: (tree hash, bytes).
     pub fn current(&self) -> (String, Vec<u8>) {
         current(&self.inner)
