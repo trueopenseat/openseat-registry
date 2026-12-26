@@ -744,6 +744,16 @@ mod tests {
         let said = last_error("proxy.sync", &e);
         assert!(said.starts_with("proxy.upstream_unreachable: julia.bad_registry: a  [31mxxx"));
         assert_eq!(said.chars().count(), MAX_REASON);
+        let late = Error::new(RegistryCode::ProxyUpstreamUnreachable, "no")
+            .with_detail(serde_json::json!({ "reason": "it took too long" }));
+        assert_eq!(
+            last_error("proxy.sync", &late),
+            "proxy.upstream_unreachable: it took too long"
+        );
+        assert_eq!(
+            last_error("proxy.fetch", &late),
+            "proxy.upstream_unreachable"
+        );
         let plain = Error::new(RegistryCode::ProxyUpstreamUnreachable, "no");
         assert_eq!(
             last_error("proxy.sync", &plain),

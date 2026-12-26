@@ -45,6 +45,13 @@ struct State {
 /// The turn, until it is dropped.
 pub(crate) struct Turn(IndexTurns);
 
+impl Turn {
+    /// Gives it up for a sync of `repo` that asks at once: it is first.
+    pub(crate) fn hand_on(self, repo: RepoId) {
+        self.0.state().waiting.insert(0, (repo, Instant::now()));
+    }
+}
+
 impl Drop for Turn {
     fn drop(&mut self) {
         {
@@ -154,6 +161,19 @@ mod tests {
         drop(second);
         assert!(turns.try_take(a).is_none());
         assert!(turns.try_take(gone).is_some());
+    }
+
+    /// One that took the turn only to have it for another sync of the same
+    /// repository loses no place by that.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_handed_on_keeps_the_place() {
+        let turns = IndexTurns::default();
+        let (a, b) = (RepoId::new(), RepoId::new());
+        let turn = turns.try_take(a).unwrap();
+        assert!(turns.try_take(b).is_none());
+        turn.hand_on(a);
+        assert!(turns.try_take(b).is_none());
+        assert!(turns.try_take(a).is_some());
     }
 
     /// Jobs that ask every ten seconds, now and then late, and callers that

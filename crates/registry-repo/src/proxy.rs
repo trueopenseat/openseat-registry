@@ -124,11 +124,18 @@ const MIN_REFRESH_GAP: Duration = Duration::from_secs(2);
 /// it, by URL.
 type Indexes = std::collections::BTreeMap<String, Vec<(String, Box<dyn IndexPackage>)>>;
 
+/// [`Indexes`] that work off the async runtime can hold on to when its sync
+/// is stopped: the turn goes when the last of them does.
+struct HeldIndexes {
+    packages: Indexes,
+    _turn: Option<Arc<crate::index_turn::Turn>>,
+}
+
 /// What the indexes list of `names`, from each document that lists it, the
 /// URLs resolved against it: a filename once, the first document's. Off the
 /// async runtime: a package of many versions takes seconds to make.
 async fn listed_files(
-    index: &Arc<Indexes>,
+    index: &Arc<HeldIndexes>,
     names: Vec<String>,
 ) -> Result<std::collections::BTreeMap<String, Vec<UpstreamEntry>>> {
     let index = index.clone();
@@ -136,7 +143,7 @@ async fn listed_files(
         let of = |name: &String| {
             let mut seen = std::collections::HashSet::new();
             let mut out = Vec::new();
-            for (url, package) in index.get(name).into_iter().flatten() {
+            for (url, package) in index.packages.get(name).into_iter().flatten() {
                 for mut e in package.entries() {
                     if seen.insert(e.filename.clone()) {
                         e.url = resolve(url, &e.url);
@@ -163,7 +170,7 @@ async fn listed_files(
 }
 
 /// [`listed_files`] of one package.
-async fn listed_files_of(index: &Arc<Indexes>, name: &str) -> Result<Vec<UpstreamEntry>> {
+async fn listed_files_of(index: &Arc<HeldIndexes>, name: &str) -> Result<Vec<UpstreamEntry>> {
     let mut files = listed_files(index, vec![name.to_owned()]).await?;
     Ok(files.remove(name).unwrap_or_default())
 }
@@ -997,15 +1004,16 @@ impl<S: Store + Send + Sync> Repos<S> {
         let most = self.max_turn;
         tokio::time::timeout(most, sync).await.map_err(|_| {
             tracing::error!(repo = %repo.id, seconds = most.as_secs(), "a sync took too long and was stopped");
-            Error::new(
-                RegistryCode::ProxyUpstreamUnreachable,
-                format!("the sync took more than {} s and was stopped", most.as_secs()),
-            )
+            let why = format!("the sync took more than {} s and was stopped", most.as_secs());
+            Error::new(RegistryCode::ProxyUpstreamUnreachable, why.clone())
+                .with_detail(json!({ "reason": why }))
         })?
     }
 
     /// The sync itself; `first`: none has ended yet. `turn`: held as long
-    /// as anything read of the index is in memory.
+    /// as anything read of the index is in memory, and until the first
+    /// render of the root is done. (Of a sync that is stopped, a document
+    /// on its way to the blob store can outlive the turn by its write.)
     async fn sync_index_as(
         &self,
         repo: &Repository,
@@ -1202,7 +1210,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         for (name, stored) in self.store.upstream_weights(repo.id).await? {
             *weights.entry(name).or_default() += stored;
         }
-        let index = Arc::new(index);
+        let index = Arc::new(HeldIndexes {
+            packages: index,
+            _turn: turn.clone(),
+        });
         phases.end("load_known", &self.blobs);
         // A first sync queues no render job for a package: it renders its
         // root, and that renders every package that never was, once.
@@ -1341,7 +1352,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
         }
         // Not read again: its memory is the root render's to use.
-        let listed: std::collections::BTreeSet<String> = index.keys().cloned().collect();
+        let listed: std::collections::BTreeSet<String> = index.packages.keys().cloned().collect();
         drop(index);
         if !first {
             // Another sync may hold an index now. After a first one the
@@ -1414,8 +1425,11 @@ impl<S: Store + Send + Sync> Repos<S> {
             // `sync_index_rendered`); this worker does not.
             let alone = codec(&self.repo_type(&repo)?)?.one_index_at_a_time();
             if alone && self.index_turns.anothers(repo.id) {
-                let _ = self.index_turns.try_take(repo.id);
-                return Ok(self.sync_later(&repo));
+                match self.index_turns.try_take(repo.id) {
+                    None => return Ok(self.sync_later(&repo)),
+                    // Free since: the shared sync takes it.
+                    Some(turn) => turn.hand_on(repo.id),
+                }
             }
             let read = self.sync_shared(&repo);
             loop {
@@ -3005,6 +3019,46 @@ mod top_list_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Making a package's entries goes on when its sync is stopped, and the
+    /// turn with it.
+    #[tokio::test]
+    async fn entries_being_made_keep_the_turn() {
+        #[derive(Debug)]
+        struct Slow(
+            std::sync::mpsc::SyncSender<()>,
+            Mutex<std::sync::mpsc::Receiver<()>>,
+        );
+        impl IndexPackage for Slow {
+            fn weight(&self) -> u64 {
+                0
+            }
+            fn entries(&self) -> Vec<UpstreamEntry> {
+                let _ = self.0.send(());
+                let _ = self.1.lock().unwrap().recv();
+                Vec::new()
+            }
+        }
+        let (began, begins) = std::sync::mpsc::sync_channel(1);
+        let (end, ends) = std::sync::mpsc::sync_channel(1);
+        let slow: Box<dyn IndexPackage> = Box::new(Slow(began, Mutex::new(ends)));
+        let (turns, repo) = (crate::index_turn::IndexTurns::default(), RepoId::new());
+        let index = Arc::new(HeldIndexes {
+            packages: Indexes::from([("p".to_owned(), vec![(String::new(), slow)])]),
+            _turn: turns.try_take(repo).map(Arc::new),
+        });
+        let sync = tokio::spawn(async move { listed_files(&index, vec!["p".to_owned()]).await });
+        tokio::task::spawn_blocking(move || begins.recv().unwrap())
+            .await
+            .unwrap();
+        sync.abort();
+        assert!(sync.await.is_err());
+        assert!(turns.anothers(RepoId::new()), "it is still at it");
+        end.send(()).unwrap();
+        while turns.anothers(RepoId::new()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 
     #[test]
     fn a_group_is_bounded_by_packages_and_by_weight() {

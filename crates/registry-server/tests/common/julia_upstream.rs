@@ -58,6 +58,8 @@ struct Inner {
 pub enum Pace {
     #[default]
     Whole,
+    /// With its length named first.
+    Sized,
     /// After this many ms.
     Late(u64),
     /// Sixteen bytes every 100 ms.
@@ -323,17 +325,20 @@ async fn registry(
         return StatusCode::NOT_FOUND.into_response();
     };
     let pace = *inner.pace.lock().unwrap();
+    if let Pace::Sized = pace {
+        return body.into_response();
+    }
     let ms = std::time::Duration::from_millis;
     let half = body.len() / 2;
     let sent = futures_util::stream::unfold(flying, move |flying| {
         let next = match pace {
-            Pace::Whole | Pace::Late(_) => body.split_to(body.len()),
+            Pace::Whole | Pace::Sized | Pace::Late(_) => body.split_to(body.len()),
             Pace::Trickle => body.split_to(body.len().min(16)),
             Pace::Stall => body.split_to(body.len().saturating_sub(half)),
         };
         async move {
             match pace {
-                Pace::Whole => {}
+                Pace::Whole | Pace::Sized => {}
                 Pace::Late(n) => tokio::time::sleep(ms(n)).await,
                 Pace::Trickle => tokio::time::sleep(ms(100)).await,
                 Pace::Stall if next.is_empty() => std::future::pending().await,

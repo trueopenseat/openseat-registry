@@ -143,6 +143,11 @@ async fn nothing_is_downloaded_before_the_turn() {
         let mut waiting: Vec<(General, registry_store::Repository)> = Vec::new();
         for i in 0..3 {
             let g = general().await;
+            // One server names the registry's length first; the others here
+            // send it in chunks.
+            if i == 0 {
+                g.up.pace(Pace::Sized);
+            }
             let repo = proxy(&reg, &format!("p{i}"), &g.up.url).await;
             if i > 0 {
                 read(&reg, &repo);
@@ -160,6 +165,9 @@ async fn nothing_is_downloaded_before_the_turn() {
             all_sync(b, &reg, &[repo], None, Duration::from_secs(60)).await;
             assert_eq!(g.up.hits("/registries"), 1, "{b:?}: {}", repo.name);
             assert_eq!(g.up.requests(), 2, "{b:?}: {}", repo.name);
+            let url = format!("{}/registry/{GENERAL_UUID}/{}", g.up.url, g.up.current().0);
+            let sent = reqwest::get(url).await.unwrap();
+            assert_eq!(sent.content_length().is_some(), repo.name == "p0");
         }
         reg.stop().await;
         for (g, _) in waiting {
@@ -313,6 +321,8 @@ async fn a_sync_that_takes_too_long_is_stopped() {
         let sync = tokio::time::timeout(Duration::from_secs(45), short.sync_index(&repo));
         let e = sync.await.expect("it is never stopped").unwrap_err();
         assert!(e.message.contains("was stopped"), "{b:?}: {e}");
+        let said = e.detail.unwrap_or_default()["reason"].to_string();
+        assert!(said.contains("was stopped"), "{b:?}: {said}");
         let next = RepoId::new();
         let started = Instant::now();
         while repos.hold_index_turn(next).is_none() {

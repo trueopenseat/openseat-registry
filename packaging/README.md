@@ -355,7 +355,9 @@ its upstream for nothing before its turn. `[proxy] index_timeout` (default
 `"60s"`, from 1 s to 30 min) is how long a registry may take to arrive, so
 that a slow upstream does not keep the others waiting. A link slower than
 about 200 KiB/s needs more for General, whose registry is 12 MB. A registry
-that takes longer fails the sync, whose error names the setting. Let a
+that takes longer fails the sync, whose error names the setting. Each
+upstream that is slow, or means harm, can delay the other proxies' syncs by
+up to `index_timeout` every time its own comes round. Let a
 proxy sync before you create a proxy of it in the same installation: the
 first sync of the outer one holds up the inner one's, and all others, for
 the 30 s that a first read is held.
