@@ -56,7 +56,7 @@ enum Observation {
 }
 
 /// Packages named in one statement, at most.
-const NAMED: usize = 500;
+pub(super) const NAMED: usize = 500;
 
 /// The files of `packages` as [`NEW_FILE_COLS`]; the last of two with one
 /// key, as when each is written in turn.
@@ -98,7 +98,7 @@ fn new_file_rows(repo: RepoId, packages: &[&NewUpstream], now: Millis) -> Vec<Ve
 }
 
 /// `$2, $3, …`: a parameter per name, after the repository's.
-fn named(n: usize) -> String {
+pub(super) fn named(n: usize) -> String {
     let names: Vec<String> = (0..n).map(|i| format!("${}", i + 2)).collect();
     names.join(", ")
 }

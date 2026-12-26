@@ -11,17 +11,24 @@ use futures_util::StreamExt as _;
 use registry_blob::ByteStream;
 use registry_types::Digest;
 use sha2::{Digest as _, Sha256};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read as _, Result, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-/// A file without a name in `dir`, which is made when it is not there.
+/// A file without a name in `dir`, which is made when it is not there, but
+/// not what it is in: a data directory that vanished (a lost mount) is not
+/// to come back empty and with other permissions.
 pub fn scratch_file(dir: &Path) -> Result<File> {
     match tempfile::tempfile_in(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(dir)?;
+            match std::fs::create_dir(dir) {
+                // Another made it meanwhile.
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+                _ => {}
+            }
             tempfile::tempfile_in(dir)
         }
         made => made,
@@ -45,6 +52,15 @@ pub(crate) struct Texts {
 }
 
 impl Texts {
+    fn new(dir: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            dir: dir.into(),
+            file: Mutex::default(),
+            end: AtomicU64::default(),
+            failed: OnceLock::new(),
+        })
+    }
+
     pub(crate) fn add(&self, text: &[u8]) -> Result<Place> {
         let at = self.reserve(text.len());
         self.write(at, text)?;
@@ -142,6 +158,32 @@ pub(crate) fn within(whole: Place, offset: usize, len: usize) -> Option<Place> {
     (end <= whole.1).then_some((whole.0 + offset as u64, len))
 }
 
+/// Parts by their digests: what a root's assembly need not read back. A
+/// cache and no more: which parts there are, the store says.
+#[derive(Debug)]
+pub(crate) struct Kept {
+    pub(crate) texts: Arc<Texts>,
+    pub(crate) at: HashMap<Digest, Place>,
+}
+
+impl Kept {
+    /// None yet; their file will be in `dir`.
+    pub(crate) fn new(dir: &Path) -> Self {
+        Self {
+            texts: Texts::new(dir),
+            at: HashMap::new(),
+        }
+    }
+
+    pub(crate) async fn get(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
+        let Some(at) = self.at.get(digest).copied() else {
+            return Ok(None);
+        };
+        let texts = self.texts.clone();
+        aside(move || texts.read(at)).await.map(Some)
+    }
+}
+
 /// The parts of a repository's packages, in package order, each read when
 /// it is asked for: what a type derives its root from
 /// ([`crate::types::RepoType::derive_root`]).
@@ -152,15 +194,17 @@ pub struct PartTexts {
 }
 
 impl PartTexts {
+    pub(crate) fn within(texts: Arc<Texts>) -> Self {
+        Self {
+            texts,
+            parts: Vec::new(),
+        }
+    }
+
     /// None yet; their file will be in `dir`.
     pub fn new(dir: &Path) -> Self {
         Self {
-            texts: Arc::new(Texts {
-                dir: dir.into(),
-                file: Mutex::default(),
-                end: AtomicU64::default(),
-                failed: OnceLock::new(),
-            }),
+            texts: Texts::new(dir),
             parts: Vec::new(),
         }
     }
@@ -318,6 +362,17 @@ mod tests {
         assert!(sent.len() > 1, "not at once");
         assert!(sent.concat() == body);
         assert_eq!(dir.path().read_dir().unwrap().count(), 0, "without a name");
+    }
+
+    #[test]
+    fn a_vanished_data_directory_is_not_made_again() {
+        let data = tempfile::tempdir().unwrap();
+        scratch_file(&data.path().join("tmp")).unwrap();
+        scratch_file(&data.path().join("tmp")).unwrap();
+        let gone = data.path().join("gone");
+        let e = scratch_file(&gone.join("tmp")).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        assert!(!gone.exists());
     }
 
     /// A directory that cannot be written is named, also by who asks later.

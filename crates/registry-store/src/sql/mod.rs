@@ -1036,7 +1036,8 @@ mod tests {
             ("build.rs", 15),
             ("imports.rs", 1),
             ("jobs.rs", 1),
-            ("lifecycle.rs", 14),
+            ("lifecycle.rs", 15),
+            ("meta.rs", 1),
             ("policies.rs", 1),
             ("views.rs", 2),
         ];
