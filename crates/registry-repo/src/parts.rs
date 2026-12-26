@@ -8,9 +8,12 @@
 //!
 //! Only packages with nothing but their upstream's word are made here. One
 //! that has a membership or a decision ([`Repos::touched`]) is rendered by
-//! itself, which reads both. A decision made later queues a render that
-//! begins later, and a document of a later render stays, whichever is
-//! stored first.
+//! itself, which reads both. A change to a package, made while its group
+//! is, queues a render that begins later. Where that one is done first, it
+//! wins if it stored a document, and leaves no trace if it found none to
+//! remove. So the store takes a group's documents only of packages that
+//! nothing changed since ([`registry_store::IndexDocRepo::put_package_docs`]); the others
+//! have none then, and are rendered with those that never were.
 
 use crate::texts::{Kept, Place, Texts};
 use crate::types::{Doc, MemberFileView, RenderCtx, RepoType, TypeError};
@@ -19,7 +22,9 @@ use crate::{
 };
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use registry_blob::digest_of;
-use registry_store::{Render, Repository, Store, StoreError, UpstreamFile};
+use registry_store::{
+    PackageState, PackageStates, Render, Repository, Store, StoreError, UpstreamFile,
+};
 use registry_types::{Digest, Error, RegistryCode, RepoKind, Result};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -39,6 +44,8 @@ pub(crate) struct Made {
     pub(crate) kept: Kept,
     pub(crate) rendered: usize,
     pub(crate) failed: BTreeMap<String, Error>,
+    /// Those that something changed meanwhile: nothing is stored of them.
+    pub(crate) changed: Vec<String>,
 }
 
 impl Made {
@@ -47,6 +54,7 @@ impl Made {
             kept,
             rendered: 0,
             failed: BTreeMap::new(),
+            changed: Vec::new(),
         }
     }
 }
@@ -57,6 +65,7 @@ struct GroupMade {
     parts: Vec<(Digest, Place)>,
     rendered: usize,
     failed: BTreeMap<String, Error>,
+    changed: Vec<String>,
 }
 
 /// Groups being made, all in one place among the renders. Dropped, it
@@ -169,6 +178,7 @@ impl<S: Store + Send + Sync> Making<S> {
                 self.made.kept.at.extend(made.parts);
                 self.made.rendered += made.rendered;
                 self.made.failed.extend(made.failed);
+                self.made.changed.extend(made.changed);
             }
             Err(e) => {
                 self.failed.get_or_insert(e);
@@ -200,11 +210,22 @@ impl<S: Store + Send + Sync> Repos<S> {
     ) -> Result<GroupMade> {
         let shared = of.clone();
         // Off the runtime's threads: rendering is work for the processor.
-        let (docs, made) = tokio::task::spawn_blocking(move || {
+        let (docs, seen, mut made) = tokio::task::spawn_blocking(move || {
             let (repo, t, ctx) = &*shared;
             let mut made = GroupMade::default();
             let mut docs = Vec::new();
+            // As the entries say: no decision, and these files.
+            let mut seen = PackageStates {
+                settings: repo.revision,
+                ..Default::default()
+            };
             for (pkg, rows) in packages {
+                let state = PackageState {
+                    files: i64::try_from(rows.len()).unwrap_or(i64::MAX),
+                    refreshed_at: rows.iter().map(|r| r.refreshed_at).max(),
+                    ..Default::default()
+                };
+                seen.packages.insert(pkg.clone(), state);
                 let files = listed_upstream(
                     t.as_ref(),
                     repo,
@@ -223,7 +244,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                             let at = texts.add(&d.bytes).map_err(on_disk)?;
                             made.parts.push((digest_of(&d.bytes), at));
                         }
-                        docs.extend(of_it);
+                        docs.extend(of_it.into_iter().map(|d| (pkg.clone(), d)));
                     }
                     Err(e) if of_the_type(&e) => {
                         made.failed.insert(pkg, e);
@@ -231,17 +252,26 @@ impl<S: Store + Send + Sync> Repos<S> {
                     Err(e) => return Err(e),
                 }
             }
-            Ok((docs, made))
+            Ok((docs, seen, made))
         })
         .await
         .map_err(|e| StoreError::Unavailable(e.to_string()))??;
         let (repo, t, _) = &*of;
         let rows: Vec<_> = futures_util::stream::iter(docs)
-            .map(|d| self.put_doc_blob(repo, t, d, render))
+            .map(async |(pkg, d)| {
+                Ok::<_, Error>((pkg, self.put_doc_blob(repo, t, d, render).await?))
+            })
             .buffer_unordered(PUTS)
             .try_collect()
             .await?;
-        self.store.put_index_docs(&rows).await?;
+        let mut of: BTreeMap<String, Vec<_>> = BTreeMap::new();
+        for (pkg, row) in rows {
+            of.entry(pkg).or_default().push(row);
+        }
+        let docs = of.into_iter().collect();
+        let changed = self.store.put_package_docs(&[repo.id], seen, docs).await?;
+        made.rendered -= changed.len();
+        made.changed = changed.into_iter().collect();
         Ok(made)
     }
 }

@@ -751,7 +751,7 @@ async fn package_docs(reg: &Reg, repo: &Repository) -> BTreeMap<(String, String)
 /// A part made from a sync's own entries is, byte for byte, what a render
 /// makes of the stored rows: in groups, as after a sync that was cut off,
 /// and alone, as for a job. For what a registry of General's shape says,
-/// the Julia fixtures, CRAN and Bioconductor.
+/// the Julia fixtures and CRAN.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_part_made_from_entries_is_that_of_the_stored_rows() {
     use registry_eco_julia::fixture::general::{Generator, Scale};
@@ -986,6 +986,157 @@ async fn a_first_root_leaves_out_what_a_decision_refuses() {
         reg.stop().await;
         g.up.stop();
     }
+}
+
+/// A version quarantined while its package's group is about to be stored,
+/// whose own render has run by then and found nothing to remove: the group
+/// does not store it (the review of pull request #66). Postgres alone: on
+/// SQLite nothing is written between the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_stores_nothing_of_what_was_held_meanwhile() {
+    let _turn = turn().await;
+    let b = Backend::Postgres;
+    if !backends().contains(&b) {
+        return;
+    }
+    let up = CranUpstream::start().await;
+    publish(&up, 3);
+    let (reg, _) = serving(b).await;
+    let repo = proxy(&reg, "cran", "cran", &up.url).await;
+    reg.state().repos.sync_index(&repo).await.unwrap();
+    let store = reg.state().store.clone();
+    let part = store
+        .package_parts(repo.id, "p0000")
+        .await
+        .unwrap()
+        .remove(0);
+    let forget = format!("DELETE FROM index_docs WHERE repo_id = '{}'", repo.id);
+    run_sql(&reg, forget).await;
+    // A row in the way of the group's.
+    let mut held = store.writer_pool().begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO index_docs (id, repo_id, doc_key, variant, digest, media_type,
+            rendered_seq, updated_at)
+         VALUES ('{}', '{}', '{}', 'part:p0000', '{}', 'x', 0, 0)",
+        registry_types::id::RowId::new(),
+        repo.id,
+        part.doc_key,
+        part.digest
+    )))
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let root = {
+        let (state, repo) = (reg.state(), repo.clone());
+        tokio::spawn(async move { state.repos.render_root(&repo).await })
+    };
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let waits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+             WHERE NOT l.granted AND a.query LIKE 'INSERT INTO index_docs%'
+                AND l.locktype = 'transactionid'
+                AND a.query NOT LIKE '%pg_locks%'",
+        )
+        .fetch_one(store.writer_pool())
+        .await
+        .unwrap();
+        if waits > 0 {
+            break;
+        }
+        assert!(Instant::now() < end, "the group waits for the row");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // `p0001` is held, and its render finds nothing.
+    let file = store
+        .upstream_files(repo.id, "p0001")
+        .await
+        .unwrap()
+        .remove(0);
+    let now = registry_types::time::now_ms();
+    let artifact = registry_store::Artifact {
+        id: registry_types::id::ArtifactId::new(),
+        created_at: now,
+        digest: registry_blob::digest_of(b"p0001"),
+        repo_type: repo.repo_type.clone(),
+        package: file.package.clone(),
+        version: file.version.clone(),
+        filename: file.filename.clone(),
+        media_type: "application/vnd.openseat.cran.source".to_owned(),
+        size: 5,
+        purl: "pkg:cran/p0001@1.0".to_owned(),
+        facts: json!({}),
+        script_digest: None,
+    };
+    let write = registry_store::StageWrite {
+        blob: registry_store::Blob {
+            digest: artifact.digest,
+            size: 5,
+            created_at: now,
+        },
+        decision: registry_store::Decision {
+            id: registry_types::id::DecisionId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            repo_id: repo.id,
+            artifact_id: artifact.id,
+            policy_revision: "builtin:required-clean@1".to_owned(),
+            current: true,
+            state: registry_types::DecisionState::Quarantined,
+            reason: None,
+            flagged: false,
+            package: file.package,
+            version: file.version,
+            filename: file.filename,
+            not_before: None,
+            publish_basis: None,
+            published_required: None,
+            derived_from: None,
+            superseded_by: None,
+        },
+        artifact,
+        hold: None,
+    };
+    let mut ob = registry_store::Outbox::new();
+    ob.job(registry_store::kinds::render_job(repo.id, Some("p0001")));
+    registry_store::LifecycleRepo::stage(&store, &write, ob, now)
+        .await
+        .unwrap();
+    let jobs = store.list_jobs(None, Some("index.render"), None, 500);
+    let jobs = jobs.await.unwrap();
+    let own = jobs.iter().find(|j| j.payload["package"] == "p0001");
+    reg.state().repos.render(own.unwrap()).await.unwrap();
+    assert!(!root.is_finished(), "the group still waits");
+    // `p0002` is observed again: this root makes it from its rows of now.
+    let again = store
+        .upstream_files(repo.id, "p0002")
+        .await
+        .unwrap()
+        .remove(0);
+    let again = registry_store::ObservedFile {
+        version: again.version,
+        filename: again.filename,
+        url: again.url,
+        upstream_sha256: again.upstream_sha256,
+        meta: again.meta,
+        announced: again.announced,
+    };
+    let none = registry_store::Outbox::new();
+    store
+        .observe_upstream_listed(repo.id, "p0002", &[again], none, now + 1)
+        .await
+        .unwrap();
+    held.rollback().await.unwrap();
+    root.await.unwrap().unwrap();
+    let parts = with_part(&reg, &repo).await;
+    assert!(parts.contains("p0000") && parts.contains("p0002"));
+    assert!(!parts.contains("p0001"), "{parts:?}");
+    let r = reg.get(&format!("/default/cran/{INDEX}")).await;
+    let body = String::from_utf8(r.body).unwrap();
+    assert_eq!(body.matches("Package: p").count(), 2, "{body}");
+    reg.stop().await;
+    up.stop();
 }
 
 /// A virtual whose root is made of its members' stores nothing of a

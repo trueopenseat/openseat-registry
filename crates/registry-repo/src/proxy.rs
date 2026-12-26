@@ -154,7 +154,11 @@ async fn listed_files(
 }
 
 /// A new package's rows as they are read back once they are written.
-fn as_stored(repo: RepoId, new: registry_store::NewUpstream) -> crate::parts::Listed {
+fn as_stored(
+    repo: RepoId,
+    new: registry_store::NewUpstream,
+    now: registry_types::Millis,
+) -> crate::parts::Listed {
     let rows = new.files.into_iter().map(|f| registry_store::UpstreamFile {
         id: RowId::new(),
         repo_id: repo,
@@ -163,8 +167,8 @@ fn as_stored(repo: RepoId, new: registry_store::NewUpstream) -> crate::parts::Li
         filename: f.filename,
         url: f.url,
         upstream_sha256: f.upstream_sha256,
-        observed_at: 0,
-        refreshed_at: 0,
+        observed_at: now,
+        refreshed_at: now,
         meta: f.meta,
         announced: f.announced,
     });
@@ -1306,9 +1310,10 @@ impl<S: Store + Send + Sync> Repos<S> {
                     new_files = 0;
                     still().await?;
                     let batch = std::mem::take(&mut new);
+                    let now = self.clock.now();
                     let there = self
                         .store
-                        .observe_new_upstream(repo.id, &batch, self.clock.now())
+                        .observe_new_upstream(repo.id, &batch, now)
                         .await?;
                     // Of those this wrote: what is stored of any other is
                     // not what the batch says.
@@ -1320,7 +1325,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                             .filter(|p| {
                                 !there.contains(p.package.as_str()) && !touched.contains(&p.package)
                             })
-                            .map(|p| as_stored(repo.id, p))
+                            .map(|p| as_stored(repo.id, p, now))
                             .collect();
                         making.make(made, weight).await?;
                     }
@@ -1372,23 +1377,13 @@ impl<S: Store + Send + Sync> Repos<S> {
             drop(turn.take());
         }
         phases.end("observe", &self.blobs);
-        // A package that failed has none: the root's render tries it again,
-        // and leaves it out as any other.
+        // A package that failed has none, nor has one that something changed
+        // meanwhile: the root's render makes it, or leaves it out as any
+        // other that fails.
         let mut kept = crate::texts::Kept::new(&self.scratch);
-        if let Some((making, touched, fill)) = making {
+        if let Some((making, _, fill)) = making {
             kept = making.end().await?.kept;
             fill.end().await;
-            // What was decided or fetched meanwhile queued a render. One
-            // that ran before the package's part was stored had none to
-            // remove, so these are rendered once more, for this root.
-            for name in self.touched(repo).await?.difference(&touched) {
-                still().await?;
-                match self.render_docs(repo, Some(name)).await {
-                    Err(e) if !crate::of_the_type(&e) => return Err(e),
-                    // Its own job says so.
-                    _ => {}
-                }
-            }
             phases.end("parts", &self.blobs);
         }
         // The first sync renders the root before it counts as done (story

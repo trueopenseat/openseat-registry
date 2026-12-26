@@ -2277,6 +2277,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     async fn fill(&self, repo: RepoId, names: &[String], kept: texts::Kept) -> Result<texts::Kept> {
+        let since = self.states_of(repo, &[]).await?;
         let (render, repo, ctx) = self.begin_render(repo).await?;
         let t = self.repo_type(&repo)?;
         let missing = self.never_rendered(&repo, &t, names).await?;
@@ -2328,7 +2329,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 making.make(rows.into_iter().collect(), weight).await?;
             }
             made = making.end().await?;
-            alone
+            alone.into_iter().chain(made.changed.drain(..)).collect()
         } else {
             missing
         };
@@ -2343,11 +2344,10 @@ impl<S: Store + Send + Sync> Repos<S> {
             while let Some(r) = running.try_join_next() {
                 ended(r)?;
             }
-            let (this, shared) = (self.clone(), shared.clone());
+            let (this, shared, since) = (self.clone(), shared.clone(), since.clone());
             running.spawn(async move {
                 let _permit = permit;
-                let (repo, t, ctx) = &*shared;
-                let done = this.render_package_docs(repo, t, ctx, &pkg, render).await;
+                let done = this.render_alone(&shared, &since, &pkg, render).await;
                 (pkg, done)
             });
         }
@@ -2376,6 +2376,81 @@ impl<S: Store + Send + Sync> Repos<S> {
         self.store.write_outbox(ob, self.clock.now()).await?;
         (self.notify_jobs)();
         Ok(made.kept)
+    }
+
+    /// The states of `packages` in `repo` and, of a virtual, its members;
+    /// and which repositories these are.
+    async fn states_of(
+        &self,
+        repo: RepoId,
+        packages: &[String],
+    ) -> Result<(Vec<RepoId>, registry_store::PackageStates)> {
+        let of = self.store.repository(repo).await?;
+        let of = of.ok_or(StoreError::NotFound)?;
+        let mut repos = vec![repo];
+        if of.kind == RepoKind::Virtual {
+            repos.extend(self.members(&of).await?.into_iter().map(|m| m.repo.id));
+        }
+        let states = self.store.package_states(&repos, packages).await?;
+        Ok((repos, states))
+    }
+
+    /// Renders one of the packages that have no documents. Its own job can
+    /// render it meanwhile, after a change to it, and leave no trace where
+    /// nothing of it is listed any more: so this one's documents are taken
+    /// only while nothing changed, and made again otherwise. `since` is from
+    /// before the repository in `shared` was read.
+    async fn render_alone(
+        &self,
+        shared: &(Repository, Arc<dyn RepoType>, RenderCtx),
+        since: &(Vec<RepoId>, registry_store::PackageStates),
+        pkg: &str,
+        render: Render,
+    ) -> Result<()> {
+        let (repo, t, ctx) = shared;
+        let name = [pkg.to_owned()];
+        let mut seen = self.store.package_states(&since.0, &name).await?;
+        seen.settings = since.1.settings;
+        let docs = self.package_docs(repo, t, ctx, pkg, render).await?;
+        let mut done = self
+            .store_unchanged(repo, t, (&since.0, seen), pkg, docs, render)
+            .await?;
+        // Each time with a place and a look at the repository of its own. A
+        // package that never stands still has its job.
+        for _ in 0..4 {
+            if done {
+                break;
+            }
+            let (repos, seen) = self.states_of(repo.id, &name).await?;
+            let (render, repo, ctx) = self.begin_render(repo.id).await?;
+            let docs = self.package_docs(&repo, t, &ctx, pkg, render).await?;
+            done = self
+                .store_unchanged(&repo, t, (&repos, seen), pkg, docs, render)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Stores `docs` of `pkg` unless its state is not `seen` any more;
+    /// whether it was not.
+    async fn store_unchanged(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        (repos, seen): (&[RepoId], registry_store::PackageStates),
+        pkg: &str,
+        docs: Vec<types::Doc>,
+        render: Render,
+    ) -> Result<bool> {
+        let mut rows = Vec::with_capacity(docs.len());
+        for doc in docs {
+            rows.push(self.put_doc_blob(repo, t, doc, render).await?);
+        }
+        let changed = self
+            .store
+            .put_package_docs(repos, seen, vec![(pkg.to_owned(), rows)])
+            .await?;
+        Ok(changed.is_empty())
     }
 
     /// Keeps which packages of `repo` fail to render for its admins
@@ -2600,6 +2675,19 @@ impl<S: Store + Send + Sync> Repos<S> {
         pkg: &str,
         render: Render,
     ) -> Result<()> {
+        let docs = self.package_docs(repo, t, ctx, pkg, render).await?;
+        self.store_docs(repo, t, docs, render).await
+    }
+
+    /// The documents of one package, those that it has no more removed.
+    async fn package_docs(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        ctx: &RenderCtx,
+        pkg: &str,
+        render: Render,
+    ) -> Result<Vec<types::Doc>> {
         // What a build before this stored of a package goes with its render.
         let files = if from_members_roots(repo, t.as_ref()) {
             Vec::new()
@@ -2647,7 +2735,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .delete_index_doc(repo.id, &key, &alias_variant, render)
                     .await?;
             }
-            return Ok(());
+            return Ok(Vec::new());
         }
         let (call_ctx, call_pkg) = (ctx.clone(), pkg.to_owned());
         let run = move |t: &dyn RepoType| parts::render_caught(t, &call_ctx, &call_pkg, &files);
@@ -2690,7 +2778,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             self.view_renders
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.store_docs(repo, t, docs, render).await
+        Ok(docs)
     }
 
     async fn store_docs(

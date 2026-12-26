@@ -16,7 +16,7 @@ use crate::model::*;
 use registry_types::id::{ArtifactId, DecisionId, JobId, OrgId, RepoId, RowId, VerdictId};
 use registry_types::{DecisionState, Digest, Error, JobState, Millis, RegistryCode};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 
@@ -1115,6 +1115,30 @@ pub trait IndexDocRepo: Send + Sync {
         &self,
         docs: &[(IndexDoc, Blob)],
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// What decides a package's files now, of each of `packages` in `repos`
+    /// together. Read before the files that a render is made from.
+    fn package_states(
+        &self,
+        repos: &[RepoId],
+        packages: &[String],
+    ) -> impl Future<Output = StoreResult<PackageStates>> + Send;
+    /// As [`Self::put_index_docs`], of renders made while no other knew of
+    /// them: only the documents of packages whose state in `repos` is still
+    /// `seen`. Returns the others.
+    ///
+    /// Every change to what a package lists queues its render, and that one
+    /// removes what is stored; but it leaves no trace where there is
+    /// nothing. So what a render from before the change stores after it
+    /// would stay. Here the two cannot pass each other: from the look at the
+    /// state to the commit no render begins ([`Self::begin_render`] waits).
+    /// One that began before began after its change was committed, which
+    /// this then sees; one that begins later finds these documents.
+    fn put_package_docs(
+        &self,
+        repos: &[RepoId],
+        seen: PackageStates,
+        docs: Vec<(String, Vec<(IndexDoc, Blob)>)>,
+    ) -> impl Future<Output = StoreResult<BTreeSet<String>>> + Send;
     /// Removes the doc, unless it is of a render that began later than
     /// `render` (a newer render wins over an older delete).
     fn delete_index_doc(
