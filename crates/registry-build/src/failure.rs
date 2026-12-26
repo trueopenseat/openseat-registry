@@ -102,7 +102,8 @@ pub struct Failure {
     /// Scheduled retries so far (infrastructure).
     pub retries: i64,
     /// A newer version of the package has a build on the same target and R
-    /// minor (story 6.3 review): listed, not counted in the shares.
+    /// minor (story 6.3 review), or another key of this version replaces the
+    /// failed one ([`superseded`]): listed, not counted in the shares.
     pub superseded: bool,
     pub triage: Option<BuildTriage>,
 }
@@ -233,11 +234,36 @@ fn built_for(s: &BuildSubject) -> BuiltFor<'_> {
     )
 }
 
-/// The cache keys of the subjects a newer version of the same package
-/// supersedes on their target and R minor (by R's version order). The
-/// failure shares count each package's newest version only, as the
-/// coverage report does (story 6.3 review).
-pub fn superseded(subjects: &[BuildSubject]) -> HashSet<&str> {
+/// Whether a build's image is the one configured now for its target and R
+/// minor ([`crate::BuildConfig::on_current_image`]).
+pub type OnCurrentImage<'a> = &'a dyn Fn(&BuildSubject) -> bool;
+
+/// Whether `s` is a key that some plan wants, or that is recorded: not a
+/// build cancelled, or given up to be planned again.
+fn wanted(s: &BuildSubject) -> bool {
+    let ended = s
+        .last_error
+        .as_deref()
+        .is_some_and(|e| e.starts_with(INPUTS_UNPUBLISHED) || e.starts_with(BUILD_OUT_OF_SCOPE));
+    s.key_state.is_some() || !(s.job_state == Some(JobState::Dead) && ended)
+}
+
+/// The cache keys of the subjects that another build supersedes on their
+/// target and R minor:
+///
+/// - of a version, once a newer one (by R's order) has a build there: the
+///   failure shares count each package's newest version only, as the
+///   coverage report does (story 6.3 review);
+/// - a failed build, once another key of the same source is built or wanted
+///   in its place (story 6.7, requirement 9; another repository's package of
+///   that name and version is no replacement): one planned after it (another
+///   image, another version of a `LinkingTo` dependency, a rebuild), or any
+///   when the failed one's image is not configured any more. The binary an
+///   earlier key built does not make a later failure good.
+pub fn superseded<'a>(
+    subjects: &'a [BuildSubject],
+    current: OnCurrentImage<'_>,
+) -> HashSet<&'a str> {
     let mut newest: BTreeMap<BuiltFor<'_>, &str> = BTreeMap::new();
     for s in subjects {
         let at = built_for(s);
@@ -248,13 +274,39 @@ pub fn superseded(subjects: &[BuildSubject]) -> HashSet<&str> {
             newest.insert(at, s.version.as_str());
         }
     }
+    // Of the newest version, by source: the keys wanted there, and when each
+    // was first planned.
+    let of_source = |s: &'a BuildSubject| (built_for(s), crate::rebuilds::place_of(&s.cache_key));
+    let mut keys: BTreeMap<_, Vec<&BuildSubject>> = BTreeMap::new();
+    let failed = |s: &BuildSubject| failure_of(s).is_some();
+    let old = |s: &BuildSubject| {
+        newest
+            .get(&built_for(s))
+            .is_some_and(|v| compare_r_versions(&s.version, v).is_lt())
+    };
+    let places: HashSet<_> = subjects
+        .iter()
+        .filter(|s| failed(s))
+        .map(of_source)
+        .collect();
+    for s in subjects.iter().filter(|s| wanted(s) && !old(s)) {
+        let at = of_source(s);
+        if places.contains(&at) {
+            keys.entry(at).or_default().push(s);
+        }
+    }
     subjects
         .iter()
         .filter(|s| {
-            let at = built_for(s);
-            newest
-                .get(&at)
-                .is_some_and(|v| compare_r_versions(&s.version, v).is_lt())
+            old(s)
+                || (failed(s)
+                    && keys.get(&of_source(s)).is_some_and(|all| {
+                        let gone = !current(s);
+                        all.iter().any(|k| {
+                            k.cache_key != s.cache_key
+                                && (k.created_at > s.created_at || (gone && current(k)))
+                        })
+                    }))
         })
         .map(|s| s.cache_key.as_str())
         .collect()
@@ -262,8 +314,12 @@ pub fn superseded(subjects: &[BuildSubject]) -> HashSet<&str> {
 
 /// The failures among `subjects`, each with its triage among `triages`
 /// (the one of its instance), by cache key.
-pub fn failures(subjects: &[BuildSubject], triages: &[BuildTriage]) -> Vec<Failure> {
-    let old = superseded(subjects);
+pub fn failures(
+    subjects: &[BuildSubject],
+    triages: &[BuildTriage],
+    current: OnCurrentImage<'_>,
+) -> Vec<Failure> {
+    let old = superseded(subjects, current);
     subjects
         .iter()
         .filter_map(failure_of)
@@ -279,8 +335,8 @@ pub fn failures(subjects: &[BuildSubject], triages: &[BuildTriage]) -> Vec<Failu
 }
 
 /// A target's failure counts (R8; PRD counter-metric: untriaged builds
-/// below 3 % of attempted builds), over each package's newest version (a
-/// superseded version's build is left out: story 6.3 review).
+/// below 3 % of attempted builds), over each package's newest version; the
+/// superseded builds ([`superseded`]) are left out.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stats {
     /// Attempted builds (blocked ones never are).
@@ -291,14 +347,18 @@ pub struct Stats {
     /// Every current failure (blocked ones included) by class and triage
     /// state.
     pub by_class: BTreeMap<(Class, bool), usize>,
-    /// Failures of superseded versions, left out of every count above
+    /// Failures that are superseded, left out of every count above
     /// (story 6.3 review F428: shown so the narrowing is visible).
     pub superseded: usize,
 }
 
 impl Stats {
-    pub fn of(subjects: &[BuildSubject], failures: &[Failure]) -> Self {
-        let old = superseded(subjects);
+    pub fn of(
+        subjects: &[BuildSubject],
+        failures: &[Failure],
+        current: OnCurrentImage<'_>,
+    ) -> Self {
+        let old = superseded(subjects, current);
         let mut s = Stats {
             attempted: subjects
                 .iter()
@@ -396,6 +456,7 @@ mod tests {
             version: "1.0".into(),
             target: "ubuntu-24.04-x86_64".into(),
             r_minor: "4.5".into(),
+            created_at: 1,
             key_state: None,
             key_failure: None,
             key_updated_at: None,
@@ -448,7 +509,7 @@ mod tests {
             dead("u", "build.inputs_unpublished {}", 1),
             subject("q"),
         ];
-        let f = failures(&subjects, &[]);
+        let f = failures(&subjects, &[], &|_| true);
         let classes: Vec<(&str, &str, bool)> = f
             .iter()
             .map(|f| (f.cache_key.as_str(), f.class.as_str(), f.attempted))
@@ -467,7 +528,7 @@ mod tests {
         );
         assert_eq!(f[6].blocked_by, Some(json!({ "cache_key": "k" })));
         assert_eq!(f[0].rule.as_deref(), Some("1:x"));
-        let st = Stats::of(&subjects, &f);
+        let st = Stats::of(&subjects, &f, &|_| true);
         // sr, c, d, t, i, l and u were attempted; b (blocked) and q not.
         assert_eq!((st.attempted, st.failed, st.untriaged), (7, 6, 6));
         assert!((st.untriaged_share() - 6.0 / 7.0).abs() < 1e-9);
@@ -491,14 +552,14 @@ mod tests {
         other.version = "1.9.0".into();
         other.r_minor = "4.4".into();
         let subjects = [old, new, other];
-        let f = failures(&subjects, &[]);
+        let f = failures(&subjects, &[], &|_| true);
         let marks: Vec<(&str, bool)> = f
             .iter()
             .map(|f| (f.cache_key.as_str(), f.superseded))
             .collect();
         assert_eq!(marks, [("old", true), ("other", false)]);
         assert_eq!(f[0].to_json()["superseded"], true);
-        let st = Stats::of(&subjects, &f);
+        let st = Stats::of(&subjects, &f, &|_| true);
         // new and other attempted; other's failure (4.4: nothing newer
         // there) untriaged.
         assert_eq!((st.attempted, st.failed, st.untriaged), (2, 1, 1));
@@ -514,9 +575,124 @@ mod tests {
             let mut new = subject(&key(newer));
             (old.version, new.version) = ("1.0".into(), "1.1".into());
             new.package.clone_from(&old.package);
-            let f = failures(&[old, new], &[]);
+            let f = failures(&[old, new], &[], &|_| true);
             assert_eq!(f[0].superseded, superseded, "{newer}");
         }
+    }
+
+    /// Story 6.7, requirement 9: a failed key is superseded by the key of the
+    /// same version that takes its place, on the same target, R minor and
+    /// home: one planned later, whatever became of it, or an earlier one once
+    /// the failed one's image is gone. An earlier binary does not hide a
+    /// later failure, nor does a build that was cancelled.
+    #[test]
+    fn a_failed_key_is_superseded_by_the_one_that_replaces_it() {
+        let key = |image: &str, end: &str| format!("build:aa:4.5:u:x:{image}:-{end}");
+        let of = |mut s: BuildSubject, at: Millis| {
+            s.package = "pkg".into();
+            s.created_at = at;
+            s
+        };
+        let built = |k: &str| {
+            let mut s = subject(k);
+            s.key_state = Some(BuildState::Built);
+            s.job_state = Some(JobState::Done);
+            s.attempts = 1;
+            s
+        };
+        let bad = |k: &str| failed_key(k, "compile");
+        let (a, b, again) = (key("a", ""), key("b", ""), key("a", ":r00"));
+        let on_b = |s: &BuildSubject| s.cache_key.contains(":b:");
+        let any = |_: &BuildSubject| true;
+        let gone = format!("{BUILD_OUT_OF_SCOPE}: x");
+        type Case<'a> = (
+            &'a str,
+            BuildSubject,
+            BuildSubject,
+            OnCurrentImage<'a>,
+            bool,
+        );
+        let cases: Vec<Case<'_>> = vec![
+            (
+                "a later build",
+                of(bad(&a), 1),
+                of(built(&b), 2),
+                &any,
+                true,
+            ),
+            (
+                "a later one queued",
+                of(bad(&a), 1),
+                of(subject(&b), 2),
+                &any,
+                true,
+            ),
+            (
+                "a later rebuild failed",
+                of(bad(&a), 1),
+                of(bad(&again), 2),
+                &any,
+                true,
+            ),
+            (
+                "an earlier binary",
+                of(bad(&b), 2),
+                of(built(&a), 1),
+                &any,
+                false,
+            ),
+            (
+                "the image put back",
+                of(bad(&a), 2),
+                of(built(&b), 1),
+                &on_b,
+                true,
+            ),
+            (
+                "neither image is there",
+                of(bad(&a), 2),
+                of(built(&again), 1),
+                &on_b,
+                false,
+            ),
+            (
+                "a cancelled one",
+                of(bad(&a), 1),
+                of(dead(&b, &gone, 0), 2),
+                &any,
+                false,
+            ),
+            (
+                "a release's",
+                of(bad(&a), 1),
+                of(built(&key("b", ":bioc-3.22")), 2),
+                &any,
+                false,
+            ),
+            (
+                "another source of that name and version",
+                of(bad(&a), 1),
+                of(built(&a.replace(":aa:", ":cc:")), 2),
+                &any,
+                false,
+            ),
+        ];
+        for (name, failed, other, current, superseded) in cases {
+            let of_failed = failed.cache_key.clone();
+            let attempted = usize::from(attempted(&other));
+            let subjects = [failed, other];
+            let f = failures(&subjects, &[], current);
+            let own = f.iter().find(|f| f.cache_key == of_failed).unwrap();
+            assert_eq!(own.superseded, superseded, "{name}");
+            let st = Stats::of(&subjects, &f, current);
+            assert_eq!(st.superseded, usize::from(superseded), "{name}");
+            assert_eq!(st.attempted, attempted + usize::from(!superseded), "{name}");
+        }
+        // Another R minor is another place.
+        let mut other = of(built(&b), 2);
+        other.r_minor = "4.4".into();
+        let f = failures(&[of(bad(&a), 1), other], &[], &any);
+        assert!(!f[0].superseded);
     }
 
     /// A triage counts for the failure it was made on only: the same job
@@ -532,12 +708,12 @@ mod tests {
             principal: Principal::bootstrap_admin(),
             triaged_at: 30,
         };
-        let f = failures(std::slice::from_ref(&s), &[t(20)]);
+        let f = failures(std::slice::from_ref(&s), &[t(20)], &|_| true);
         assert!(f[0].triaged());
         assert_eq!(f[0].to_json()["state"], "triaged");
-        let f = failures(std::slice::from_ref(&s), &[t(19)]);
+        let f = failures(std::slice::from_ref(&s), &[t(19)], &|_| true);
         assert!(!f[0].triaged());
-        let st = Stats::of(std::slice::from_ref(&s), &f);
+        let st = Stats::of(std::slice::from_ref(&s), &f, &|_| true);
         assert_eq!(st.to_json()["by_class"]["infrastructure"]["untriaged"], 1);
         assert_eq!(Stats::default().untriaged_share(), 0.0, "none attempted");
         assert_eq!(check_note(" "), Err(TriageRefused::Note("required")));

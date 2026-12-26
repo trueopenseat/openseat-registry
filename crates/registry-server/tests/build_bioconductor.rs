@@ -1162,6 +1162,15 @@ async fn a_releases_binaries_are_replaced_in_that_release() {
             assert_eq!(j["payload"]["deps"][0]["version"], "1.1");
         }
         for t in [NOBLE, JAMMY] {
+            // The report knows a release's names, and the shares do not.
+            let store = &reg.state().store;
+            let mut names = store.binary_names(t).await.unwrap();
+            assert!(names.iter().all(|n| n.release && n.cache_key.is_some()));
+            names.retain(|n| n.held);
+            assert_eq!(names.len(), 1, "{names:#?}");
+            assert_eq!(names[0].binary.package, "impBio");
+            assert_eq!(names[0].binary.repository, "default/bioc-new");
+            assert!(store.published_binaries(t).await.unwrap().is_empty());
             let r = reg.get(&path("bioc-new", "3.22", t, "impBio")).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "{b:?} {t}");
         }

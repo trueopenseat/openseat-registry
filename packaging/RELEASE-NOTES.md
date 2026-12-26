@@ -274,9 +274,27 @@
   `build.rebuilds_exhausted`). The exception is a rebuild that another
   repository, of any organisation, started and that fails: it is not built
   again for yours, whose binary stays held although your version might have
-  worked. No event names your binary then; the failure is in the failures
-  report. Clearing the quarantine, a new version of the package or another
-  image digest ends it.
+  worked. No event names your binary then; the coverage report does (below).
+  What ends it: the quarantine cleared, a new version of the package or of a
+  `LinkingTo` dependency, another image digest, another of the binary's
+  dependencies quarantined (each asks for another build), or a changed list of
+  system requirements (the failed build is tried again).
+  A client that keeps an index it fetched before, or a lockfile that pins the
+  checksum of a binary, sees a checksum mismatch after a replacement: it
+  fetches the index again, or uses a dated URL, whose binaries do not change.
+
+- **The build coverage report shows rebuilds that did not take their place.**
+  `targets[].rebuilds` of `GET /api/v1/builds/coverage` counts and lists the
+  file names whose rebuild was refused (`refused`, by reason), was built with a
+  dependency version that the repository does not publish (`not_publishable`),
+  or failed while a quarantined dependency holds the binary (`failed`). A
+  package without a binary has two new reasons, `rebuild_refused` and `held`; a
+  held one read `built_with_other_dependencies` before.
+  **A failed build that another build of the same source replaced is now
+  `superseded: true`** and left out of the untriaged share and of the
+  attempted builds, as those of older versions are; nor is it given as the
+  reason of a missing package. So these can change at the upgrade with no new
+  build.
 
 - **R build cost caps** (`[build]`): `policy` (`hosted`, `on_demand`,
   `ranked`; default all three), `ranked_top` (5000), `max_concurrent` (4),
@@ -300,7 +318,8 @@
   /api/v1/builds/coverage` (admin) gives, per enabled target and R minor,
   the share of the top N CRAN packages plus their dependency closure with a
   binary and why each other package has none (`failed`, `blocked_by`,
-  `built_with_other_dependencies`, `not_yet_built`); `?format=markdown` is
+  `rebuild_refused`, `held`, `built_with_other_dependencies`,
+  `not_yet_built`); `?format=markdown` is
   the dated RC-evidence export. The denominator is an imported, dated
   snapshot (`[build.coverage] ranking`, `packages`, `top`): it is read at
   start and never fetched. Failed builds are classed (`system_requirement`,
@@ -317,8 +336,8 @@
   `registry.build.failures` and `registry.build.infrastructure_attempts`
   (lease losses and runner failures of the last 24 hours, even when a
   retry then built). The untriaged share counts each package's newest
-  version; failures of superseded versions are listed (`superseded: true`,
-  `?superseded=true`) and counted apart in the report and the evidence. The
+  version; failures of superseded versions and builds are listed
+  (`superseded: true`, `?superseded=true`) and counted apart in the report and the evidence. The
   report and the evidence carry each CRAN proxy's last `build.rank`. The
   install-sample script ends with a summary of three counts (ok,
   `needs_system_library`: installed, load unverified; failed). A report

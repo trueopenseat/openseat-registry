@@ -207,6 +207,7 @@ mod tests {
             version: "1.0".into(),
             target: "t".into(),
             r_minor: "4.5".into(),
+            created_at: 1,
             key_state: state,
             key_failure: Some(failure),
             key_updated_at: Some(5),

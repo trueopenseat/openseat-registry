@@ -12,6 +12,7 @@
 
 use crate::deps;
 use crate::failure::{self, Class};
+use crate::rebuilds::{Kept, Rebuilds};
 use registry_eco_r::{compare_r_versions, dcf, is_name};
 use registry_store::{BuildState, BuildSubject, BuildTriage, PublishedBinary};
 use registry_types::{JobState, Millis};
@@ -154,8 +155,8 @@ pub struct Coverage {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Missing {
     pub package: String,
-    /// `failed`, `blocked_by`, `built_with_other_dependencies`,
-    /// `not_yet_built`.
+    /// `failed`, `blocked_by`, `rebuild_refused`, `held`,
+    /// `built_with_other_dependencies`, `not_yet_built`.
     pub reason: &'static str,
     pub detail: Value,
 }
@@ -224,6 +225,8 @@ impl MinorReport {
         for r in [
             "failed",
             "blocked_by",
+            "rebuild_refused",
+            "held",
             "built_with_other_dependencies",
             "not_yet_built",
         ] {
@@ -244,6 +247,9 @@ pub struct TargetReport {
     pub current_r_minor: Option<String>,
     pub minors: Vec<MinorReport>,
     pub failures: failure::Stats,
+    /// Story 6.7: the rebuilds that did not take their place, of every
+    /// package, not only those counted. `None` for the metrics.
+    pub rebuilds: Option<Rebuilds>,
 }
 
 impl TargetReport {
@@ -392,6 +398,8 @@ pub struct TargetState<'a> {
     pub subjects: &'a [BuildSubject],
     pub triages: &'a [BuildTriage],
     pub binaries: &'a [PublishedBinary],
+    pub rebuilds: Option<Rebuilds>,
+    pub on_current_image: failure::OnCurrentImage<'a>,
 }
 
 /// The pick of the install sample: stable for a date, spread over names.
@@ -403,8 +411,27 @@ fn sample_rank(date: &str, package: &str) -> Vec<u8> {
     h.finalize().to_vec()
 }
 
+/// What the job of `s` does now.
+fn job_of(s: &BuildSubject) -> &'static str {
+    match (s.job_state, s.parked) {
+        (Some(JobState::Queued), true) => "parked",
+        (Some(JobState::Queued), false) => "queued",
+        (Some(JobState::Leased), _) => "building",
+        (Some(JobState::Failed), _) => "retrying",
+        (Some(JobState::Dead), _) => "planned_again",
+        (Some(JobState::Done), _) => "done",
+        (None, _) => "none",
+    }
+}
+
 /// Why `package` has no binary, from its newest version's build subject.
-fn missing(package: &str, subjects: &[&BuildSubject]) -> Missing {
+/// `held`: the versions of it whose binary a quarantined dependency holds on
+/// this R minor, with the refusal of its rebuild, if any.
+fn missing(
+    package: &str,
+    subjects: &[&BuildSubject],
+    held: impl Fn(&str) -> Option<Option<Kept>>,
+) -> Missing {
     let Some(s) = subjects.iter().copied().max_by(|a, b| {
         compare_r_versions(&a.version, &b.version).then(
             a.key_updated_at
@@ -426,6 +453,37 @@ fn missing(package: &str, subjects: &[&BuildSubject]) -> Missing {
         d
     };
     if s.key_state == Some(BuildState::Built) {
+        // Story 6.7: it has its name, and is refused there.
+        match held(&s.version) {
+            Some(Some(k)) => {
+                return Missing {
+                    package: package.to_owned(),
+                    reason: "rebuild_refused",
+                    detail: base(json!({ "code": k.code, "repository": k.repository })),
+                };
+            }
+            Some(None) => {
+                // The rebuild that ends the hold is under way.
+                let next = subjects
+                    .iter()
+                    .filter(|n| n.version == s.version && n.created_at > s.created_at)
+                    .filter(|n| matches!(job_of(n), "parked" | "queued" | "building" | "retrying"))
+                    .max_by_key(|n| n.created_at);
+                if let Some(n) = next {
+                    return Missing {
+                        package: package.to_owned(),
+                        reason: "not_yet_built",
+                        detail: json!({ "version": n.version, "cache_key": n.cache_key, "job": job_of(n) }),
+                    };
+                }
+                return Missing {
+                    package: package.to_owned(),
+                    reason: "held",
+                    detail: base(json!({})),
+                };
+            }
+            None => {}
+        }
         // Story 6.2 review F246: built, but published nowhere (its
         // dependencies differ where the source is, or a file name holds
         // another binary).
@@ -454,26 +512,27 @@ fn missing(package: &str, subjects: &[&BuildSubject]) -> Missing {
             })),
         };
     }
-    let job = match (s.job_state, s.parked) {
-        (Some(JobState::Queued), true) => "parked",
-        (Some(JobState::Queued), false) => "queued",
-        (Some(JobState::Leased), _) => "building",
-        (Some(JobState::Failed), _) => "retrying",
-        (Some(JobState::Dead), _) => "planned_again",
-        (Some(JobState::Done), _) => "done",
-        (None, _) => "none",
-    };
     Missing {
         package: package.to_owned(),
         reason: "not_yet_built",
-        detail: base(json!({ "job": job })),
+        detail: base(json!({ "job": job_of(s) })),
     }
 }
 
 /// A target's part of the report.
-pub fn target_report(c: &Coverage, closure: &Closure, t: &TargetState<'_>) -> TargetReport {
-    let failures = failure::failures(t.subjects, t.triages);
-    let stats = failure::Stats::of(t.subjects, &failures);
+pub fn target_report(c: &Coverage, closure: &Closure, t: TargetState<'_>) -> TargetReport {
+    let failures = failure::failures(t.subjects, t.triages, t.on_current_image);
+    let stats = failure::Stats::of(t.subjects, &failures, t.on_current_image);
+    let held = |package: &str, version: &str, minor: &str| {
+        let of = (package.to_owned(), version.to_owned(), minor.to_owned());
+        t.rebuilds.as_ref()?.held.get(&of).cloned()
+    };
+    // A failure that another build superseded is no reason: that build is.
+    let replaced: std::collections::HashSet<&str> = failures
+        .iter()
+        .filter(|f| f.superseded)
+        .map(|f| f.cache_key.as_str())
+        .collect();
     let mut minors = Vec::new();
     for minor in &t.minors {
         // Per package, its newest version with a binary (by R's version
@@ -499,7 +558,7 @@ pub fn target_report(c: &Coverage, closure: &Closure, t: &TargetState<'_>) -> Ta
             .subjects
             .iter()
             .filter(cran)
-            .filter(|s| &s.r_minor == minor)
+            .filter(|s| &s.r_minor == minor && !replaced.contains(s.cache_key.as_str()))
         {
             by_package.entry(s.package.as_str()).or_default().push(s);
         }
@@ -529,6 +588,7 @@ pub fn target_report(c: &Coverage, closure: &Closure, t: &TargetState<'_>) -> Ta
                 None => report.missing.push(missing(
                     p,
                     by_package.get(p.as_str()).map_or(&[][..], Vec::as_slice),
+                    |version| held(p, version, minor),
                 )),
             }
         }
@@ -559,6 +619,7 @@ pub fn target_report(c: &Coverage, closure: &Closure, t: &TargetState<'_>) -> Ta
         current_r_minor: t.current.clone(),
         minors,
         failures: stats,
+        rebuilds: t.rebuilds,
     }
 }
 
@@ -606,6 +667,7 @@ impl Report {
                 "target": t.target,
                 "current_r_minor": t.current_r_minor,
                 "failures": t.failures.to_json(),
+                "rebuilds": t.rebuilds.as_ref().map(Rebuilds::to_json),
                 "r_minors": t.minors.iter().map(|m| json!({
                     "r_minor": m.r_minor,
                     "current": m.current,
@@ -784,7 +846,7 @@ impl Report {
             let f = &t.failures;
             let _ = writeln!(
                 o,
-                "\nFailures: {} attempted builds, {} failed, {} untriaged ({}; counter-metric {}); {} failures of superseded versions not counted.\n",
+                "\nFailures: {} attempted builds, {} failed, {} untriaged ({}; counter-metric {}); {} failures of superseded builds not counted.\n",
                 f.attempted,
                 f.failed,
                 f.untriaged,
@@ -797,6 +859,13 @@ impl Report {
             for c in Class::ALL {
                 let n = |tr| f.by_class.get(&(c, tr)).copied().unwrap_or(0);
                 let _ = writeln!(o, "| {} | {} | {} |", c.as_str(), n(false), n(true));
+            }
+            if let Some(r) = &t.rebuilds {
+                let _ = writeln!(
+                    o,
+                    "\nRebuilds that did not take their place, of any package:\n"
+                );
+                let _ = write!(o, "{}", r.markdown());
             }
             for m in t.minors.iter().filter(|m| m.configured) {
                 // Story 6.4 crit 4: where the covered binaries came from.
@@ -924,6 +993,7 @@ mod tests {
             version: version.into(),
             target: "t".into(),
             r_minor: minor.into(),
+            created_at: 1,
             key_state: None,
             key_failure: None,
             key_updated_at: None,
@@ -998,13 +1068,15 @@ mod tests {
         let t = target_report(
             c,
             &closure,
-            &TargetState {
+            TargetState {
                 target: "t",
                 minors: minors.iter().map(|m| (*m).to_owned()).collect(),
                 current: current.map(str::to_owned),
                 subjects,
                 triages: &[],
                 binaries,
+                rebuilds: None,
+                on_current_image: &|_| true,
             },
         );
         Report {
@@ -1211,7 +1283,7 @@ mod tests {
         assert_eq!(r.to_json()["targets"][0]["failures"]["superseded"], 1);
         assert!(
             r.evidence_markdown()
-                .contains("; 1 failures of superseded versions not counted."),
+                .contains("; 1 failures of superseded builds not counted."),
             "{}",
             r.evidence_markdown()
         );
@@ -1334,7 +1406,7 @@ mod tests {
     fn the_reason_reads_the_newest_version_in_each_state() {
         let one = |subjects: &[BuildSubject]| {
             let refs: Vec<&BuildSubject> = subjects.iter().collect();
-            let m = missing("p", &refs);
+            let m = missing("p", &refs, |_| None);
             (m.reason, m.detail)
         };
         let mut built = subject("p", "1.1", "4.5");
