@@ -1456,6 +1456,38 @@ async fn a_plan_that_comes_back_asks_for_no_more() {
     }
 }
 
+/// Re-check of the planner, R2: what comes back of a client's demand is for the
+/// target and R minor it asked for, in the on-demand band, however often.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_demand_that_comes_back_asks_for_no_more() {
+    for b in backends() {
+        let (reg, clock, [_, appr], news) = two_waiting(b).await;
+        for bytes in &news {
+            word(&reg, bytes, "clean", json!([])).await;
+        }
+        asks_a_script(&reg, "cran").await;
+        let told = Told::that(Err(Told::fault()));
+        let lc = lifecycle(&reg, clock.clone()).decide_runner(told);
+        let builds = builds_by(&reg, lc, clock.clone());
+        let mut job = replan(&reg, &appr).await;
+        let repo = common::supersede::repository(&reg, "cran").await;
+        job.payload = json!({ "repo_id": repo.id.to_string(), "package": "appr",
+            "version": "1.0", "target": TARGET, "r_minor": "4.5" });
+        let mut ob = builds.demand(&job).await.unwrap();
+        for n in 1..=2 {
+            let mut later = ob.jobs.iter().filter(|j| j.payload["later"] == n);
+            let later = later.next().expect("it comes back").payload.clone();
+            let only = json!({ "target": TARGET, "r_minor": "4.5" });
+            assert_eq!(later["built"], only, "{b:?} {n}: {later}");
+            assert_eq!(later["floor"], priority::BUILD_ON_DEMAND, "{b:?} {n}");
+            job.payload = later;
+            ob = builds.plan(&job).await.unwrap();
+        }
+        drop(builds);
+        reg.stop().await;
+    }
+}
+
 /// Review of the planner, M3: a plan read its dependencies' versions, then one
 /// was published and another plan put the binary built with it in place (its
 /// build was there already, for another repository). The first plan does not

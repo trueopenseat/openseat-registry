@@ -252,7 +252,12 @@
   repository built one with a version of a dependency that yours does not
   publish, yours keeps the binary it has; for a held binary it builds its own.
   Once eight such rebuilds are of no use, the same event says so (reason
-  `build.rebuilds_exhausted`).
+  `build.rebuilds_exhausted`). The exception is a rebuild that another
+  repository, of any organisation, started and that fails: it is not built
+  again for yours, whose binary stays held although your version might have
+  worked. No event names your binary then; the failure is in the failures
+  report. Clearing the quarantine, a new version of the package or another
+  image digest ends it.
 
 - **R build cost caps** (`[build]`): `policy` (`hosted`, `on_demand`,
   `ranked`; default all three), `ranked_top` (5000), `max_concurrent` (4),

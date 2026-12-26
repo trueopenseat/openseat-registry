@@ -1299,7 +1299,8 @@ impl<S: Store + Send + Sync> Builds<S> {
                                 // may ask for one of each binary that a
                                 // quarantine holds: inside the budget, as
                                 // the quarantine's own plan does (7B-F792).
-                                .max(if detour && only.is_some() {
+                                // A client's demand says its own band.
+                                .max(if detour && only.is_some() && floor.is_none() {
                                     priority::BUILD_BACKLOG
                                 } else {
                                     i64::MIN
@@ -1533,8 +1534,17 @@ impl<S: Store + Send + Sync> Builds<S> {
             .await?
             && let Some((d, repo, a)) = self.published_source(d.id).await?
         {
-            let wants = BTreeMap::from([((target, minor), Tier::OnDemand)]);
-            ob.extend(self.plan_wants(&repo, &d, &a, wants, (None, 0)).await?);
+            let at = (target, minor);
+            let wants = BTreeMap::from([(at.clone(), Tier::OnDemand)]);
+            // What comes back of it asks for this alone too, and in this
+            // band: the tier that wants it otherwise may have a better one.
+            let how = Planning {
+                floor: Some(Tier::OnDemand.priority()),
+                only: Some(at),
+                requested: Some(0),
+                ..Planning::default()
+            };
+            ob.extend(self.plan_keys(&repo, &d, &a, wants, how).await?);
         } else {
             ob.job(build_requested_job(repo.id, Some(&package)));
         }
