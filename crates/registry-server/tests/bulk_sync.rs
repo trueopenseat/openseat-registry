@@ -698,39 +698,445 @@ async fn a_first_sync_renders_each_julia_package_once() {
 
 /// A first sync cut off while it renders has served nothing. The next, on
 /// another process and with nothing changed upstream, renders the packages
-/// that are left and those alone.
+/// that are left and those alone, and serves what an undisturbed one does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_first_sync_cut_off_while_it_renders_is_finished_by_the_next() {
     let _turn = turn().await;
     for b in backends() {
         let up = CranUpstream::start().await;
-        publish(&up, 60);
+        publish(&up, 1_060);
         let (reg, text) = serving(b).await;
         count_documents(&reg).await;
         let repo = proxy(&reg, "cran", "cran", &up.url).await;
-        refuse(&reg, "index_docs", "variant", "part:p0040").await;
+        // Of the third group: the others are of 500 packages, and end.
+        refuse(&reg, "index_docs", "variant", "part:p1040").await;
         let r = reg.get(&format!("/default/cran/{INDEX}")).await;
         assert!(r.status.is_server_error(), "{b:?}: {}", r.status);
         let before = with_part(&reg, &repo).await;
-        assert!((20..60).contains(&before.len()), "{b:?}: {before:?}");
-        assert!(!before.contains("p0040"));
+        assert_eq!(before.len(), 1_000, "{b:?}");
+        assert!(!before.contains("p1040"));
         assert_eq!(renders(&reg, &repo).await, [""; 0], "no job knows of it");
         let_through(&reg, "index_docs").await;
         let reg = reg.restart(&text).await;
         run_sql(&reg, "DELETE FROM stored".to_owned()).await;
         let r = reg.get(&format!("/default/cran/{INDEX}")).await;
         assert_eq!(r.status, StatusCode::OK, "{b:?}");
-        let body = String::from_utf8(r.body).unwrap();
-        assert_eq!(body.matches("Package: p").count(), 60, "{b:?}");
         let now = stored(&reg, &repo).await;
         assert!(now.values().all(|n| *n == 1), "{b:?}: {now:?}");
         for (_, variant) in now.keys() {
             let done = variant.strip_prefix("part:").unwrap_or_default();
             assert!(!before.contains(done), "{b:?}: {done} was rendered");
         }
+        proxy(&reg, "whole", "cran", &up.url).await;
+        let w = reg.get(&format!("/default/whole/{INDEX}")).await;
+        assert_eq!(w.status, StatusCode::OK, "{b:?}");
+        assert!(r.body == w.body, "{b:?}: the index of an undisturbed sync");
         reg.stop().await;
         up.stop();
     }
+}
+
+/// The digests of the repository's package documents.
+async fn package_docs(reg: &Reg, repo: &Repository) -> BTreeMap<(String, String), String> {
+    let store = reg.state().store.clone();
+    let docs = store.list_index_docs(repo.id).await.unwrap();
+    let parts = store.index_doc_parts(repo.id).await.unwrap();
+    docs.into_iter()
+        .chain(parts)
+        .filter(|d| d.variant.starts_with("part:") || d.doc_key.contains("Archive"))
+        .map(|d| ((d.doc_key, d.variant), d.digest.to_string()))
+        .collect()
+}
+
+/// A part made from a sync's own entries is, byte for byte, what a render
+/// makes of the stored rows: in groups, as after a sync that was cut off,
+/// and alone, as for a job. For what a registry of General's shape says,
+/// the Julia fixtures and CRAN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_part_made_from_entries_is_that_of_the_stored_rows() {
+    use registry_eco_julia::fixture::general::{Generator, Scale};
+    let _turn = turn().await;
+    let packed = FakePkgServer::start().await;
+    let (packages, seed) = (300, 5);
+    let (hash, tarball) = Generator::new(Scale { packages, seed })
+        .registry()
+        .tarball();
+    packed.serve_packed(GENERAL_UUID, &hash, tarball);
+    let fixture = common::julia_upstream::general().await;
+    let cran = CranUpstream::start().await;
+    cran.add(
+        "withDeps",
+        "1.2-3",
+        registry_eco_r::fixture::source_package(
+            "withDeps",
+            "1.2-3",
+            "Depends: R (>= 3.5), methods\nImports: p\nNeedsCompilation: no\n",
+        ),
+    );
+    publish(&cran, 20);
+    for b in backends() {
+        let (reg, _) = serving(b).await;
+        for (name, repo_type, url, root) in [
+            ("packed", "julia", &packed.url, "registries"),
+            ("fixture", "julia", &fixture.up.url, "registries"),
+            ("cran", "cran", &cran.url, INDEX),
+        ] {
+            let repo = proxy(&reg, name, repo_type, url).await;
+            let path = format!("/default/{name}/{root}");
+            let first = reg.get(&path).await;
+            assert_eq!(first.status, StatusCode::OK, "{b:?} {name}");
+            let (read, _) = reg.state().repos.aggregate_parts();
+            assert_eq!(read, 0, "{b:?} {name}: no part is read back");
+            let made = package_docs(&reg, &repo).await;
+            assert!(made.len() >= 3, "{b:?} {name}");
+            let forget = format!(
+                "DELETE FROM index_docs WHERE repo_id = '{}' \
+                 AND (variant LIKE 'part:%' OR doc_key LIKE '%Archive%')",
+                repo.id
+            );
+            run_sql(&reg, forget.clone()).await;
+            assert!(package_docs(&reg, &repo).await.is_empty());
+            reg.state().repos.render_root(&repo).await.unwrap();
+            assert_eq!(
+                package_docs(&reg, &repo).await,
+                made,
+                "{b:?} {name}: groups"
+            );
+            run_sql(&reg, forget).await;
+            for package in with_rows(&reg, &repo).await {
+                let mut ob = registry_store::Outbox::new();
+                ob.job(registry_store::kinds::render_job(repo.id, Some(&package)));
+                let state = reg.state();
+                let now = registry_types::time::now_ms();
+                registry_store::LifecycleRepo::write_outbox(&state.store, ob, now)
+                    .await
+                    .unwrap();
+            }
+            let store = reg.state().store.clone();
+            let jobs = store.list_jobs(None, Some("index.render"), None, 500);
+            for job in jobs.await.unwrap() {
+                if job.repo_id == Some(repo.id) && job.payload["package"].is_string() {
+                    reg.state().repos.render(&job).await.unwrap();
+                }
+            }
+            assert_eq!(package_docs(&reg, &repo).await, made, "{b:?} {name}: alone");
+            assert_eq!(reg.get(&path).await.body, first.body, "{b:?} {name}");
+        }
+        reg.stop().await;
+    }
+    packed.stop();
+    fixture.up.stop();
+    cran.stop();
+}
+
+/// A package that another wrote after the sync looked, and before it wrote,
+/// is not made of what the sync would have written: its documents are those
+/// of the stored rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_package_another_wrote_is_made_of_its_rows() {
+    let _turn = turn().await;
+    for b in backends() {
+        let up = CranUpstream::start().await;
+        publish(&up, 3);
+        let (reg, _) = serving(b).await;
+        let repo = proxy(&reg, "cran", "cran", &up.url).await;
+        // The turn is looked at between the two.
+        let insert = format!(
+            "INSERT INTO upstream_files (id, repo_id, package, version, filename, url,
+                observed_at, refreshed_at)
+             VALUES ('{}', '{}', 'p0001', '0.9', 'p0001_0.9.tar.gz',
+                '{}/src/contrib/Archive/p0001/p0001_0.9.tar.gz', 1, 1)
+             ON CONFLICT DO NOTHING",
+            registry_types::id::RowId::new(),
+            repo.id,
+            up.url
+        );
+        let when = format!(
+            "NEW.name = 'proxy.first_sync:{0}' AND EXISTS (SELECT 1 FROM leases
+             WHERE name = 'index.fill:{0}')",
+            repo.id
+        );
+        let sql = match b {
+            Backend::Sqlite => format!(
+                "CREATE TRIGGER other AFTER UPDATE ON leases WHEN {when} BEGIN {insert}; END"
+            ),
+            Backend::Postgres => format!(
+                "CREATE FUNCTION other() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN IF {when} THEN {insert}; END IF; RETURN NEW; END $$;
+                 CREATE TRIGGER other AFTER UPDATE ON leases
+                 FOR EACH ROW EXECUTE FUNCTION other()"
+            ),
+        };
+        run_sql(&reg, sql).await;
+        reg.state().repos.sync_index(&repo).await.unwrap();
+        let store = reg.state().store.clone();
+        let rows = store.upstream_files(repo.id, "p0001").await.unwrap();
+        let versions: Vec<&str> = rows.iter().map(|f| f.version.as_str()).collect();
+        assert_eq!(versions, ["0.9", "1.0"], "{b:?}");
+        let made = package_docs(&reg, &repo).await;
+        let forget = format!(
+            "DELETE FROM index_docs WHERE repo_id = '{}'
+             AND (variant LIKE 'part:%' OR doc_key LIKE '%Archive%')",
+            repo.id
+        );
+        run_sql(&reg, forget).await;
+        reg.state().repos.render_root(&repo).await.unwrap();
+        assert_eq!(made, package_docs(&reg, &repo).await, "{b:?}");
+        reg.stop().await;
+        up.stop();
+    }
+}
+
+/// A decision about a file is read by the first root, whether it was there
+/// before the sync or is made as the sync records the package: the version
+/// it refuses is not in the stored part, nor in the registry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_root_leaves_out_what_a_decision_refuses() {
+    use sqlx::Row;
+    let _turn = turn().await;
+    for b in backends() {
+        let g = common::julia_upstream::general().await;
+        let dir = tempfile::tempdir().unwrap();
+        let text = common::config_text_with(b, dir.path(), &common::julia::scanner()).await;
+        let reg = common::start_text(b, dir, &text).await;
+        let _scan = common::julia::scanner_for(&reg);
+        // A quarantined file of the only version of its package.
+        common::julia::proxy(&reg, "donor", &g.up.url, json!({})).await;
+        common::julia::wait_registries(&reg, "/default/donor", |r| r.len() == 1).await;
+        let path = format!(
+            "/default/donor/package/{}/{}",
+            common::julia_upstream::HELLO,
+            g.tree("HelloArt", "1.0.0")
+        );
+        while reg.get(&path).await.status != StatusCode::OK {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let d = reg
+            .wait_file_state("donor", "HelloArt", "1.0.0", "published")
+            .await;
+        let id = d["id"].as_str().unwrap();
+        assert!(reg.transition(id, "quarantine").await.status.is_success());
+        reg.settle().await;
+        // The same decision in each proxy that writes a row of `package`,
+        // at that moment, and no job of it.
+        let columns = match b {
+            Backend::Sqlite => "SELECT name FROM pragma_table_info('decisions')",
+            Backend::Postgres => {
+                "SELECT column_name::text FROM information_schema.columns
+                 WHERE table_name = 'decisions' AND table_schema = current_schema()"
+            }
+        };
+        let columns: Vec<String> = sqlx::query(columns)
+            .fetch_all(reg.state().store.writer_pool())
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let values: Vec<&str> = columns
+            .iter()
+            .map(|c| match c.as_str() {
+                "id" => "NEW.id",
+                "repo_id" => "NEW.repo_id",
+                other => other,
+            })
+            .collect();
+        let copy = format!(
+            "INSERT INTO decisions ({}) SELECT {} FROM decisions WHERE id = '{id}'",
+            columns.join(", "),
+            values.join(", ")
+        );
+        // Before any package: with the sync's record. Or with the package.
+        for (name, package) in [("before", ""), ("meanwhile", "HelloArt")] {
+            let when = format!(
+                "NEW.package = '{package}' AND NOT EXISTS (SELECT 1 FROM decisions d
+                 WHERE d.repo_id = NEW.repo_id AND d.package = 'HelloArt')"
+            );
+            let sql = match b {
+                Backend::Sqlite => format!(
+                    "CREATE TRIGGER decide AFTER INSERT ON upstream_files WHEN {when}
+                     BEGIN {copy}; END"
+                ),
+                Backend::Postgres => format!(
+                    "CREATE FUNCTION decide() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN IF {when} THEN {copy}; END IF; RETURN NEW; END $$;
+                     CREATE TRIGGER decide AFTER INSERT ON upstream_files
+                     FOR EACH ROW EXECUTE FUNCTION decide()"
+                ),
+            };
+            run_sql(&reg, sql).await;
+            common::julia::proxy(&reg, name, &g.up.url, json!({})).await;
+            let base = format!("/default/{name}");
+            let regs = common::julia::registries_at(&reg, &base, &reg.token).await;
+            let regs = regs.expect("the first read waits for the first sync");
+            assert!(regs[0].lists("Example", "0.2.0"), "{b:?} {name}");
+            assert!(!regs[0].lists("HelloArt", "1.0.0"), "{b:?} {name}");
+            let store = reg.state().store.clone();
+            let org = store.org_by_name("default").await.unwrap().unwrap();
+            let repo = store.repository_by_name(org.id, name).await.unwrap();
+            let parts = with_part(&reg, &repo.unwrap()).await;
+            assert!(parts.contains("Example"), "{b:?} {name}");
+            assert!(!parts.contains("HelloArt"), "{b:?} {name}: {parts:?}");
+            let drop = match b {
+                Backend::Sqlite => "DROP TRIGGER decide",
+                Backend::Postgres => "DROP TRIGGER decide ON upstream_files; DROP FUNCTION decide",
+            };
+            run_sql(&reg, drop.to_owned()).await;
+        }
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// A version quarantined while its package's group is about to be stored,
+/// whose own render has run by then and found nothing to remove: the group
+/// does not store it (the review of pull request #66). Postgres alone: on
+/// SQLite nothing is written between the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_stores_nothing_of_what_was_held_meanwhile() {
+    let _turn = turn().await;
+    let b = Backend::Postgres;
+    if !backends().contains(&b) {
+        return;
+    }
+    let up = CranUpstream::start().await;
+    publish(&up, 3);
+    let (reg, _) = serving(b).await;
+    let repo = proxy(&reg, "cran", "cran", &up.url).await;
+    reg.state().repos.sync_index(&repo).await.unwrap();
+    let store = reg.state().store.clone();
+    let part = store
+        .package_parts(repo.id, "p0000")
+        .await
+        .unwrap()
+        .remove(0);
+    let forget = format!("DELETE FROM index_docs WHERE repo_id = '{}'", repo.id);
+    run_sql(&reg, forget).await;
+    // A row in the way of the group's.
+    let mut held = store.writer_pool().begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO index_docs (id, repo_id, doc_key, variant, digest, media_type,
+            rendered_seq, updated_at)
+         VALUES ('{}', '{}', '{}', 'part:p0000', '{}', 'x', 0, 0)",
+        registry_types::id::RowId::new(),
+        repo.id,
+        part.doc_key,
+        part.digest
+    )))
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let root = {
+        let (state, repo) = (reg.state(), repo.clone());
+        tokio::spawn(async move { state.repos.render_root(&repo).await })
+    };
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let waits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+             WHERE NOT l.granted AND a.query LIKE 'INSERT INTO index_docs%'
+                AND l.locktype = 'transactionid'
+                AND a.query NOT LIKE '%pg_locks%'",
+        )
+        .fetch_one(store.writer_pool())
+        .await
+        .unwrap();
+        if waits > 0 {
+            break;
+        }
+        assert!(Instant::now() < end, "the group waits for the row");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // `p0001` is held, and its render finds nothing.
+    let file = store
+        .upstream_files(repo.id, "p0001")
+        .await
+        .unwrap()
+        .remove(0);
+    let now = registry_types::time::now_ms();
+    let artifact = registry_store::Artifact {
+        id: registry_types::id::ArtifactId::new(),
+        created_at: now,
+        digest: registry_blob::digest_of(b"p0001"),
+        repo_type: repo.repo_type.clone(),
+        package: file.package.clone(),
+        version: file.version.clone(),
+        filename: file.filename.clone(),
+        media_type: "application/vnd.openseat.cran.source".to_owned(),
+        size: 5,
+        purl: "pkg:cran/p0001@1.0".to_owned(),
+        facts: json!({}),
+        script_digest: None,
+    };
+    let write = registry_store::StageWrite {
+        blob: registry_store::Blob {
+            digest: artifact.digest,
+            size: 5,
+            created_at: now,
+        },
+        decision: registry_store::Decision {
+            id: registry_types::id::DecisionId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            repo_id: repo.id,
+            artifact_id: artifact.id,
+            policy_revision: "builtin:required-clean@1".to_owned(),
+            current: true,
+            state: registry_types::DecisionState::Quarantined,
+            reason: None,
+            flagged: false,
+            package: file.package,
+            version: file.version,
+            filename: file.filename,
+            not_before: None,
+            publish_basis: None,
+            published_required: None,
+            derived_from: None,
+            superseded_by: None,
+        },
+        artifact,
+        hold: None,
+    };
+    let mut ob = registry_store::Outbox::new();
+    ob.job(registry_store::kinds::render_job(repo.id, Some("p0001")));
+    registry_store::LifecycleRepo::stage(&store, &write, ob, now)
+        .await
+        .unwrap();
+    let jobs = store.list_jobs(None, Some("index.render"), None, 500);
+    let jobs = jobs.await.unwrap();
+    let own = jobs.iter().find(|j| j.payload["package"] == "p0001");
+    reg.state().repos.render(own.unwrap()).await.unwrap();
+    assert!(!root.is_finished(), "the group still waits");
+    // `p0002` is observed again: this root makes it from its rows of now.
+    let again = store
+        .upstream_files(repo.id, "p0002")
+        .await
+        .unwrap()
+        .remove(0);
+    let again = registry_store::ObservedFile {
+        version: again.version,
+        filename: again.filename,
+        url: again.url,
+        upstream_sha256: again.upstream_sha256,
+        meta: again.meta,
+        announced: again.announced,
+    };
+    let none = registry_store::Outbox::new();
+    store
+        .observe_upstream_listed(repo.id, "p0002", &[again], none, now + 1)
+        .await
+        .unwrap();
+    held.rollback().await.unwrap();
+    root.await.unwrap().unwrap();
+    let parts = with_part(&reg, &repo).await;
+    assert!(parts.contains("p0000") && parts.contains("p0002"));
+    assert!(!parts.contains("p0001"), "{parts:?}");
+    let r = reg.get(&format!("/default/cran/{INDEX}")).await;
+    let body = String::from_utf8(r.body).unwrap();
+    assert_eq!(body.matches("Package: p").count(), 2, "{body}");
+    reg.stop().await;
+    up.stop();
 }
 
 /// A virtual whose root is made of its members' stores nothing of a
@@ -824,6 +1230,123 @@ async fn a_julia_virtual_follows_its_members_roots_alone() {
         reg.stop().await;
         g.up.stop();
     }
+}
+
+async fn with_rows(reg: &Reg, repo: &Repository) -> Vec<String> {
+    let names = observed(reg, repo).await.into_keys();
+    names.filter(|n| !n.is_empty()).collect()
+}
+
+/// As a document whose variant is `variant` is stored, `lease` passes to
+/// another holder; whose turn is over at once when `over`, as of a node that
+/// has done the work meanwhile.
+async fn steal(reg: &Reg, key: &str, variant: &str, lease: &str, over: bool) {
+    let until = if over { "0" } else { "9000000000000000" };
+    let does = format!(
+        "UPDATE leases SET holder = 'elsewhere', fencing = fencing + 1, expires_at = {until}
+         WHERE name = '{lease}'"
+    );
+    let when = format!("NEW.variant LIKE '{variant}' AND NEW.doc_key LIKE '{key}'");
+    let sql = match reg.backend {
+        Backend::Sqlite => {
+            format!("CREATE TRIGGER steal AFTER INSERT ON index_docs WHEN {when} BEGIN {does}; END")
+        }
+        Backend::Postgres => format!(
+            "CREATE FUNCTION steal() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN IF {when} THEN {does}; END IF; RETURN NEW; END $$;
+             CREATE TRIGGER steal AFTER INSERT ON index_docs
+             FOR EACH ROW EXECUTE FUNCTION steal()"
+        ),
+    };
+    run_sql(reg, sql).await;
+}
+
+/// A node that lost its turn, stalled past its lease, writes nothing more:
+/// no package's rows, no root, and it does not count its sync as done. Also
+/// when who took the turn over has ended and the lease is free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_sync_that_lost_its_turn_writes_nothing_more() {
+    let _turn = turn().await;
+    for b in backends() {
+        for over in [false, true] {
+            let g = common::julia_upstream::general().await;
+            let (reg, _) = serving(b).await;
+            let store = reg.state().store.clone();
+            let at = |stage: &str| format!("{b:?}, free again: {over}, lost before {stage}");
+            let roots = async |repo: &Repository| {
+                let docs = store.list_index_docs(repo.id).await.unwrap();
+                docs.iter().any(|d| d.doc_key.starts_with("registry/"))
+            };
+            let synced = async |repo: &Repository| {
+                let at = store.upstream_checked_at(repo.id, "").await.unwrap();
+                at.is_some()
+            };
+            // Before the first package: while it waits for another turn.
+            let repo = proxy(&reg, "rows", "julia", &g.up.url).await;
+            let lease = format!("proxy.first_sync:{}", repo.id);
+            let fill = format!("index.fill:{}", repo.id);
+            let now = registry_types::time::now_ms();
+            let taken = store.acquire_lease(&fill, "x", 60_000, now).await.unwrap();
+            assert!(taken.is_some());
+            let sync = {
+                let (state, repo) = (reg.state(), repo.clone());
+                tokio::spawn(async move { state.repos.sync_index(&repo).await })
+            };
+            let end = Instant::now() + Duration::from_secs(60);
+            while !observed(&reg, &repo).await.contains_key("") {
+                assert!(Instant::now() < end, "{}", at("rows"));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let until = if over { 0 } else { i64::MAX / 2 };
+            run_sql(
+                &reg,
+                format!(
+                    "UPDATE leases SET holder = 'elsewhere', fencing = fencing + 1,
+                        expires_at = {until} WHERE name = '{lease}'"
+                ),
+            )
+            .await;
+            let now = registry_types::time::now_ms();
+            store.release_lease(&fill, "x", now).await.unwrap();
+            assert!(sync.await.unwrap().is_err(), "{}", at("rows"));
+            assert!(with_rows(&reg, &repo).await.is_empty(), "{}", at("rows"));
+            assert!(!synced(&repo).await && !roots(&repo).await);
+
+            // After the packages, before the root is stored.
+            let repo = proxy(&reg, "root", "julia", &g.up.url).await;
+            let lease = format!("proxy.first_sync:{}", repo.id);
+            steal(&reg, "%", "part:%", &lease, over).await;
+            let done = reg.state().repos.sync_index(&repo).await;
+            assert!(done.is_err(), "{}", at("the root"));
+            assert!(!with_rows(&reg, &repo).await.is_empty());
+            assert!(!roots(&repo).await, "{}", at("the root"));
+            assert!(!synced(&repo).await, "{}", at("the root"));
+            drop_steal(&reg).await;
+
+            // After the root, before the sync is recorded.
+            let repo = proxy(&reg, "record", "julia", &g.up.url).await;
+            let lease = format!("proxy.first_sync:{}", repo.id);
+            steal(&reg, "registry/%", "default", &lease, over).await;
+            let done = reg.state().repos.sync_index(&repo).await;
+            assert!(done.is_err(), "{}", at("the record"));
+            assert!(roots(&repo).await && !synced(&repo).await);
+            drop_steal(&reg).await;
+            // Who has the turn next ends it.
+            run_sql(&reg, "UPDATE leases SET expires_at = 0".to_owned()).await;
+            reg.state().repos.sync_index(&repo).await.unwrap();
+            assert!(synced(&repo).await);
+            reg.stop().await;
+            g.up.stop();
+        }
+    }
+}
+
+async fn drop_steal(reg: &Reg) {
+    let on = match reg.backend {
+        Backend::Sqlite => "",
+        Backend::Postgres => " ON index_docs; DROP FUNCTION steal",
+    };
+    run_sql(reg, format!("DROP TRIGGER steal{on}")).await;
 }
 
 /// A Julia root needs no place to write but the data directory. When that

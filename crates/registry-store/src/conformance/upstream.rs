@@ -336,6 +336,8 @@ pub async fn current_decision_of_a_file<S: Store>(s: &S) {
             .unwrap(),
         None
     );
+    let decided = async || s.decided_packages(r.id).await.unwrap();
+    assert!(decided().await.is_empty());
     let w = stage_write(&r, "pkg", "1.0", digest(11));
     let StageOutcome::Created(d) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
         panic!("staged");
@@ -364,6 +366,7 @@ pub async fn current_decision_of_a_file<S: Store>(s: &S) {
         .unwrap()
         .unwrap();
     assert_eq!(got.state, DecisionState::Rejected);
+    assert_eq!(decided().await, ["pkg"], "whatever the decision");
     // A new claim on the released file wins over the rejected one.
     let w2 = stage_write(&r, "pkg", "1.0", digest(12));
     let StageOutcome::Created(d2) = s.stage(&w2, Outbox::new(), T0 + 2).await.unwrap() else {
@@ -375,9 +378,12 @@ pub async fn current_decision_of_a_file<S: Store>(s: &S) {
         .unwrap()
         .unwrap();
     assert_eq!(got.id, d2.id);
+    assert_eq!(decided().await, ["pkg"], "each once");
+    let (_, other) = org_and_repo(s, "undecided").await;
+    assert!(s.decided_packages(other.id).await.unwrap().is_empty());
     // The package's decisions, refused ones among them, page by page.
-    let other = stage_write(&r, "another", "1.0", digest(13));
-    s.stage(&other, Outbox::new(), T0 + 3).await.unwrap();
+    let third = stage_write(&r, "another", "1.0", digest(13));
+    s.stage(&third, Outbox::new(), T0 + 3).await.unwrap();
     let page = async |package, state, after, limit| {
         let got = s.list_decisions(r.id, package, state, after, limit).await;
         got.unwrap().iter().map(|d| d.id).collect::<Vec<_>>()

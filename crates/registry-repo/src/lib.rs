@@ -11,6 +11,7 @@ pub mod git;
 mod index_turn;
 pub mod links;
 pub mod mcp;
+mod parts;
 mod phases;
 pub mod proxy;
 pub mod publish;
@@ -2061,15 +2062,25 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// Renders and stores one package's docs, or the root's.
     pub(crate) async fn render_docs(&self, repo: &Repository, package: Option<&str>) -> Result<()> {
         let mut phases = phases::Phases::begin("root_render", repo.id, &self.blobs);
-        self.render_docs_in(repo, package, &mut phases).await
+        self.render_docs_in(
+            repo,
+            package,
+            &mut phases,
+            texts::Kept::new(&self.scratch),
+            None,
+        )
+        .await
     }
 
-    /// [`Repos::render_docs`], a root's phases added to `phases`.
+    /// [`Repos::render_docs`], a root's phases added to `phases`, `kept`
+    /// spared from being read back; stored only while `turn` is still held.
     pub(crate) async fn render_docs_in(
         &self,
         repo: &Repository,
         package: Option<&str>,
         phases: &mut phases::Phases,
+        kept: texts::Kept,
+        turn: Option<&turn::Turn<S>>,
     ) -> Result<()> {
         // Its place first: everything read after it is at least as new. The
         // repository too, whose settings say what it lists: the caller's
@@ -2118,10 +2129,11 @@ impl<S: Store + Send + Sync> Repos<S> {
                     })
                     .await?
                 } else {
-                    self.render_missing(repo, &t, &names, render, phases)
+                    let kept = self
+                        .render_missing(repo, &t, &names, render, phases, kept)
                         .await?;
                     if let Some(a) = derived_from(t.as_ref()) {
-                        let assembled = self.assemble_on_disk(repo, a, &names).await?;
+                        let assembled = self.assemble_on_disk(repo, a, &names, &kept).await?;
                         phases.end("assemble", &self.blobs);
                         let (call_ctx, parts) = (ctx.clone(), assembled.parts.clone());
                         on_disk = Some(assembled);
@@ -2130,7 +2142,9 @@ impl<S: Store + Send + Sync> Repos<S> {
                         })
                         .await?
                     } else {
-                        let assembled = self.assemble_live(repo, &t, &ctx, &names, render).await?;
+                        let assembled = self
+                            .assemble_live(repo, &t, &ctx, &names, render, &kept)
+                            .await?;
                         docs.extend(assembled);
                         phases.end("assemble", &self.blobs);
                         Vec::new()
@@ -2142,6 +2156,9 @@ impl<S: Store + Send + Sync> Repos<S> {
                 (docs, keys)
             }
         };
+        if let Some(turn) = turn {
+            turn.still_held().await?;
+        }
         if let Some(assembled) = on_disk {
             docs.push(assembled.layout());
             let (doc, blob) = self.put_on_disk(repo, &t, assembled, render).await?;
@@ -2168,7 +2185,10 @@ impl<S: Store + Send + Sync> Repos<S> {
 
     /// A render of `repo`: its place among all renders, taken before it
     /// reads anything, then the repository and what its type is told.
-    async fn begin_render(&self, repo: RepoId) -> Result<(Render, Repository, RenderCtx)> {
+    pub(crate) async fn begin_render(
+        &self,
+        repo: RepoId,
+    ) -> Result<(Render, Repository, RenderCtx)> {
         let render = self.store.begin_render(self.clock.now()).await?;
         let repo = self
             .store
@@ -2237,22 +2257,35 @@ impl<S: Store + Send + Sync> Repos<S> {
     /// (`job.dead`); the root follows its first render. The root fails when
     /// no package renders: it is not to list nothing for that. A store that
     /// fails is no package's fault, and fails the root.
-    async fn render_never_rendered(&self, repo: &Repository, names: &[String]) -> Result<()> {
-        let turn =
-            turn::Turn::take(&self.store, &self.clock, format!("index.fill:{}", repo.id)).await?;
+    /// Returns `kept` with the parts it made in groups.
+    async fn render_never_rendered(
+        &self,
+        repo: &Repository,
+        names: &[String],
+        kept: texts::Kept,
+    ) -> Result<texts::Kept> {
+        let turn = self.fill_turn(repo).await?;
         // Its own place and its own look at the repository: the root's are
         // from before the wait.
-        let done = self.fill(repo.id, names).await;
+        let done = self.fill(repo.id, names, kept).await;
         turn.end().await;
         done
     }
 
-    async fn fill(&self, repo: RepoId, names: &[String]) -> Result<()> {
+    /// The turn of who renders packages of `repo` that have no documents.
+    pub(crate) async fn fill_turn(&self, repo: &Repository) -> Result<turn::Turn<S>> {
+        let name = format!("index.fill:{}", repo.id);
+        Ok(turn::Turn::take(&self.store, &self.clock, name).await?)
+    }
+
+    async fn fill(&self, repo: RepoId, names: &[String], kept: texts::Kept) -> Result<texts::Kept> {
+        let since = self.states_of(repo, &[]).await?;
         let (render, repo, ctx) = self.begin_render(repo).await?;
         let t = self.repo_type(&repo)?;
         let missing = self.never_rendered(&repo, &t, names).await?;
         let all = missing.len() == names.len();
         let shared = Arc::new((repo, t, ctx));
+        let mut made = parts::Made::new(kept);
         let mut running = tokio::task::JoinSet::new();
         let mut rendered = 0usize;
         let mut failed: BTreeMap<String, Error> = BTreeMap::new();
@@ -2277,6 +2310,31 @@ impl<S: Store + Send + Sync> Repos<S> {
             let weights = self.store.upstream_weights(shared.0.id).await?;
             weights.into_iter().collect()
         };
+        let missing = if self.in_groups(&shared.0, shared.1.as_ref()) {
+            let touched = self.touched(&shared.0).await?;
+            let (alone, others): (Vec<String>, Vec<String>) =
+                missing.into_iter().partition(|p| touched.contains(p));
+            let others: BTreeMap<String, u64> = others
+                .into_iter()
+                .map(|p| {
+                    let weight = weights.get(&p).copied().unwrap_or_default();
+                    (p, weight)
+                })
+                .collect();
+            let mut making = self.making(shared.clone(), render, made.kept);
+            for group in proxy::groups(&others, proxy::group_weight(self.proxy.max_index)) {
+                let mut rows: BTreeMap<String, Vec<registry_store::UpstreamFile>> = BTreeMap::new();
+                for f in self.store.upstream_files_among(shared.0.id, &group).await? {
+                    rows.entry(f.package.clone()).or_default().push(f);
+                }
+                let weight = rows.keys().filter_map(|p| others.get(p)).sum();
+                making.make(rows.into_iter().collect(), weight).await?;
+            }
+            made = making.end().await?;
+            alone.into_iter().chain(made.changed.drain(..)).collect()
+        } else {
+            missing
+        };
         for pkg in missing {
             let permits = permits(weights.get(&pkg).copied(), self.max_fills);
             let permit = self
@@ -2288,22 +2346,23 @@ impl<S: Store + Send + Sync> Repos<S> {
             while let Some(r) = running.try_join_next() {
                 ended(r)?;
             }
-            let (this, shared) = (self.clone(), shared.clone());
+            let (this, shared, since) = (self.clone(), shared.clone(), since.clone());
             running.spawn(async move {
                 let _permit = permit;
-                let (repo, t, ctx) = &*shared;
-                let done = this.render_package_docs(repo, t, ctx, &pkg, render).await;
+                let done = this.render_alone(&shared, &since, &pkg, render).await;
                 (pkg, done)
             });
         }
         while let Some(r) = running.join_next().await {
             ended(r)?;
         }
+        rendered += made.rendered;
+        failed.extend(made.failed);
         let repo = &shared.0;
         self.note_not_rendered(repo, &shared.1, &failed, render)
             .await?;
         if failed.is_empty() {
-            return Ok(());
+            return Ok(made.kept);
         }
         let mut ob = Outbox::new();
         for (pkg, e) in &failed {
@@ -2318,7 +2377,82 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
         self.store.write_outbox(ob, self.clock.now()).await?;
         (self.notify_jobs)();
+        Ok(made.kept)
+    }
+
+    /// The states of `packages` in `repo` and, of a virtual, its members;
+    /// and which repositories these are.
+    async fn states_of(
+        &self,
+        repo: RepoId,
+        packages: &[String],
+    ) -> Result<(Vec<RepoId>, registry_store::PackageStates)> {
+        let of = self.store.repository(repo).await?;
+        let of = of.ok_or(StoreError::NotFound)?;
+        let mut repos = vec![repo];
+        if of.kind == RepoKind::Virtual {
+            repos.extend(self.members(&of).await?.into_iter().map(|m| m.repo.id));
+        }
+        let states = self.store.package_states(&repos, packages).await?;
+        Ok((repos, states))
+    }
+
+    /// Renders one of the packages that have no documents. Its own job can
+    /// render it meanwhile, after a change to it, and leave no trace where
+    /// nothing of it is listed any more: so this one's documents are taken
+    /// only while nothing changed, and made again otherwise. `since` is from
+    /// before the repository in `shared` was read.
+    async fn render_alone(
+        &self,
+        shared: &(Repository, Arc<dyn RepoType>, RenderCtx),
+        since: &(Vec<RepoId>, registry_store::PackageStates),
+        pkg: &str,
+        render: Render,
+    ) -> Result<()> {
+        let (repo, t, ctx) = shared;
+        let name = [pkg.to_owned()];
+        let mut seen = self.store.package_states(&since.0, &name).await?;
+        seen.settings = since.1.settings;
+        let docs = self.package_docs(repo, t, ctx, pkg, render).await?;
+        let mut done = self
+            .store_unchanged(repo, t, (&since.0, seen), pkg, docs, render)
+            .await?;
+        // Each time with a place and a look at the repository of its own. A
+        // package that never stands still has its job.
+        for _ in 0..4 {
+            if done {
+                break;
+            }
+            let (repos, seen) = self.states_of(repo.id, &name).await?;
+            let (render, repo, ctx) = self.begin_render(repo.id).await?;
+            let docs = self.package_docs(&repo, t, &ctx, pkg, render).await?;
+            done = self
+                .store_unchanged(&repo, t, (&repos, seen), pkg, docs, render)
+                .await?;
+        }
         Ok(())
+    }
+
+    /// Stores `docs` of `pkg` unless its state is not `seen` any more;
+    /// whether it was not.
+    async fn store_unchanged(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        (repos, seen): (&[RepoId], registry_store::PackageStates),
+        pkg: &str,
+        docs: Vec<types::Doc>,
+        render: Render,
+    ) -> Result<bool> {
+        let mut rows = Vec::with_capacity(docs.len());
+        for doc in docs {
+            rows.push(self.put_doc_blob(repo, t, doc, render).await?);
+        }
+        let changed = self
+            .store
+            .put_package_docs(repos, seen, vec![(pkg.to_owned(), rows)])
+            .await?;
+        Ok(changed.is_empty())
     }
 
     /// Keeps which packages of `repo` fail to render for its admins
@@ -2543,6 +2677,19 @@ impl<S: Store + Send + Sync> Repos<S> {
         pkg: &str,
         render: Render,
     ) -> Result<()> {
+        let docs = self.package_docs(repo, t, ctx, pkg, render).await?;
+        self.store_docs(repo, t, docs, render).await
+    }
+
+    /// The documents of one package, those that it has no more removed.
+    async fn package_docs(
+        &self,
+        repo: &Repository,
+        t: &Arc<dyn RepoType>,
+        ctx: &RenderCtx,
+        pkg: &str,
+        render: Render,
+    ) -> Result<Vec<types::Doc>> {
         // What a build before this stored of a package goes with its render.
         let files = if from_members_roots(repo, t.as_ref()) {
             Vec::new()
@@ -2590,20 +2737,10 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .delete_index_doc(repo.id, &key, &alias_variant, render)
                     .await?;
             }
-            return Ok(());
+            return Ok(Vec::new());
         }
         let (call_ctx, call_pkg) = (ctx.clone(), pkg.to_owned());
-        // A type that panics on a package fails that package: not the root
-        // that renders others beside it, nor the worker of its render job.
-        let run = move |t: &dyn RepoType| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                t.render_package(&call_ctx, &call_pkg, &files)
-            }))
-            .unwrap_or_else(|_| {
-                let code = RegistryCode::ExtScriptError;
-                Err(TypeError::new(code.as_str(), "the type panicked"))
-            })
-        };
+        let run = move |t: &dyn RepoType| parts::render_caught(t, &call_ctx, &call_pkg, &files);
         // Off the runtime's threads, a native type too: a package of
         // hundreds of versions is work, and several render at once.
         let rendered = if t.script_digest().is_none() {
@@ -2643,7 +2780,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             self.view_renders
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.store_docs(repo, t, docs, render).await
+        Ok(docs)
     }
 
     async fn store_docs(
@@ -2844,13 +2981,14 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     /// The parts of the aggregate `a` that `repo` stores of the packages
-    /// `names`, on disk: those in the previous document, else read one by
-    /// one (story 5.3).
+    /// `names`, on disk: those in `kept`, else those in the previous
+    /// document, else read one by one (story 5.3).
     async fn assemble_on_disk(
         &self,
         repo: &Repository,
         a: &types::Aggregate,
         names: &[String],
+        kept: &texts::Kept,
     ) -> Result<OnDisk> {
         use std::sync::atomic::Ordering::Relaxed;
         let names: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
@@ -2863,25 +3001,32 @@ impl<S: Store + Send + Sync> Repos<S> {
                 stored.insert(pkg.to_owned(), d.digest);
             }
         }
-        let mut parts = texts::PartTexts::new(&self.scratch);
+        let texts = &kept.texts;
         let mut previous = BTreeMap::new();
-        if let (Some((rows, doc)), _) = self.previous_rows(repo, &a.key).await? {
-            let whole = self.doc_on_disk(doc, &parts.texts).await?;
+        if stored.values().any(|d| !kept.at.contains_key(d))
+            && let (Some((rows, doc)), _) = self.previous_rows(repo, &a.key).await?
+        {
+            let whole = self.doc_on_disk(doc, texts).await?;
             for (pkg, at) in rows {
                 if let Some(place) = texts::within(whole, at.offset, at.len) {
                     previous.insert(pkg, (at.digest, place));
                 }
             }
         }
+        let mut parts = texts::PartTexts::within(texts.clone());
         for (pkg, digest) in &stored {
-            let place = match previous.get(pkg) {
-                Some((was, place)) if was == digest => {
+            let reused = kept.at.get(digest).copied().or_else(|| {
+                let (was, place) = previous.get(pkg)?;
+                (was == digest).then_some(*place)
+            });
+            let place = match reused {
+                Some(place) => {
                     self.parts_spliced.fetch_add(1, Relaxed);
-                    *place
+                    place
                 }
-                _ => {
+                None => {
                     self.parts_read.fetch_add(1, Relaxed);
-                    self.doc_on_disk(*digest, &parts.texts).await?
+                    self.doc_on_disk(*digest, texts).await?
                 }
             };
             parts.push(pkg.clone(), place);
@@ -2922,7 +3067,7 @@ impl<S: Store + Send + Sync> Repos<S> {
     }
 
     /// Renders those of `names` that never were, for a type whose root
-    /// lists its packages' parts.
+    /// lists its packages' parts; `kept` with the parts made.
     async fn render_missing(
         &self,
         repo: &Repository,
@@ -2930,19 +3075,20 @@ impl<S: Store + Send + Sync> Repos<S> {
         names: &[String],
         render: Render,
         phases: &mut phases::Phases,
-    ) -> Result<()> {
+        kept: texts::Kept,
+    ) -> Result<texts::Kept> {
         if t.manifest().aggregates.is_empty() {
-            return Ok(());
+            return Ok(kept);
         }
         if self.never_rendered(repo, t, names).await?.is_empty() {
-            return self
-                .note_not_rendered(repo, t, &BTreeMap::new(), render)
-                .await;
+            self.note_not_rendered(repo, t, &BTreeMap::new(), render)
+                .await?;
+            return Ok(kept);
         }
-        self.render_never_rendered(repo, names).await?;
+        let kept = self.render_never_rendered(repo, names, kept).await?;
         // With each package's own reads and writes of the stores.
         phases.end("package_render", &self.blobs);
-        Ok(())
+        Ok(kept)
     }
 
     /// A live root render's aggregate docs (story 5.1) from the listed
@@ -2955,6 +3101,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         ctx: &RenderCtx,
         names: &[String],
         render: Render,
+        kept: &texts::Kept,
     ) -> Result<Vec<types::Doc>> {
         let aggregates = &framed(&t.manifest().aggregates, ctx, repo);
         if aggregates.is_empty() {
@@ -2985,7 +3132,8 @@ impl<S: Store + Send + Sync> Repos<S> {
             let prev = self.previous_layout(repo, key).await?;
             let mut out = BTreeMap::new();
             for (pkg, digest) in wanted {
-                let reused = prev.parts.as_ref().and_then(|(layout, body)| {
+                let reused = kept.get(digest).await.map_err(on_disk)?.or_else(|| {
+                    let (layout, body) = prev.parts.as_ref()?;
                     let at = layout.get(pkg).filter(|p| p.digest == *digest)?;
                     part_bytes(body, at)
                 });
@@ -3424,81 +3572,28 @@ impl<S: Store + Send + Sync> Repos<S> {
         repo: &Repository,
         pkg: &str,
     ) -> Result<Vec<MemberFileView>> {
-        let mut out: BTreeMap<(String, String), MemberFileView> = self
-            .member_views(repo, pkg)
-            .await?
-            .into_iter()
-            .map(|f| ((f.version.clone(), f.filename.clone()), f))
-            .collect();
         // The current decisions of the package's files, listed once
-        // (story 8.1; 7.1 code review F21): for each file, the one holding
-        // its claim, else whether a rejected one exists, as
-        // `current_decision_for_file` answers.
-        let mut claim: BTreeMap<(String, String), DecisionState> = BTreeMap::new();
-        let mut rejected: std::collections::BTreeSet<(String, String)> = Default::default();
+        // (story 8.1; 7.1 code review F21).
+        let mut decided = Decided::default();
         for d in self.package_decisions(repo.id, pkg).await? {
             let k = (d.version, d.filename);
             if d.state == DecisionState::Rejected {
-                rejected.insert(k);
+                decided.rejected.insert(k);
             } else {
-                claim.insert(k, d.state);
+                decided.claim.insert(k, d.state);
             }
         }
         let t = self.repo_type(repo)?;
-        for u in self.store.upstream_files(repo.id, pkg).await? {
-            let key = (u.version.clone(), u.filename.clone());
-            if let Some(member) = out.get_mut(&key) {
-                // A fetched file keeps what the upstream says of it now
-                // (story 5.1 review F16: whether the upstream still lists
-                // it), beside its own facts: in a live view, in place of
-                // what it said at fetch time, but for what names its bytes
-                // (code review 9.2 F344, amended: General edits a released
-                // version's compat; dated views keep the stored copy).
-                follow_upstream(t.as_ref(), repo, pkg, member, &u);
-                continue;
-            }
-            let refused = match claim.get(&key) {
-                Some(state) => *state == DecisionState::Quarantined,
-                None => rejected.contains(&key),
-            };
-            let digest = u.upstream_sha256.as_deref().and_then(Digest::from_hex);
-            if refused {
-                continue;
-            }
-            // Listed as the upstream lists it (F4): its size, yank and
-            // upload time, the facts the type reads before a fetch, and
-            // what the upstream's index said about it (story 5.1), under
-            // `upstream`, until it is fetched.
-            let mut facts = serde_json::Map::new();
-            if !u.announced.facts_extra.is_empty() {
-                facts.insert(
-                    "extra".to_owned(),
-                    serde_json::json!(u.announced.facts_extra),
-                );
-            }
-            if !u.meta.is_null() {
-                facts.insert("upstream".to_owned(), u.meta);
-            }
-            let facts = serde_json::Value::Object(facts);
-            out.insert(
-                key,
-                MemberFileView {
-                    version: u.version,
-                    filename: u.filename,
-                    digest,
-                    size: u.announced.size.unwrap_or(0),
-                    yanked: u.announced.yanked.is_some(),
-                    facts,
-                    uploaded_at: u.announced.upload_time,
-                    yank_reason: u.announced.yanked.filter(|r| !r.is_empty()),
-                    yanked_at: None,
-                    provenance: false,
-                    tags: Vec::new(),
-                    deprecated: None,
-                },
-            );
-        }
-        Ok(out.into_values().collect())
+        let members = self.member_views(repo, pkg).await?;
+        let rows = self.store.upstream_files(repo.id, pkg).await?;
+        Ok(listed_upstream(
+            t.as_ref(),
+            repo,
+            pkg,
+            members,
+            &decided,
+            rows,
+        ))
     }
 }
 
@@ -3585,6 +3680,85 @@ fn unread(e: std::io::Error) -> Error {
         RegistryCode::BlobUnavailable,
         format!("reading an index document: {e}"),
     )
+}
+
+/// The current decisions of a package's files: for each, the one holding
+/// its claim, else whether a rejected one exists, as
+/// `current_decision_for_file` answers.
+#[derive(Default)]
+pub(crate) struct Decided {
+    claim: BTreeMap<(String, String), DecisionState>,
+    rejected: std::collections::BTreeSet<(String, String)>,
+}
+
+/// The files a proxy in `upstream` index mode lists of `pkg`: its
+/// `members`, and the observed `rows` that no decision refuses.
+pub(crate) fn listed_upstream(
+    t: &dyn RepoType,
+    repo: &Repository,
+    pkg: &str,
+    members: Vec<MemberFileView>,
+    decided: &Decided,
+    rows: Vec<registry_store::UpstreamFile>,
+) -> Vec<MemberFileView> {
+    let mut out: BTreeMap<(String, String), MemberFileView> = members
+        .into_iter()
+        .map(|f| ((f.version.clone(), f.filename.clone()), f))
+        .collect();
+    for u in rows {
+        let key = (u.version.clone(), u.filename.clone());
+        if let Some(member) = out.get_mut(&key) {
+            // A fetched file keeps what the upstream says of it now
+            // (story 5.1 review F16: whether the upstream still lists
+            // it), beside its own facts: in a live view, in place of
+            // what it said at fetch time, but for what names its bytes
+            // (code review 9.2 F344, amended: General edits a released
+            // version's compat; dated views keep the stored copy).
+            follow_upstream(t, repo, pkg, member, &u);
+            continue;
+        }
+        let refused = match decided.claim.get(&key) {
+            Some(state) => *state == DecisionState::Quarantined,
+            None => decided.rejected.contains(&key),
+        };
+        let digest = u.upstream_sha256.as_deref().and_then(Digest::from_hex);
+        if refused {
+            continue;
+        }
+        // Listed as the upstream lists it (F4): its size, yank and
+        // upload time, the facts the type reads before a fetch, and
+        // what the upstream's index said about it (story 5.1), under
+        // `upstream`, until it is fetched.
+        let mut facts = serde_json::Map::new();
+        if !u.announced.facts_extra.is_empty() {
+            facts.insert(
+                "extra".to_owned(),
+                serde_json::json!(u.announced.facts_extra),
+            );
+        }
+        if !u.meta.is_null() {
+            facts.insert("upstream".to_owned(), u.meta);
+        }
+        let facts = serde_json::Value::Object(facts);
+        out.insert(
+            key,
+            MemberFileView {
+                version: u.version,
+                filename: u.filename,
+                digest,
+                size: u.announced.size.unwrap_or(0),
+                yanked: u.announced.yanked.is_some(),
+                facts,
+                uploaded_at: u.announced.upload_time,
+                yank_reason: u.announced.yanked.filter(|r| !r.is_empty()),
+                yanked_at: None,
+                provenance: false,
+                tags: Vec::new(),
+                deprecated: None,
+            },
+        );
+    }
+    out.into_values().collect()
 }
 
 /// A fetched proxied file in a live view (code review 9.2 F344, amended):

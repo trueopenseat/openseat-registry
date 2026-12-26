@@ -534,6 +534,28 @@ impl LinkCoverage {
 /// released, when every key it waits on is built (E06 story 6.2).
 pub const PARKED: Millis = 9_999_999_999_999;
 
+/// What decides which files packages list ([`crate::IndexDocRepo::package_states`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackageStates {
+    /// The revisions of the repositories asked about, summed: their settings.
+    pub settings: i64,
+    /// A package not in it has no decision and no observed file.
+    pub packages: std::collections::BTreeMap<String, PackageState>,
+}
+
+/// One package's: any change to a decision about a file of it, or to what
+/// its upstream lists of it, changes this.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackageState {
+    /// Its current decisions, their revisions summed, and the newest's id.
+    pub decisions: i64,
+    pub revisions: i64,
+    pub newest: Option<String>,
+    /// Its observed files, and when the last of them was written.
+    pub files: i64,
+    pub refreshed_at: Option<Millis>,
+}
+
 /// `last_error` of a build job blocked by a failed dependency (E06 story
 /// 6.2): it is never attempted until it is planned again.
 pub const BUILD_BLOCKED_BY: &str = "build.blocked_by";
