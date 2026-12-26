@@ -1298,11 +1298,15 @@ async fn a_project_of_very_many_files_is_listed() {
     }
 }
 
-/// A page of `files` files of `project`, version `v`, in JSON.
+/// How many files a version has in [`page_of`].
+const A_VERSION: usize = 12;
+
+/// A page of `files` files of `project`, versions `v.0`, `v.1`, …, in JSON.
 fn page_of(project: &str, v: &str, files: usize) -> Vec<u8> {
     let files = (0..files).map(|i| {
         format!(
-            r#"{{"filename":"{project}-{v}-cp3{i}-cp3{i}-any.whl","hashes":{{"sha256":"{i:064x}"}},"url":"/f/{i}"}}"#
+            r#"{{"filename":"{project}-{v}.{}-cp3{i}-cp3{i}-any.whl","hashes":{{"sha256":"{i:064x}"}},"url":"/f/{i}"}}"#,
+            i / A_VERSION
         )
     });
     let files = files.collect::<Vec<_>>().join(",");
@@ -1319,7 +1323,7 @@ async fn a_large_projects_files_are_loaded_once_for_all_who_wait() {
     const JSON: &str = "application/vnd.pypi.simple.v1+json";
     for b in backends() {
         let up = FakePypi::start().await;
-        up.set_page("large", JSON, page_of("large", "1.0", FILES));
+        up.set_page("large", JSON, page_of("large", "1", FILES));
         let clock = Arc::new(OffsetClock::at(parse_utc_date(DAY).unwrap()));
         let dir = tempfile::tempdir().unwrap();
         // It runs no job: a render job loads the files too.
@@ -1360,7 +1364,9 @@ async fn a_large_projects_files_are_loaded_once_for_all_who_wait() {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            // One of its own finds nothing left to do, however often.
+            // Its own work after that takes milliseconds.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            // One more finds nothing left to do, however often.
             for _ in 0..2 {
                 assert_eq!(state.repos.prescan(&proxied, "large").await.unwrap(), 0);
             }
@@ -1403,13 +1409,13 @@ async fn a_large_projects_files_are_loaded_once_for_all_who_wait() {
             assert_eq!(again.headers()["etag"], etag);
             settled(want).await;
         }
-        fetches(FILES).await;
-        up.set_page("large", JSON, page_of("large", "2.0", FILES));
+        fetches(A_VERSION).await;
+        up.set_page("large", JSON, page_of("large", "2", FILES));
         clock.set(now + 4 * HOUR);
         let page = json_page(&reg, "/default/p/simple/large/").await;
-        assert!(filenames(&page.json())[0].starts_with("large-2.0-"));
+        assert!(filenames(&page.json())[0].starts_with("large-2."));
         settled(want + 2 * FILES).await;
-        fetches(2 * FILES).await;
+        fetches(2 * A_VERSION).await;
         reg.stop().await;
         up.stop();
     }
