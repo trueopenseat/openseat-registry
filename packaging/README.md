@@ -328,6 +328,9 @@ that fallback. (PRD INV-4/INV-5 Julia qualifier, owner decision 2026-12-23.)
 **Sync a new General proxy before clients use it.** Its first sync reads
 the whole registry; at General's size it can outlast the 30 s hold (only
 fixture scale is measured in 1.0; a General-scale run is a release gate).
+It stores about 15,000 small objects: in a remote object store those writes
+alone take 7 to 14 s by estimate. Two Julia proxies that never synced are
+synced one after the other, also when one virtual repository lists both.
 Read its `/registries` once, or wait for its first scheduled sync, before
 pointing depots at it.
 

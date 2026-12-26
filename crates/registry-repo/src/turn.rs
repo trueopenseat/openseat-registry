@@ -4,13 +4,15 @@
 //! and then find the work done. A turn whose holder died ends with its
 //! lease, and the next in line takes the work up where it was left.
 //!
-//! It saves work and keeps nothing correct: a holder stalled past its lease
-//! works beside its successor, and a node of an earlier build takes no turn.
+//! It saves work and keeps nothing correct by itself: a holder stalled past
+//! its lease works beside its successor until it asks ([`Turn::still_held`]),
+//! and a node of an earlier build takes no turn.
 
 use registry_store::{Store, StoreResult};
 use registry_types::Millis;
 use registry_types::id::RowId;
 use registry_types::time::SharedClock;
+use registry_types::{Error, RegistryCode, Result};
 use std::time::Duration;
 
 /// How long after its holder died a turn can be taken.
@@ -25,6 +27,8 @@ pub(crate) struct Turn<S: Store + Send + Sync> {
     name: String,
     /// Empty once released.
     holder: String,
+    /// The lease's number: it rises when the lease changes hands.
+    fencing: i64,
     renew: tokio::task::JoinHandle<()>,
 }
 
@@ -32,13 +36,15 @@ impl<S: Store + Send + Sync> Turn<S> {
     /// Waits for the turn `name`.
     pub(crate) async fn take(store: &S, clock: &SharedClock, name: String) -> StoreResult<Self> {
         let holder = RowId::new().to_string();
-        while store
-            .acquire_lease(&name, &holder, TTL, clock.now())
-            .await?
-            .is_none()
-        {
+        let fencing = loop {
+            let lease = store
+                .acquire_lease(&name, &holder, TTL, clock.now())
+                .await?;
+            if let Some(lease) = lease {
+                break lease.fencing;
+            }
             tokio::time::sleep(ASK).await;
-        }
+        };
         let renew = {
             let (store, clock, name, holder) =
                 (store.clone(), clock.clone(), name.clone(), holder.clone());
@@ -56,8 +62,29 @@ impl<S: Store + Send + Sync> Turn<S> {
             clock: clock.clone(),
             name,
             holder,
+            fencing,
             renew,
         })
+    }
+
+    /// An error when the turn was not held all the time since it was taken:
+    /// its lease ran out while this process was stalled, and another may
+    /// have done the work since, even if the lease is free again. For work
+    /// that must not be done from what was read before. It says nothing of
+    /// the time after it.
+    pub(crate) async fn still_held(&self) -> Result<()> {
+        let lease = self
+            .store
+            .acquire_lease(&self.name, &self.holder, TTL, self.clock.now())
+            .await?;
+        if lease.is_some_and(|l| l.fencing == self.fencing) {
+            return Ok(());
+        }
+        tracing::warn!(lease = %self.name, "a turn was lost; its work ends here");
+        Err(Error::new(
+            RegistryCode::ProxyFirstFetchPending,
+            "another node took the first sync over",
+        ))
     }
 
     /// Ends the turn; it would end by itself, a lease's time later.

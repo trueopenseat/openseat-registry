@@ -1184,6 +1184,7 @@ async fn the_harness_measures_a_small_first_sync() {
                 "parse",
                 "load_known",
                 "observe",
+                "parts",
                 "list",
                 "assemble",
                 "derive",
