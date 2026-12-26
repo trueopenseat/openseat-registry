@@ -473,6 +473,9 @@ impl LifecycleRepo for SqlStore {
         let mut tx = self.begin_write().await?;
         let a = &write.artifact;
         insert_artifact(&mut tx, &write.blob, a).await?;
+        if let Some((reader, links)) = &outbox.links {
+            super::links::write_links(&mut tx, a.id, *reader, links, now).await?;
+        }
         let d = &write.decision;
         let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {DECISION_COLS} FROM decisions

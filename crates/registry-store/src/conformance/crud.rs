@@ -479,6 +479,7 @@ pub async fn a_failed_change_writes_no_event_or_job<S: Store>(s: &S) {
         trust: vec![],
         builds: vec![],
         result: None,
+        links: None,
     };
     // Off the stored state: staged, not scanning.
     let r = s

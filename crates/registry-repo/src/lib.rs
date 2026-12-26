@@ -9,6 +9,7 @@ pub mod aliases;
 pub mod ext_pool;
 pub mod git;
 mod index_turn;
+pub mod links;
 pub mod mcp;
 mod phases;
 pub mod proxy;
@@ -1340,6 +1341,14 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             _ => Outbox::new(),
         };
+        // E09 story 4: what the file names, written with its staging.
+        let mut extra = extra;
+        if let Ok((v, facts)) = &judged
+            && let Some(reader) = t.links_reader()
+        {
+            let links = links::of(t.as_ref(), &v.package, &v.filename, facts);
+            extra.links = Some((reader, links));
+        }
         let (decision, art, created) = match self
             .lifecycle
             .stage_with(p, repo, artifact, blob, facts, source, hold, extra)

@@ -19,7 +19,7 @@ pub mod sql;
 pub use model::*;
 pub use repo::{
     BootstrapRepo, BuildRepo, DownloadRepo, EventRepo, FederationRepo, FleetRepo, IdentityRepo,
-    ImportRepo, IndexDocRepo, JobRepo, LeaseRepo, LifecycleRepo, OrgRepo, PolicyRepo,
+    ImportRepo, IndexDocRepo, JobRepo, LeaseRepo, LifecycleRepo, LinkRepo, OrgRepo, PolicyRepo,
     RepositoryRepo, ScannerRepo, SeedRepo, SnapshotRepo, Store, StoreError, StoreMeta, StoreResult,
     TrustRepo, UpstreamRepo, VirtualRepo,
 };
