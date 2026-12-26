@@ -436,7 +436,7 @@ pub struct Outbox {
     pub links: Option<(i64, FileLinks)>,
 }
 
-/// What a reader found that a file names (E09 story 4; migration 0027).
+/// What a reader found that a file names (E09 story 4; migration 0031).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileLinks {
     /// At most one per kind and target.

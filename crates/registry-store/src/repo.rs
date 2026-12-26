@@ -1820,7 +1820,7 @@ pub trait DownloadRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<DownloadAgg>>> + Send;
 }
 
-/// What stored files name (E09 story 4; migration 0027). The links of a new
+/// What stored files name (E09 story 4; migration 0031). The links of a new
 /// file are written with its staging ([`Outbox::links`]).
 pub trait LinkRepo: Send + Sync {
     /// Records what a stored file names, as version `reader` of its type's

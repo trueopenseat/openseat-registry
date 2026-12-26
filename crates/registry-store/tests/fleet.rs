@@ -16,6 +16,11 @@ const T0: i64 = 1_800_000_000_000;
 /// A level no build has yet.
 const NEXT: i64 = 99;
 
+/// This build's own level: the newest migration it knows.
+fn newest() -> i64 {
+    SqlStore::newest_migration(registry_store::Backend::Sqlite)
+}
+
 /// An empty database, and what keeps it.
 struct Db {
     target: StoreTarget,
@@ -263,7 +268,7 @@ async fn postgres_waits_for_older_nodes() {
         refused.err(),
         Some(StoreError::SchemaTooNew {
             db: NEXT,
-            binary: FLEET
+            binary: newest()
         })
     );
     old.close().await;
@@ -903,8 +908,8 @@ async fn a_missing_lower_migration_lowers_the_level() {
         assert_eq!(a.node_level(), NEXT, "nothing is missing yet");
         a.record_fake_migration(NEXT - 1, 1, T0).await.unwrap();
         a.heartbeat(T0).await.unwrap();
-        assert_eq!(a.node_level(), FLEET, "the one before");
-        assert_eq!(a.fleet().await.unwrap().nodes[0].level, FLEET);
+        assert_eq!(a.node_level(), newest(), "the one before");
+        assert_eq!(a.fleet().await.unwrap().nodes[0].level, newest());
         assert_eq!(a.require_level(NEXT, T0).await, Err(StoreError::NotFound));
         if matches!(db.target, StoreTarget::Sqlite { .. }) {
             a.close().await;
@@ -923,7 +928,7 @@ async fn a_missing_lower_migration_lowers_the_level() {
         let again = SqlStore::open_as(&db.target, &lacks, T0).await.err();
         let refused = StoreError::SchemaTooNew {
             db: NEXT - 1,
-            binary: FLEET,
+            binary: newest(),
         };
         assert_eq!(again, Some(refused));
         a.close().await;

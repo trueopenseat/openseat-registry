@@ -72,7 +72,8 @@ async fn sqlite_reopens_without_reapplying_and_refuses_a_newer_schema() {
     assert_eq!(
         applied.iter().map(|m| m.number).collect::<Vec<_>>(),
         [
-            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 27, 28, 29, 30, 31, 99
+            1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 21, 25, 26, 27, 28, 29, 30, 31,
+            99
         ],
         "an additive newer migration is compatible"
     );
@@ -817,6 +818,7 @@ where
             publish_basis: None,
             published_required: None,
             derived_from: None,
+            superseded_by: None,
         },
         artifact,
         hold: None,

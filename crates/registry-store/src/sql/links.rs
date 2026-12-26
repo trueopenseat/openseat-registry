@@ -1,4 +1,4 @@
-//! What stored files name (E09 story 4; migration 0027).
+//! What stored files name (E09 story 4; migration 0031).
 
 use super::{SqlStore, get, map_error, parsed};
 use crate::model::{FileLink, FileLinks, GapKind, LinkAnswer, LinkCoverage, LinkGap, Unknown};
@@ -12,16 +12,17 @@ use sqlx::{Any, Transaction};
 /// transaction holds the event counter.
 const ROWS: usize = 200;
 
-/// The files of a type (`$1`) some repository holds (a current decision
-/// that is not `rejected`): `a` its artifact, `s` its scan row or NULL.
+/// The files of a type (`$1`) some repository holds (a decision that is
+/// current or superseded, whose bytes a dated view still serves, and not
+/// `rejected`): `a` its artifact, `s` its scan row or NULL.
 const HELD: &str = "FROM artifacts a LEFT JOIN file_link_scans s ON s.artifact_id = a.id
     WHERE a.repo_type = $1 AND EXISTS (SELECT 1 FROM decisions d
-        WHERE d.artifact_id = a.id AND d.current = 1 AND d.state <> 'rejected')";
+        WHERE d.artifact_id = a.id AND d.current IN (1, 2) AND d.state <> 'rejected')";
 
 /// As [`HELD`], of one repository (`$2`).
 const HELD_BY: &str = "FROM decisions d JOIN artifacts a ON a.id = d.artifact_id
     LEFT JOIN file_link_scans s ON s.artifact_id = a.id
-    WHERE a.repo_type = $1 AND d.repo_id = $2 AND d.current = 1 AND d.state <> 'rejected'";
+    WHERE a.repo_type = $1 AND d.repo_id = $2 AND d.current IN (1, 2) AND d.state <> 'rejected'";
 
 /// Writes what `artifact` names, unless a record is there that stays
 /// ([`LinkRepo::record_links`]).

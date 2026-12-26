@@ -35,4 +35,4 @@ CREATE TABLE file_links (
 CREATE INDEX file_links_target ON file_links (kind, target);
 -- From a file to the repositories that hold it: until now only found by
 -- repository.
-CREATE INDEX decisions_artifact ON decisions (artifact_id) WHERE current = 1;
+CREATE INDEX decisions_artifact ON decisions (artifact_id) WHERE current IN (1, 2);

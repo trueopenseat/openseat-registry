@@ -1,4 +1,4 @@
-//! What stored files name (E09 story 4; migration 0027).
+//! What stored files name (E09 story 4; migration 0031).
 
 use super::{T0, digest, org_and_repo, publish, stage_write, step};
 use crate::model::*;

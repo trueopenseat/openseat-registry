@@ -298,7 +298,7 @@ fn the_walk_keeps_the_artifact_files() {
         .collect();
     let all = kept(&many);
     assert_eq!((all.files.len(), all.more), (MAX_ARTIFACT_FILES, true));
-    let deep = kept(&[file(&format!("{}Artifacts.toml", "d/".repeat(200)), "")]);
+    let deep = kept(&[file(&format!("{}Artifacts.toml", "dd/".repeat(100)), "")]);
     assert!(deep.files.is_empty() && deep.more);
 
     let hard = Member::HardLink {
