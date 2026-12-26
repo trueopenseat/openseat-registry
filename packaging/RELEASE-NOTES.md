@@ -219,6 +219,12 @@
 
 ### Known limitations
 
+- **Not ready to release: a Julia package held for its artifact is still
+  listed.** Its download is refused, but the registry goes on listing the
+  version. `Pkg.add` can pick it and fail with `403` where an older version
+  would do, until the quarantine is lifted. This also happens for an artifact
+  that only the package's tests name, or that is for another platform. No
+  release may be made before the registry leaves such versions out.
 - **Enable one R build target. More than one is not supported yet.**
   Planning the builds has been measured with 20,000
   packages on eight targets and three R minors, about 480,000 builds, and

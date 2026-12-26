@@ -422,7 +422,8 @@ the finding behind it.
 What this does not do:
 
 - The registry still lists a refused version, so Pkg may choose it and fail
-  where an older version would do.
+  with `403` where an older version would do. This is unfinished: no release
+  may be made before the registry leaves such versions out.
 - What cannot be known, or is not read yet, refuses nothing. What is known of
   such a package counts.
 - With `serve_then_scan`, a file's first download comes straight from the
