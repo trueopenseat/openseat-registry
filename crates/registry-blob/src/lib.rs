@@ -475,7 +475,13 @@ impl BlobStore {
             Err(object_store::Error::NotFound { .. }) => {
                 self.docs.writes.fetch_add(1, Relaxed);
                 self.docs.bytes.fetch_add(size, Relaxed);
-                let staged = self.stage(body, size).await?;
+                let staged = self.stage(body, size).await.map_err(|e| {
+                    // No caller's upload: whoever streams it failed.
+                    if e.code == RegistryCode::RequestInvalid {
+                        return unavailable(e.detail.unwrap_or_default()["problem"].clone());
+                    }
+                    e
+                })?;
                 self.promote(staged, Some(digest)).await?;
             }
             Err(e) => return Err(store_error(e)),
@@ -1301,6 +1307,12 @@ mod tests {
         let other = digest_of(b"other");
         let done = s.put_doc_stream(other, large.len() as u64, streamed(&large));
         assert!(done.await.is_err());
+        let cut = futures_util::stream::iter([Err(std::io::Error::other("gone"))]).boxed();
+        let e = s
+            .put_doc_stream(other, SMALL_DOC + 1, cut)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, RegistryCode::BlobUnavailable, "no bad request");
         assert_eq!(files_under(dir.path()).len(), 2);
     }
 }

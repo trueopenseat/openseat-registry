@@ -239,7 +239,8 @@ fn a_package_renders_a_part_and_aliases() {
 }
 
 fn texts(parts: &[&[u8]]) -> PartTexts {
-    PartTexts::of(parts.iter().map(|p| (String::new(), p.to_vec()))).unwrap()
+    let named = parts.iter().map(|p| (String::new(), p.to_vec()));
+    PartTexts::of(&std::env::temp_dir(), named).unwrap()
 }
 
 #[test]

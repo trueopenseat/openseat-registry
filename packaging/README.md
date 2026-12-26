@@ -30,7 +30,9 @@ every default applies (one process, SQLite and blobs under
 `/var/lib/openseat-registry`, `127.0.0.1:8470`). For HA, see
 `registry.toml.example`; files the configuration names (database URL,
 admin token, blob URL keys) must be readable by the dynamic user, so hand
-them over as systemd credentials in a drop-in:
+them over as systemd credentials in a drop-in. Every replica also needs a data
+directory it can write (`--data`), with Postgres and S3 too: renders keep
+temporary files in its `tmp`, and a start without it is refused.
 
 ```ini
 # /etc/systemd/system/openseat-registry.service.d/secrets.conf
@@ -328,13 +330,12 @@ versions. So how much a registry may say is bounded. `[proxy] max_index`
 to in the store. General of December 2026 comes to 0.9 GiB, from its own
 server or from another OpenSeat, and its first sync takes 1.2 to 1.4 GiB of
 memory. **`max_index` is not a limit of the server's memory.** The proxy's own
-registry is written package by package, from a temporary file in the system's
-temporary directory (`TMPDIR`), so its text is never in memory as a whole. A
-registry made to be costly took 1.1 GiB at most in our measurements. That file
-takes as much disk as the registry's text: 0.2 GiB for General, some GiB for a
-registry made to be costly. A `/tmp` that is itself in memory counts as memory.
-Where an upstream is not trusted, give the process a limit of its own and lower
-`max_index` to what that allows. A registry past a limit fails the sync, and the proxy goes on serving the last one it read, without
+registry is written package by package, so its text is never in memory as a
+whole. It lies in a file without a name in `tmp` below the data directory
+(`--data`), one for each render at work, and is gone with it. The file takes up
+to twice the registry's text: 0.3 GiB for General, some GiB for a registry made
+to be costly. Where an upstream is not trusted, give the process a limit of its
+own and lower `max_index` to what that allows. A registry past a limit fails the sync, and the proxy goes on serving the last one it read, without
 new versions; the `last_error` of its `proxy.sync` job (`/api/v1/jobs`, for
 administrators of the installation) and the log name the limit. A higher
 `max_index` raises every limit of a registry with it; a small machine whose

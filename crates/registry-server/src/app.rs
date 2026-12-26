@@ -697,6 +697,24 @@ fn federation(
     )
 }
 
+/// Where renders keep temporary files: in the data directory, the one place
+/// every installation has (the OCI image has no `/tmp`). One that cannot be
+/// written is said here, not by the first render that needs it.
+fn scratch_dir(data: &std::path::Path) -> Result<PathBuf, Error> {
+    let dir = data.join("tmp");
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| tempfile::tempfile_in(&dir))
+        .and_then(|mut file| std::io::Write::write_all(&mut file, b"x"))
+        .map_err(|e| {
+            Error::new(
+                RegistryCode::ConfigInvalid,
+                format!("cannot write temporary files in {}: {e}", dir.display()),
+            )
+            .with_detail(serde_json::json!({ "key": "data.dir", "problem": e.to_string() }))
+        })?;
+    Ok(dir)
+}
+
 /// Starts the registry with `config` (already checked).
 pub async fn start(config: Config) -> Result<Running, Error> {
     start_with_types(config, type_registry()).await
@@ -748,6 +766,7 @@ pub async fn start_with_apis(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&config.data.dir, std::fs::Permissions::from_mode(0o700));
     }
+    let scratch = scratch_dir(&config.data.dir)?;
     let instance = instance_name(&config);
     let roles: Vec<&str> = config.server.roles.iter().map(|r| r.as_str()).collect();
     let opening = registry_store::Opening {
@@ -860,6 +879,7 @@ pub async fn start_with_apis(
         config.limits.max_upload.0,
         usize::try_from(config.limits.max_concurrent_uploads).unwrap_or(usize::MAX),
         public_url.clone(),
+        &scratch,
     )
     .with_max_package_doc(config.limits.max_package_doc.0)
     .with_store_connections(match config.store.backend {

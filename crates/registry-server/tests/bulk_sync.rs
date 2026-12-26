@@ -797,6 +797,19 @@ async fn a_julia_virtual_follows_its_members_roots_alone() {
             .unwrap();
         store.put_index_doc(&part, &blob).await.unwrap();
         assert_eq!(with_part(&reg, &v).await.len(), 1, "{b:?}");
+        let joined = async || {
+            let docs = store.list_index_docs(v.id).await.unwrap();
+            let docs = docs.into_iter().filter(|d| d.doc_key == part.doc_key);
+            let docs = docs.map(|d| d.variant).filter(|v| *v != part.variant);
+            docs.collect::<Vec<_>>()
+        };
+        for variant in ["default", "layout"] {
+            let mut doc = part.clone();
+            doc.id = registry_types::id::RowId::new();
+            doc.variant = variant.to_owned();
+            store.put_index_doc(&doc, &blob).await.unwrap();
+        }
+        assert_eq!(joined().await.len(), 2, "{b:?}");
         let ob = reg.state().repos.render_all(&v).await.unwrap();
         let now = registry_types::time::now_ms();
         registry_store::LifecycleRepo::write_outbox(&store, ob, now)
@@ -805,8 +818,43 @@ async fn a_julia_virtual_follows_its_members_roots_alone() {
         reg.state().jobs.notify_enqueued();
         reg.settle().await;
         assert!(with_part(&reg, &v).await.is_empty(), "{b:?}: it is dropped");
+        assert_eq!(joined().await, [""; 0], "{b:?}: its root's too");
         let regs = common::julia::registries_at(&reg, "/default/all", &reg.token).await;
         assert!(regs.unwrap()[0].lists("AcmeCore", "0.2.0"), "{b:?}");
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// A Julia root needs no place to write but the data directory. When that
+/// cannot take a file, the render says so, naming it, and the registry that
+/// is served stays. A start with such a directory is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_julia_root_needs_the_data_directory_alone() {
+    let _turn = turn().await;
+    for b in backends() {
+        let g = common::julia_upstream::general().await;
+        let (reg, text) = serving(b).await;
+        let repo = proxy(&reg, "general", "julia", &g.up.url).await;
+        let first = reg.get("/default/general/registries").await;
+        assert_eq!(first.status, StatusCode::OK, "{b:?}");
+        let tmp = reg.state().config.data.dir.join("tmp");
+        assert_eq!(tmp.read_dir().unwrap().count(), 0, "{b:?}: nothing is left");
+        std::fs::remove_dir(&tmp).unwrap();
+        let e = reg.state().repos.render_root(&repo).await.unwrap_err();
+        assert_eq!(e.code.as_str(), "data.unavailable", "{b:?}: {e:?}");
+        assert!(e.message.contains(&*tmp.to_string_lossy()), "{}", e.message);
+        let after = reg.get("/default/general/registries").await;
+        assert_eq!((after.status, after.body), (StatusCode::OK, first.body));
+
+        std::fs::write(&tmp, "a file in its place").unwrap();
+        let config = registry_server::config::parse(&text).unwrap();
+        let e = registry_server::start(config).await.err().unwrap();
+        assert_eq!(e.code.as_str(), "config.invalid", "{b:?}");
+        assert!(e.message.contains(&*tmp.to_string_lossy()), "{}", e.message);
+        std::fs::remove_file(&tmp).unwrap();
+        let reg = reg.restart(&text).await;
+        reg.state().repos.render_root(&repo).await.unwrap();
         reg.stop().await;
         g.up.stop();
     }

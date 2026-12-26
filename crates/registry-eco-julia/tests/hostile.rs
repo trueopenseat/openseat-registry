@@ -602,7 +602,11 @@ fn the_largest_package_is_read_back_as_it_is_served() {
     let files = own["files"].as_object().unwrap().values();
     let largest = files.map(|t| t.as_str().unwrap().len()).max().unwrap();
     assert!(largest > 512 << 10, "{largest} bytes");
-    let parts = PartTexts::of([(p.name.clone(), part.bytes.clone())]).unwrap();
+    let parts = PartTexts::of(
+        &std::env::temp_dir(),
+        [(p.name.clone(), part.bytes.clone())],
+    )
+    .unwrap();
     let served = render::derive(&ctx, &parts).unwrap();
     let again = upstream::parse_registry(&served[0].bytes).unwrap();
     assert_eq!(again[&p.name], index[&p.name]);

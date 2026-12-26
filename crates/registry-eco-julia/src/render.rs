@@ -655,7 +655,7 @@ mod review_tests {
         )
         .unwrap();
 
-        let parts = PartTexts::of(parts).unwrap();
+        let parts = PartTexts::of(&std::env::temp_dir(), parts).unwrap();
         let (doc, line) = registry(&id, &parts, claims(&parts).unwrap().iter()).unwrap();
         assert_eq!(line, format!("/registry/{}/{hash}\n", id.uuid));
         assert_eq!(doc.bytes, tarball(&files).unwrap());

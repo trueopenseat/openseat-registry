@@ -99,7 +99,7 @@ fn part(pkg: &str, files: &[MemberFileView]) -> Vec<u8> {
 
 fn assembled(parts: &[Vec<u8>]) -> PartTexts {
     let named = parts.iter().map(|p| (String::new(), p.clone()));
-    PartTexts::of(named).unwrap()
+    PartTexts::of(&std::env::temp_dir(), named).unwrap()
 }
 
 fn files_of(docs: &[Doc], key_prefix: &str) -> BTreeMap<String, String> {

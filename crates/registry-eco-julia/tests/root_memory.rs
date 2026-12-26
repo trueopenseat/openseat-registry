@@ -17,7 +17,7 @@ fn peak() -> u64 {
 /// which its proxy holds: the root is written package by package.
 #[test]
 fn a_root_is_not_held_as_text() {
-    let mut parts = PartTexts::default();
+    let mut parts = PartTexts::new(&std::env::temp_dir());
     for n in 0..64 {
         let text = format!("\"0.{n}\" = \"1\"\n").repeat((1 << 20) / 13);
         let part = serde_json::json!({
