@@ -87,6 +87,10 @@ struct Ver<'a> {
     filename: &'a str,
     tree: &'a str,
     yanked: bool,
+    /// Whether the repository has the file. What an upstream lists of a
+    /// version that is not fetched has no digest: a Julia registry gives
+    /// tree hashes.
+    fetched: bool,
     extra: &'a Value,
     uploaded: i64,
 }
@@ -132,10 +136,62 @@ fn data(f: &MemberFileView) -> &Value {
     }
 }
 
-/// A package's docs: its part of the registry, and one alias per version
-/// (`package/<uuid>/<tree-hash>` → version and file). The package's UUID
-/// is its earliest-uploaded file's; a version that names another is left
-/// out of both (Pkg finds a package by UUID: one name, one UUID).
+/// The versions of a package that its registry part lists, lowest first,
+/// and its UUID: that of its earliest-uploaded file. A version that names
+/// another is not listed (Pkg finds a package by UUID: one name, one UUID).
+fn listed(files: &[MemberFileView]) -> Option<(String, Vec<Ver<'_>>)> {
+    let mut vers: Vec<(Ver, &str)> = files
+        .iter()
+        .filter_map(|f| {
+            let x = data(f);
+            Some((
+                Ver {
+                    version: f.version.as_str(),
+                    filename: f.filename.as_str(),
+                    tree: x["git_tree_sha1"].as_str()?,
+                    yanked: f.yanked,
+                    fetched: f.digest.is_some(),
+                    extra: x,
+                    uploaded: f.uploaded_at.unwrap_or(i64::MAX),
+                },
+                x["uuid"].as_str()?,
+            ))
+        })
+        .collect();
+    let uuid = vers
+        .iter()
+        .min_by(|a, b| {
+            a.0.uploaded
+                .cmp(&b.0.uploaded)
+                .then_with(|| name::compare_upstream(a.0.version, b.0.version))
+        })
+        .map(|v| v.1.to_owned())?;
+    vers.retain(|v| v.1 == uuid);
+    vers.sort_by(|a, b| name::compare_upstream(a.0.version, b.0.version));
+    Some((uuid, vers.into_iter().map(|v| v.0).collect()))
+}
+
+/// The files that the path `package/<uuid>/<tree hash>` names among a
+/// package's, highest version first: one tree can be several versions.
+pub fn under_alias(key: &str, files: &[MemberFileView]) -> Vec<(String, String)> {
+    let Some((uuid, vers)) = listed(files) else {
+        return Vec::new();
+    };
+    vers.iter()
+        .rev()
+        .filter(|v| alias_key(&uuid, v.tree) == key)
+        .map(|v| (v.version.to_owned(), v.filename.to_owned()))
+        .collect()
+}
+
+fn alias_key(uuid: &str, tree: &str) -> String {
+    format!("package/{uuid}/{tree}")
+}
+
+/// A package's docs: its part of the registry, and one alias for each
+/// version the repository has the file of (`package/<uuid>/<tree-hash>` →
+/// version and file). What a proxy did not fetch has none: its path is
+/// found by [`under_alias`] when it is asked for (E09 story 3).
 pub fn package(package: &str, files: &[MemberFileView]) -> Vec<Doc> {
     // Story 9.2: an artifact a proxy fetched has a part of its own that
     // no registry lists (so roots do not render it again).
@@ -150,47 +206,19 @@ pub fn package(package: &str, files: &[MemberFileView]) -> Vec<Doc> {
             bytes: json!({ "artifact": hash }).to_string().into_bytes(),
         }];
     }
-    let mut vers: Vec<(Ver, &str)> = files
-        .iter()
-        .filter_map(|f| {
-            let x = data(f);
-            Some((
-                Ver {
-                    version: f.version.as_str(),
-                    filename: f.filename.as_str(),
-                    tree: x["git_tree_sha1"].as_str()?,
-                    yanked: f.yanked,
-                    extra: x,
-                    uploaded: f.uploaded_at.unwrap_or(i64::MAX),
-                },
-                x["uuid"].as_str()?,
-            ))
-        })
-        .collect();
-    let Some(uuid) = vers
-        .iter()
-        .min_by(|a, b| {
-            a.0.uploaded
-                .cmp(&b.0.uploaded)
-                .then_with(|| name::compare_upstream(a.0.version, b.0.version))
-        })
-        .map(|v| v.1.to_owned())
-    else {
+    let Some((uuid, vers)) = listed(files) else {
         return Vec::new();
     };
-    vers.retain(|v| v.1 == uuid);
-    vers.sort_by(|a, b| name::compare_upstream(a.0.version, b.0.version));
     // The registry a proxied package came from (story 9.2).
     let registry = files
         .iter()
         .map(|f| &data(f)["registry"])
         .find(|r| r.is_object())
         .cloned();
-    let vers: Vec<Ver> = vers.into_iter().map(|v| v.0).collect();
     let mut docs = Vec::new();
-    for v in &vers {
+    for v in vers.iter().filter(|v| v.fetched) {
         docs.push(Doc {
-            key: format!("package/{uuid}/{}", v.tree),
+            key: alias_key(&uuid, v.tree),
             variant: ALIAS_VARIANT.to_owned(),
             media_type: "application/json".to_owned(),
             bytes: json!({ "version": v.version, "filename": v.filename })
@@ -548,6 +576,7 @@ mod review_tests {
             filename: "X-1.0.0.tar.gz",
             tree: "0123456789abcdef0123456789abcdef01234567",
             yanked: false,
+            fetched: false,
             extra: &extra,
             uploaded: 0,
         }];
@@ -582,13 +611,15 @@ mod review_tests {
         };
         let a = "7876af07-990d-54b4-ab0e-111111111111";
         let b = "7876af07-990d-54b4-ab0e-222222222222";
-        let docs = package("X", &[view("1.0.0+0", b), view("0.9.0", a)]);
-        let aliases: Vec<&str> = docs
-            .iter()
-            .filter(|d| d.key.starts_with("package/"))
-            .map(|d| d.key.as_str())
-            .collect();
-        assert!(!aliases.is_empty());
-        assert!(aliases.iter().all(|k| k.contains(a)), "{aliases:?}");
+        let files = [view("1.0.0+0", b), view("0.9.0", a)];
+        let tree = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            under_alias(&alias_key(a, tree), &files),
+            [("0.9.0".to_owned(), "X-0.9.0.tar.gz".to_owned())]
+        );
+        assert_eq!(under_alias(&alias_key(b, tree), &files), []);
+        let docs = package("X", &files);
+        assert_eq!(docs.len(), 1, "the part alone");
+        assert!(String::from_utf8_lossy(&docs[0].bytes).contains(a));
     }
 }

@@ -5,8 +5,10 @@
 //! ETag.
 
 pub mod advisories;
+pub mod aliases;
 pub mod ext_pool;
 pub mod git;
+mod index_turn;
 pub mod mcp;
 mod phases;
 pub mod proxy;
@@ -327,9 +329,13 @@ pub struct Repos<S> {
     /// from the previous document (story 5.3 splice).
     parts_read: Arc<std::sync::atomic::AtomicU64>,
     parts_spliced: Arc<std::sync::atomic::AtomicU64>,
+    /// Which sync holds a whole upstream index in memory now.
+    index_turns: index_turn::IndexTurns,
     /// One permit per package that root renders render now for having no
     /// documents ([`Repos::render_never_rendered`]).
     fills: Arc<Semaphore>,
+    /// How many permits `fills` has.
+    max_fills: u32,
     /// When this process last queued each proxy's `proxy.sync`.
     last_sync: Arc<std::sync::Mutex<std::collections::HashMap<RepoId, Instant>>>,
     /// Story 7.2 (preview, owner decision D1): whether stored attestations
@@ -362,6 +368,13 @@ pub const ROOT_RENDER_DEBOUNCE_MS: i64 = 500;
 /// How many never rendered packages root renders render at once at most,
 /// all of this process's together (E09 story 3).
 const MAX_FILLS: usize = 8;
+
+/// How many of `most` permits the render of a package takes whose observed
+/// files weigh `weight` bytes: one for every 8 MiB begun.
+fn permits(weight: Option<u64>, most: u32) -> u32 {
+    let of = weight.unwrap_or_default().div_ceil(8 << 20);
+    u32::try_from(of).unwrap_or(u32::MAX).clamp(1, most.max(1))
+}
 
 /// That number on a machine of `cores` with `connections` to the store:
 /// half of these, each package using one at a time, so that requests and
@@ -435,7 +448,9 @@ impl<S: Store + Send + Sync> Repos<S> {
             mcp_cache: Arc::new(search::CorpusCache::new(mcp::parse_corpus)),
             parts_read: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             parts_spliced: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            index_turns: index_turn::IndexTurns::default(),
             fills: Arc::new(Semaphore::new(1)),
+            max_fills: 1,
             last_sync: Arc::default(),
             provenance: true,
             demand_jobs: Arc::new(|_, _, _, _| Vec::new()),
@@ -450,7 +465,9 @@ impl<S: Store + Send + Sync> Repos<S> {
     pub fn with_store_connections(mut self, connections: u32) -> Self {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let connections = usize::try_from(connections).unwrap_or(usize::MAX);
-        self.fills = Arc::new(Semaphore::new(fills(connections, cores)));
+        let n = fills(connections, cores);
+        self.fills = Arc::new(Semaphore::new(n));
+        self.max_fills = u32::try_from(n).unwrap_or(u32::MAX);
         self
     }
 
@@ -515,6 +532,29 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
         let t = Arc::clone(t);
         self.ext_pool.run(move || f(t.as_ref())).await
+    }
+
+    /// [`Self::with_type`] for work over an archive somebody else made: off
+    /// the async runtime for a native type too, whose walk of a large or
+    /// hostile one can take seconds.
+    pub(crate) async fn with_archive<T: Send + 'static>(
+        &self,
+        t: &Arc<dyn RepoType>,
+        f: impl FnOnce(&dyn RepoType) -> std::result::Result<T, TypeError> + Send + 'static,
+    ) -> std::result::Result<T, TypeError> {
+        if t.script_digest().is_some() {
+            return self.with_type(t, f).await;
+        }
+        let t = Arc::clone(t);
+        match tokio::task::spawn_blocking(move || f(t.as_ref())).await {
+            Ok(r) => r,
+            // As it would have been on this task.
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => Err(TypeError::fault(
+                RegistryCode::RequestBusy,
+                format!("the archive was not read: {e}"),
+            )),
+        }
     }
 
     /// The signer of blob URLs for leased jobs (signed-blob-url.md).
@@ -856,7 +896,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         ));
         let probe = archive.clone();
         let judged = self
-            .with_type(&t, move |t| {
+            .with_archive(&t, move |t| {
                 let v = t.validate(&input, &archive)?;
                 let facts = t.facts(&v, &archive)?;
                 Ok((v, facts))
@@ -1153,7 +1193,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let call_input = input.clone();
         let probe = archive.clone();
         let judged = self
-            .with_type(t, move |t| {
+            .with_archive(t, move |t| {
                 let v = t.validate(&call_input, &archive)?;
                 let facts = t.facts(&v, &archive)?;
                 let mut sidecars = v.sidecars.clone();
@@ -2181,11 +2221,20 @@ impl<S: Store + Send + Sync> Repos<S> {
             Ok(())
         };
         // Dropped on the way out, the set stops what still runs.
+        // A package of much text renders with fewer beside it, or alone: a
+        // render takes many times its files' text.
+        let weights: BTreeMap<String, u64> = if missing.is_empty() {
+            BTreeMap::new()
+        } else {
+            let weights = self.store.upstream_weights(shared.0.id).await?;
+            weights.into_iter().collect()
+        };
         for pkg in missing {
+            let permits = permits(weights.get(&pkg).copied(), self.max_fills);
             let permit = self
                 .fills
                 .clone()
-                .acquire_owned()
+                .acquire_many_owned(permits)
                 .await
                 .map_err(|e| StoreError::Unavailable(e.to_string()))?;
             while let Some(r) = running.try_join_next() {
@@ -2355,48 +2404,6 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
         }
         Ok(())
-    }
-
-    /// The file an alias names (story 9.1; [`types::RouteKind::Alias`]):
-    /// the package whose render stored an alias document under `key`, and
-    /// the version and file name it holds. `None` when no package's
-    /// document is there, or more than one's (never a guess: the path is
-    /// then unknown).
-    pub async fn alias_target(
-        &self,
-        repo: &Repository,
-        key: &str,
-    ) -> Result<Option<(String, String, String)>> {
-        let owners: Vec<String> = self
-            .store
-            .index_doc_variants(repo.id, key)
-            .await?
-            .into_iter()
-            .filter_map(|v| {
-                v.strip_prefix(types::ALIAS_VARIANT)
-                    .and_then(|r| r.strip_prefix(':'))
-                    .map(str::to_owned)
-            })
-            .collect();
-        let [pkg] = owners.as_slice() else {
-            if owners.len() > 1 {
-                tracing::warn!(repo = %repo.id, key, packages = ?owners, "an alias names files of more than one package; not served");
-            }
-            return Ok(None);
-        };
-        let Some(doc) = self
-            .store
-            .index_doc(repo.id, key, &format!("{}:{pkg}", types::ALIAS_VARIANT))
-            .await?
-        else {
-            return Ok(None);
-        };
-        let body: serde_json::Value =
-            serde_json::from_slice(&self.doc_bytes(doc.digest).await?).unwrap_or_default();
-        match (body["version"].as_str(), body["filename"].as_str()) {
-            (Some(v), Some(f)) => Ok(Some((pkg.clone(), v.to_owned(), f.to_owned()))),
-            _ => Ok(None),
-        }
     }
 
     /// The files one package's documents are rendered from.
@@ -3928,6 +3935,24 @@ mod tests {
             (0, 0, 1),
         ] {
             assert_eq!(fills(connections, cores), want, "{connections}, {cores}");
+        }
+    }
+
+    /// A heavy package renders alone, and none needs more permits than
+    /// there are.
+    #[test]
+    fn a_heavy_package_takes_the_room_of_several() {
+        let mib = |n: u64| Some(n << 20);
+        for (weight, most, want) in [
+            (None, 4, 1),
+            (Some(0), 4, 1),
+            (mib(8), 4, 1),
+            (mib(9), 4, 2),
+            (mib(500), 4, 4),
+            (mib(500), 1, 1),
+            (Some(u64::MAX), 8, 8),
+        ] {
+            assert_eq!(permits(weight, most), want, "{weight:?} of {most}");
         }
     }
 

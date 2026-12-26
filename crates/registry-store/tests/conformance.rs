@@ -552,6 +552,14 @@ where
              VALUES ('{}', '{repo}', 'p', '1', 'f', '{url}', 1, 1)",
             RowId::new()
         ),
+        // The sync record, which says where the index was read.
+        format!(
+            "INSERT INTO upstream_files (id, repo_id, package, version, filename, url,
+                observed_at, refreshed_at)
+             VALUES ('{}', '{repo}', '', '', '', '{}/index', 1, 1)",
+            RowId::new(),
+            url.rsplit_once('/').unwrap().0
+        ),
         match (prebuilt, s.backend()) {
             (false, _) => "SELECT 1".to_owned(),
             (true, b) => format!(
@@ -573,9 +581,12 @@ where
     s.close().await;
     drop(s);
     let s = reopen().await;
-    let found = s.upstream_file_by_url(repo, url).await.unwrap().unwrap();
-    assert_eq!(found.package, "p");
-    // The lookup's own condition uses the index, whatever little is there.
+    let name = url.rsplit_once('/').unwrap().1;
+    let found = s.upstream_files_by_url(repo, name, 9).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].package, "p");
+    // The statement as it is run, with nothing known of the table, uses the
+    // index for the files and reads no more than one key of any other.
     let mut tx = s.writer_pool().begin().await.unwrap();
     let explain = match s.backend() {
         Backend::Sqlite => "EXPLAIN QUERY PLAN",
@@ -587,20 +598,34 @@ where
             "EXPLAIN"
         }
     };
-    let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "{explain} SELECT id FROM upstream_files
-         WHERE repo_id = 'r' AND substr(url, 1, 512) = substr('u', 1, 512) AND url = 'u'"
-    )))
-    .fetch_all(&mut *tx)
-    .await
-    .unwrap()
-    .iter()
-    .map(|r| r.try_get::<String, _>(r.len() - 1).unwrap())
-    .collect();
+    let sql = format!("{explain} {}", SqlStore::upstream_files_by_url_sql());
+    let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(repo.to_string())
+        .bind(name.to_owned())
+        .bind(9_i64)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.try_get::<String, _>(r.len() - 1).unwrap())
+        .collect();
     assert!(
         plan.iter().any(|l| l.contains("upstream_files_by_url")),
-        "{plan:?}"
+        "{plan:#?}"
     );
+    if s.backend() == Backend::Sqlite {
+        for l in plan.iter().filter(|l| l.starts_with("SEARCH")) {
+            let whole = "(repo_id=? AND package=? AND version=? AND filename=?)";
+            assert!(
+                l.contains("upstream_files_by_url") || l.contains(whole),
+                "{plan:#?}"
+            );
+        }
+        assert!(
+            !plan.iter().any(|l| l.starts_with("SCAN upstream")),
+            "{plan:#?}"
+        );
+    }
 }
 
 #[tokio::test]

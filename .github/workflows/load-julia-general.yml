@@ -29,6 +29,7 @@ on:
       - crates/registry-repo/**
       - crates/registry-server/Cargo.toml
       - crates/registry-server/src/**
+      - crates/registry-server/tests/julia_aliases.rs
       - crates/registry-server/tests/load_julia_general.rs
       - crates/registry-server/tests/common/**
       - crates/registry-store/**
@@ -115,6 +116,11 @@ jobs:
         run: cargo test --release -p registry-server --features test-fixtures --test load_julia_general --locked
       - name: General-scale first sync
         run: cargo test --release -p registry-server --features test-fixtures --test load_julia_general --locked -- --ignored --exact --nocapture general_scale_first_sync
+      # After the measured runs, whose machine it would load: on SQLite and
+      # Postgres, a proxy's and a virtual's.
+      - name: Every path of a registry of General's size is found
+        timeout-minutes: 40
+        run: cargo test --release -p registry-server --features test-fixtures --test julia_aliases --locked -- --ignored --exact --nocapture every_path_of_a_registry_of_generals_size_is_found
       - name: Summary
         if: always()
         run: cat target/tmp/conformance/load-julia-general-report.md >>"$GITHUB_STEP_SUMMARY"

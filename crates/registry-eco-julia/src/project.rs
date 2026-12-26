@@ -5,7 +5,7 @@
 //! are not the registry's and are dropped; `julia` is kept.
 
 use crate::compat::{self, Range};
-use crate::name;
+use crate::{bounds, name};
 use std::collections::BTreeMap;
 
 /// What the registry takes from a project file.
@@ -21,6 +21,18 @@ pub struct Project {
     pub compat: BTreeMap<String, Vec<Range>>,
     /// The entries as written, for facts.
     pub compat_text: BTreeMap<String, String>,
+}
+
+/// Most a project file holds (the largest of 406 packages': 1 069 and
+/// 103).
+const MAX_VALUES: bounds::Toml = bounds::Toml {
+    tokens: 16_384,
+    tables: 2_048,
+};
+
+/// A project file's TOML.
+pub fn table(text: &str) -> Result<toml::Table, String> {
+    bounds::toml(text, MAX_VALUES)
 }
 
 fn field<'a>(t: &'a toml::Table, file: &str, key: &str) -> Result<&'a str, String> {
@@ -54,9 +66,7 @@ fn dep_table(t: &toml::Table, file: &str, key: &str) -> Result<BTreeMap<String, 
 
 /// Parses a project file named `file`.
 pub fn parse(file: &str, text: &str) -> Result<Project, String> {
-    let t: toml::Table = text
-        .parse()
-        .map_err(|e: toml::de::Error| format!("{file} is not TOML: {}", e.message()))?;
+    let t = table(text).map_err(|e| format!("{file} is not TOML: {e}"))?;
     let pname = field(&t, file, "name")?;
     if !name::valid_name(pname) {
         return Err(format!("{file}: `{pname}` is not a package name"));

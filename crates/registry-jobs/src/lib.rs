@@ -45,6 +45,24 @@ impl Default for JobConfig {
     }
 }
 
+/// The most of a type's reason kept as a job's `last_error`, in characters.
+const MAX_REASON: usize = 600;
+
+/// The `last_error` of a failed internal job: the error's code, which
+/// operators and tests match. Only a `proxy.sync` whose upstream index the
+/// type refused has the type's code and reason after it: nothing else in
+/// the API says why a proxy no longer follows its upstream. Bounded, and
+/// without control characters: part of it can be the upstream's text.
+fn last_error(kind: &str, e: &Error) -> String {
+    let said = |k: &str| e.detail.as_ref()?.get(k)?.as_str();
+    match (kind, said("type_code"), said("type_message")) {
+        (registry_types::event::kind::PROXY_SYNC, Some(code), Some(why)) => {
+            registry_types::text::one_line(&format!("{}: {code}: {why}", e.code), MAX_REASON)
+        }
+        _ => e.code.as_str().to_owned(),
+    }
+}
+
 fn ms(d: Duration) -> Millis {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
@@ -257,6 +275,24 @@ impl<S: Store + Send + Sync> Jobs<S> {
         Ok(failed)
     }
 
+    /// [`Self::fail`] for `e`. A failure the store does not take is
+    /// logged and, when it said more than the code, recorded with the code
+    /// alone: a job left leased would say nothing until it is reaped.
+    async fn fail_for(&self, job: &Job, e: &Error) {
+        let code = e.code.as_str();
+        let said = last_error(&job.kind, e);
+        let mut failed = self.fail(job, job.fencing, &said).await;
+        if let Err(why) = &failed
+            && said != code
+        {
+            tracing::warn!(kind = %job.kind, job = %job.id, error = %why, "recording why a job failed failed; recording its code alone");
+            failed = self.fail(job, job.fencing, code).await;
+        }
+        if let Err(why) = failed {
+            tracing::warn!(kind = %job.kind, job = %job.id, error = %why, "recording a failed job failed");
+        }
+    }
+
     /// Turns expired leases into retries or dead jobs.
     pub async fn reap(&self) -> Result<Vec<Job>> {
         self.reap_fenced(None).await
@@ -362,7 +398,7 @@ impl<S: Store + Send + Sync> Jobs<S> {
                     }
                     Some(Err(e)) => {
                         tracing::warn!(kind, job = %job.id, error = %e, "internal job failed");
-                        let _ = self.fail(&job, job.fencing, e.code.as_str()).await;
+                        self.fail_for(&job, &e).await;
                     }
                 }
             }
@@ -691,5 +727,23 @@ mod tests {
         assert_eq!(state(0).state, JobState::Done);
         assert_eq!(state(0).result, Some(serde_json::json!({ "seen": 0 })));
         assert_eq!(state(50).state, JobState::Queued);
+    }
+
+    #[test]
+    fn a_failed_job_says_its_code_and_a_refused_sync_why() {
+        let e = Error::new(RegistryCode::ProxyUpstreamUnreachable, "no").with_detail(
+            serde_json::json!({ "type_code": "julia.bad_registry", "type_message": format!("a\n\u{1b}[31m{}", "x".repeat(5_000)) }),
+        );
+        for kind in ["proxy.fetch", "index.render", "build.import"] {
+            assert_eq!(last_error(kind, &e), "proxy.upstream_unreachable");
+        }
+        let said = last_error("proxy.sync", &e);
+        assert!(said.starts_with("proxy.upstream_unreachable: julia.bad_registry: a  [31mxxx"));
+        assert_eq!(said.chars().count(), MAX_REASON);
+        let plain = Error::new(RegistryCode::ProxyUpstreamUnreachable, "no");
+        assert_eq!(
+            last_error("proxy.sync", &plain),
+            "proxy.upstream_unreachable"
+        );
     }
 }

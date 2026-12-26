@@ -13,6 +13,7 @@ use futures_util::StreamExt;
 use registry_auth::{Action, Caller, CallerKind, Target};
 use registry_blob::ByteRange;
 use registry_repo::IndexResponse;
+use registry_repo::aliases::AliasTarget;
 use registry_repo::types::{
     BlobChoice, Matched, Method, RepoType, RouteKind, SNAPSHOT_PLACEHOLDER, match_route,
 };
@@ -249,10 +250,9 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
             )
             .await
         }
-        // Story 9.1 (AD-5): a tree-hash path names a file through the
-        // alias a render of this repository stored, then membership and
-        // the live gate. No alias (another repository's hash, a wrong
-        // uuid) answers as an unknown path.
+        // Story 9.1 (AD-5): a tree-hash path names a file (`aliases.rs`),
+        // then membership and the live gate. A hash the repository does
+        // not list (another's, a wrong uuid) answers as an unknown path.
         RouteKind::Alias { key } => {
             let key = registry_repo::types::Matched {
                 kind: RouteKind::IndexDoc { key },
@@ -260,13 +260,17 @@ pub async fn handle(St(state): St<State>, req: Request) -> Response {
             }
             .doc_key()
             .unwrap_or_default();
-            // Story 9.2: a dated or imported view finds the file through
-            // the live alias (a tree hash names one file for good: INV-3),
+            // Story 9.2: a dated or imported view finds the file as the
+            // live one does (a tree hash names one file for good: INV-3),
             // then serves it only if the view lists it then, through the
             // live gate.
-            let target = state.repos.alias_target(&r, &key).await;
+            let target = state.repos.alias_target(&r, &view, &key).await;
             match target {
-                Ok(Some((package, version, filename))) => {
+                Ok(Some(AliasTarget {
+                    package,
+                    version,
+                    filename,
+                })) => {
                     let who = Downloader {
                         caller: &c,
                         org: &o,

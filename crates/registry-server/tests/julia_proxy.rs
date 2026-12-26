@@ -992,6 +992,319 @@ async fn review_a_tree_the_walker_refuses_is_rejected_under_its_own_code() {
     }
 }
 
+/// A fetched tarball whose paths go thousands of directories deep is
+/// refused as any other bad tarball is, and the server goes on (hashing
+/// such a tree used to end the process).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetched_tree_of_a_deep_path_is_refused() {
+    for b in backends() {
+        let g = general().await;
+        let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
+        julia::wait_registries(&reg, "/default/general-proxy", |r| r.len() == 1).await;
+        let tree = g.tree("Dep", "0.1.0").to_owned();
+        let deep = file(&format!("{}f.jl", "a/".repeat(20_000)), "");
+        let p = Pkg::new("Dep", DEP, "0.1.0").with(deep);
+        g.up.swap(&tree, p.tarball());
+        let path = format!("/default/general-proxy/package/{DEP}/{tree}");
+        let r = get_settled(&reg, &path).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{b:?}");
+        let d = reg
+            .wait_file_state("general-proxy", "Dep", "0.1.0", "rejected")
+            .await;
+        assert_eq!(d["reason"], "artifact.invalid", "{b:?}: {d}");
+        let other = format!(
+            "/default/general-proxy/package/{EX}/{}",
+            g.tree("Example", "0.2.0")
+        );
+        assert_eq!(get_settled(&reg, &other).await.status, StatusCode::OK);
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// An upstream registry past the bounds (a few lines that stand for every
+/// dependency in every version) is refused with the reason: a proxy that
+/// has synced goes on serving its last good registry, one that has not
+/// answers an error, and both sync once the upstream is good again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registry_past_its_bounds_leaves_the_last_good_one() {
+    for b in backends() {
+        let g = general().await;
+        // A small limit, which General's fixture is well within.
+        let scanners = format!("[proxy]\nmax_index = \"16MiB\"\n{}", julia::scanner());
+        let (reg, _clock) = start(b, &scanners, registry_types::time::now_ms()).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
+        let before = julia::wait_registries(&reg, "/default/general-proxy", |r| r.len() == 1).await;
+        let good = g.up.registry_files();
+        let mut files = good.clone();
+        let big = "11111111-2222-4333-8444-666666666666";
+        let mut text = String::from_utf8(files["Registry.toml"].clone()).unwrap();
+        text.push_str(&format!(
+            "\"{big}\" = {{ name = \"Big\", path = \"B/Big\" }}\n"
+        ));
+        files.insert("Registry.toml".into(), text.into_bytes());
+        let tree = "0123456789abcdef0123456789abcdef01234567";
+        let versions: String = (0..500)
+            .map(|i| format!("[\"1.0.{i}\"]\ngit-tree-sha1 = \"{tree}\"\n"))
+            .collect();
+        let deps: String = (0..500).map(|i| format!("D{i} = \"{big}\"\n")).collect();
+        files.insert("B/Big/Versions.toml".into(), versions.into_bytes());
+        files.insert(
+            "B/Big/Deps.toml".into(),
+            format!("[\"*\"]\n{deps}").into_bytes(),
+        );
+        g.up.serve_registry_files(files);
+        julia::proxy(&reg, "new-proxy", &g.up.url, json!({})).await;
+        for name in ["general-proxy", "new-proxy"] {
+            let repo = repository(&reg, name).await;
+            let e = reg.state().repos.sync_index(&repo).await.unwrap_err();
+            let detail = e.detail.clone().unwrap_or_default();
+            assert_eq!(detail["type_code"], "julia.bad_registry", "{b:?}: {e}");
+            assert!(
+                detail["type_message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("`[proxy] max_index` raises")),
+                "{b:?}: {detail}"
+            );
+        }
+        // Where an operator sees a failing sync: the job's error.
+        // The new proxy's creation queued its first sync.
+        let mut said = serde_json::Value::Null;
+        for _ in 0..600 {
+            let jobs = reg.jobs("proxy.sync").await;
+            said = json!(jobs.iter().map(|j| &j["last_error"]).collect::<Vec<_>>());
+            if said.to_string().contains("max_index") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(said.to_string().contains("max_index"), "{b:?}: {said}");
+        let after = julia::registries_at(&reg, "/default/general-proxy", &reg.token)
+            .await
+            .unwrap();
+        assert_eq!(after[0].hash, before[0].hash, "{b:?}: nothing changed");
+        let r = reg.get("/default/new-proxy/registries").await;
+        assert!(r.status.is_server_error(), "{b:?}: {}", r.status);
+        g.up.serve_registry_files(good);
+        for name in ["general-proxy", "new-proxy"] {
+            let repo = repository(&reg, name).await;
+            reg.state().repos.sync_index(&repo).await.unwrap();
+            julia::wait_registries(&reg, &format!("/default/{name}"), |r| r.len() == 1).await;
+        }
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// OpenSeat proxies OpenSeat: a proxy's registry, with a package as large
+/// as General's largest, and a hosted repository's are each read by
+/// another proxy, list what the first lists, and serve its packages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxy_reads_the_registry_another_openseat_serves() {
+    use registry_eco_julia::fixture::general::{Generator, Scale};
+    let large = Generator::new(Scale {
+        packages: 15_083,
+        seed: 9,
+    })
+    .largest();
+    for b in backends() {
+        let g = general().await;
+        let mut files = g.up.registry_files();
+        let mut text = String::from_utf8(files["Registry.toml"].clone()).unwrap();
+        text.push_str(&format!(
+            "\"{}\" = {{ name = \"{}\", path = \"{}\" }}\n",
+            large.uuid, large.name, large.path
+        ));
+        files.insert("Registry.toml".into(), text.into_bytes());
+        for (f, text) in &large.files {
+            files.insert(format!("{}/{f}", large.path), text.clone().into_bytes());
+        }
+        g.up.serve_registry_files(files);
+        let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        let _scan = julia::scanner_for(&reg);
+        julia::proxy(&reg, "first", &g.up.url, json!({})).await;
+        julia::repo(&reg, "internal-jl", "public").await;
+        julia::publish(&reg, "internal-jl", &core("0.1.0")).await;
+        let of = |name: &str| format!("{}/default/{name}", reg.base);
+        for (name, upstream) in [("second", "first"), ("of-hosted", "internal-jl")] {
+            let at = format!("/default/{upstream}");
+            let theirs =
+                julia::wait_registries(&reg, &at, |r| r.len() == 1 && r[0].files.len() > 1).await;
+            julia::proxy(&reg, name, &of(upstream), json!({})).await;
+            let repo = repository(&reg, name).await;
+            reg.state()
+                .repos
+                .sync_index(&repo)
+                .await
+                .unwrap_or_else(|e| panic!("{b:?}: {name}: {e} {:?}", e.detail));
+            let at = format!("/default/{name}");
+            let ours = julia::wait_registries(&reg, &at, |r| {
+                r.len() == 1 && r[0].files.len() == theirs[0].files.len()
+            })
+            .await;
+            assert_eq!(ours[0].uuid, theirs[0].uuid, "{b:?}");
+            for (path, text) in &theirs[0].files {
+                if path != "Registry.toml" {
+                    assert!(ours[0].files[path] == *text, "{b:?}: {name}: {path}");
+                }
+            }
+        }
+        let first = julia::registries_at(&reg, "/default/first", &reg.token).await;
+        let deps = format!(
+            "{}/Deps.toml",
+            registry_eco_julia::name::registry_path(&large.name)
+        );
+        assert!(first.unwrap()[0].files[&deps].len() > 512 << 10, "{b:?}");
+        let hosted = julia::registries_at(&reg, "/default/internal-jl", &reg.token).await;
+        let tree = hosted.unwrap()[0].tree_of("AcmeCore", "0.1.0").unwrap();
+        for (name, uuid, tree) in [
+            ("second", EX, g.tree("Example", "0.2.0")),
+            ("of-hosted", CORE, &tree),
+        ] {
+            let r = get_settled(&reg, &format!("/default/{name}/package/{uuid}/{tree}")).await;
+            assert_eq!(r.status, StatusCode::OK, "{b:?}: {name}");
+            assert_eq!(tree_hash_of(&r.body), tree, "{b:?}: {name}");
+        }
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// A registry whose own text gets into the reason it is refused with (a
+/// path of control characters) fails its sync with that reason, made fit
+/// to store and to show. The job ends its attempt: Postgres takes no NUL,
+/// and a job whose failure it refused stayed leased.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hostile_text_in_a_refusal_is_recorded_as_one_plain_line() {
+    let path = "X\0\u{1b}[31m\nFAKE\u{202e}Y";
+    let mut t = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::default(),
+    ));
+    let mut member = |kind, name: &str, body: &[u8]| {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_mode(0o644);
+        h.set_size(body.len() as u64);
+        h.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+        h.set_cksum();
+        t.append(&h, body).unwrap();
+    };
+    let reg_toml = format!(
+        "name = \"General\"\nuuid = \"{GENERAL_UUID}\"\n[packages]\n\"{EX}\" = {{ name = \"X\", path = \"X\\u0000\\u001b[31m\\nFAKE\\u202eY\" }}\n"
+    );
+    member(
+        tar::EntryType::Regular,
+        "Registry.toml",
+        reg_toml.as_bytes(),
+    );
+    let long = format!("{path}/Versions.toml");
+    member(
+        tar::EntryType::GNULongName,
+        "././@LongLink",
+        long.as_bytes(),
+    );
+    member(tar::EntryType::Regular, "x", b"not TOML");
+    let body = t.into_inner().unwrap().finish().unwrap();
+    for b in backends() {
+        let g = general().await;
+        g.up.serve_packed(
+            GENERAL_UUID,
+            "0123456789abcdef0123456789abcdef01234567",
+            body.clone(),
+        );
+        let (reg, _clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        julia::proxy(&reg, "general-proxy", &g.up.url, json!({})).await;
+        let mut job = serde_json::Value::Null;
+        for _ in 0..1_200 {
+            let jobs = reg.jobs("proxy.sync").await;
+            job = jobs.into_iter().next().unwrap_or_default();
+            if job["state"] != "leased" && job["last_error"].is_string() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let said = job["last_error"].as_str().unwrap_or_default();
+        assert_ne!(job["state"], "leased", "{b:?}: {job}");
+        assert!(
+            said.contains("julia.bad_registry: X  [31m FAKE Y/Versions.toml: "),
+            "{b:?}: {said:?}"
+        );
+        assert!(!said.contains(char::is_control), "{b:?}: {said:?}");
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// One Julia registry is in memory at a time. While a sync holds one, the
+/// syncs of more proxies than there are workers go back to the queue
+/// instead of waiting on a worker: a CRAN proxy's sync runs meanwhile, and
+/// they run when the turn is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn syncs_wait_for_their_turn_in_the_queue_not_on_a_worker() {
+    for b in backends() {
+        let g = general().await;
+        let cran = common::cran_upstream::CranUpstream::start().await;
+        cran.add_package("praise", "1.0.0", "");
+        let (reg, clock) = start(b, &julia::scanner(), registry_types::time::now_ms()).await;
+        let held = reg
+            .state()
+            .repos
+            .hold_index_turn(registry_types::id::RepoId::new())
+            .unwrap();
+        let names: Vec<String> = (0..6).map(|i| format!("general-{i}")).collect();
+        for name in &names {
+            julia::proxy(&reg, name, &g.up.url, json!({})).await;
+        }
+        let r = reg
+            .send(
+                reg.http
+                    .post(format!("{}/api/v1/orgs/default/repos", reg.base))
+                    .bearer_auth(&reg.token)
+                    .json(&json!({
+                        "name": "cran", "kind": "proxy", "repo_type": "cran",
+                        "visibility": "public",
+                        "config": { "upstream": { "url": cran.url }, "allow_unscanned": true },
+                    })),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let of = |jobs: &[serde_json::Value], id: &str| {
+            jobs.iter()
+                .find(|j| j["payload"]["repo_id"] == id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let cran_id = r.json()["id"].as_str().unwrap().to_owned();
+        let mut jobs = Vec::new();
+        for _ in 0..600 {
+            jobs = reg.jobs("proxy.sync").await;
+            let waiting = jobs
+                .iter()
+                .filter(|j| j["state"] == "queued" && j["attempts"] == 0)
+                .filter(|j| j["not_before"].as_str() > j["created_at"].as_str())
+                .count();
+            if of(&jobs, &cran_id)["state"] == "done" && waiting == names.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(of(&jobs, &cran_id)["state"], "done", "{b:?}: {jobs:#?}");
+        let done = jobs.iter().filter(|j| j["state"] == "done").count();
+        assert_eq!(done, 1, "{b:?}: {jobs:#?}");
+        drop(held);
+        clock.set(registry_types::time::now_ms() + 60_000);
+        for name in &names {
+            julia::wait_registries(&reg, &format!("/default/{name}"), |r| r.len() == 1).await;
+        }
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
 /// Code review 9.2 F344, amended: General re-points a fetched version at
 /// another tree and edits its compat, then yanks it. The live mirror
 /// follows the compat and the yank but keeps the tree the stored bytes

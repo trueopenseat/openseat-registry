@@ -138,6 +138,29 @@ pub struct IndexRedirects {
 /// One package's entries in an upstream's whole index.
 pub type UpstreamIndex = BTreeMap<String, Vec<UpstreamEntry>>;
 
+/// One package of an index as a sync holds it. A type whose index writes
+/// much in little (a Julia registry names a dependency once for a range of
+/// versions) makes the entries when the package's turn comes.
+pub trait IndexPackage: Send + Sync + std::fmt::Debug {
+    fn entries(&self) -> Vec<UpstreamEntry>;
+    /// About what they take, in bytes: a sync has the entries of several
+    /// packages at once, and makes the groups by this.
+    fn weight(&self) -> u64;
+}
+
+impl IndexPackage for Vec<UpstreamEntry> {
+    fn entries(&self) -> Vec<UpstreamEntry> {
+        self.clone()
+    }
+
+    fn weight(&self) -> u64 {
+        self.len() as u64 * 2048
+    }
+}
+
+/// An [`UpstreamIndex`] as a sync holds it.
+pub type HeldIndex = BTreeMap<String, Box<dyn IndexPackage>>;
+
 /// How a type reads its ecosystem's upstream metadata (arch-epic E01
 /// `UpstreamCodec`; a native-only hook pending E04, OQ-24). Pure: the host
 /// does the HTTP.
@@ -216,14 +239,27 @@ pub trait UpstreamCodec: Send + Sync {
     /// ([`RenderCtx::upstream_index`]; Julia: the registry's UUID and
     /// name). `pinned` is what the proxy's sync record keeps already: a
     /// type refuses an index that is another's (Julia: a registry of
-    /// another UUID, `julia.bad_registry`). The default reports nothing.
+    /// another UUID, `julia.bad_registry`), and one that is larger than
+    /// `most` allows (`[proxy] max_index`). The default reports nothing
+    /// and bounds nothing.
     fn parse_index_meta(
         &self,
         url: &str,
         body: &[u8],
         _pinned: Option<&Value>,
-    ) -> Result<(UpstreamIndex, Option<Value>), TypeError> {
-        Ok((self.parse_index_at(url, body)?, None))
+        _most: u64,
+    ) -> Result<(HeldIndex, Option<Value>), TypeError> {
+        let index = self.parse_index_at(url, body)?;
+        let held = index
+            .into_iter()
+            .map(|(name, e)| (name, Box::new(e) as Box<dyn IndexPackage>));
+        Ok((held.collect(), None))
+    }
+    /// Whether a process holds one index of this type at a time, from its
+    /// parse until its sync ends: one can take several times the memory
+    /// of what the operator lets it say (`[proxy] max_index`; Julia).
+    fn one_index_at_a_time(&self) -> bool {
+        false
     }
     /// Native only (story 9.2): the files of `package` named by the name
     /// alone, without reading an upstream document (a Julia artifact,
@@ -231,6 +267,14 @@ pub trait UpstreamCodec: Send + Sync {
     /// observed as listed, with no upstream read, and left alone by index
     /// syncs; `None`: an ordinary package.
     fn synthesize(&self, _base: &str, _package: &str) -> Option<Vec<UpstreamEntry>> {
+        None
+    }
+    /// The upstream URL of the file an alias path names (E09 story 3; a
+    /// type whose renders return [`ALIAS_VARIANT`] documents), relative to
+    /// its index: a proxy then has alias documents only for files it
+    /// fetched, and finds the others by it. `None`: no such path, or a type
+    /// without them.
+    fn alias_url(&self, _key: &str) -> Option<String> {
         None
     }
     /// What one package's observations become after an index sync:
@@ -1776,6 +1820,13 @@ pub trait RepoType: Send + Sync + 'static {
     /// other type is `ext.bad_result`.
     fn renders_aliases(&self) -> bool {
         false
+    }
+    /// The version and filename of each of a package's `files` that the
+    /// alias path `key` names, highest version first: those the package's
+    /// render lists, and no others (E09 story 3). Needed with
+    /// [`UpstreamCodec::alias_url`].
+    fn files_under_alias(&self, _key: &str, _files: &[MemberFileView]) -> Vec<(String, String)> {
+        Vec::new()
     }
     /// Root documents derived from the assembled aggregate documents of a
     /// live root render (story 9.1: Julia's registry tarball, named by its

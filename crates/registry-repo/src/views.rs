@@ -1211,15 +1211,16 @@ impl<S: Store + Send + Sync> Repos<S> {
             return Ok(true);
         }
         if m.repo.kind == RepoKind::Proxy {
-            let files = match upstream {
+            return Ok(match upstream {
                 Upstream::Refresh => {
                     let (files, fresh) = self.observed(&m.repo, package).await?;
                     *refreshed |= fresh;
-                    files
+                    !files.is_empty()
                 }
-                Upstream::Recorded => self.store.upstream_files(m.repo.id, package).await?,
-            };
-            return Ok(!files.is_empty());
+                // Not the files: what an index says of hundreds of versions
+                // takes milliseconds to read.
+                Upstream::Recorded => self.store.has_upstream_files(m.repo.id, package).await?,
+            });
         }
         Ok(false)
     }
