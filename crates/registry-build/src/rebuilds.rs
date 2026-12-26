@@ -159,7 +159,7 @@ impl Rebuilds {
 
 /// What a key's builds share whatever their image, `LinkingTo` versions and
 /// rebuild: source, R minor and platform; and its release.
-fn place_of(cache_key: &str) -> Option<(&str, Option<&str>)> {
+pub(crate) fn place_of(cache_key: &str) -> Option<(&str, Option<&str>)> {
     let end = cache_key.match_indices(':').nth(4)?.0;
     Some((&cache_key[..end], release_of(cache_key)))
 }
@@ -246,13 +246,15 @@ impl<S: Store + Send + Sync> Builds<S> {
                 _ => {}
             }
         }
-        // Whether a key that `n`'s place has was built after `n`'s own.
+        // Whether a key that `n`'s place has was built after `n`'s own, or `n`'s
+        // own image is not configured now (one put back has the older builds).
         let later = |n: &BinaryName| {
             let k = n.cache_key.as_deref()?;
             let own = planned.get(k)?;
             let of = built.get(&place_of(k)?)?;
+            let gone = !self.has_image(target, &n.binary.r_minor, k);
             of.iter()
-                .any(|s| s.created_at > own.created_at && s.cache_key != key::base_of(k))
+                .any(|s| (gone || s.created_at > own.created_at) && s.cache_key != key::base_of(k))
                 .then_some(())
         };
         let mut repos: HashMap<RepoId, Option<Repository>> = HashMap::new();

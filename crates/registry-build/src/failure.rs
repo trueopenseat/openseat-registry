@@ -254,8 +254,9 @@ fn wanted(s: &BuildSubject) -> bool {
 /// - of a version, once a newer one (by R's order) has a build there: the
 ///   failure shares count each package's newest version only, as the
 ///   coverage report does (story 6.3 review);
-/// - a failed build, once another key of the same version is built or wanted
-///   in its place (story 6.7, requirement 9): one planned after it (another
+/// - a failed build, once another key of the same source is built or wanted
+///   in its place (story 6.7, requirement 9; another repository's package of
+///   that name and version is no replacement): one planned after it (another
 ///   image, another version of a `LinkingTo` dependency, a rebuild), or any
 ///   when the failed one's image is not configured any more. The binary an
 ///   earlier key built does not make a later failure good.
@@ -273,22 +274,23 @@ pub fn superseded<'a>(
             newest.insert(at, s.version.as_str());
         }
     }
-    // Of the newest version: the keys wanted there, and when each was first
-    // planned.
-    let mut keys: BTreeMap<BuiltFor<'_>, Vec<&BuildSubject>> = BTreeMap::new();
+    // Of the newest version, by source: the keys wanted there, and when each
+    // was first planned.
+    let of_source = |s: &'a BuildSubject| (built_for(s), crate::rebuilds::place_of(&s.cache_key));
+    let mut keys: BTreeMap<_, Vec<&BuildSubject>> = BTreeMap::new();
     let failed = |s: &BuildSubject| failure_of(s).is_some();
     let old = |s: &BuildSubject| {
         newest
             .get(&built_for(s))
             .is_some_and(|v| compare_r_versions(&s.version, v).is_lt())
     };
-    let places: HashSet<BuiltFor<'_>> = subjects
+    let places: HashSet<_> = subjects
         .iter()
         .filter(|s| failed(s))
-        .map(built_for)
+        .map(of_source)
         .collect();
     for s in subjects.iter().filter(|s| wanted(s) && !old(s)) {
-        let at = built_for(s);
+        let at = of_source(s);
         if places.contains(&at) {
             keys.entry(at).or_default().push(s);
         }
@@ -298,7 +300,7 @@ pub fn superseded<'a>(
         .filter(|s| {
             old(s)
                 || (failed(s)
-                    && keys.get(&built_for(s)).is_some_and(|all| {
+                    && keys.get(&of_source(s)).is_some_and(|all| {
                         let gone = !current(s);
                         all.iter().any(|k| {
                             k.cache_key != s.cache_key
@@ -664,6 +666,13 @@ mod tests {
                 "a release's",
                 of(bad(&a), 1),
                 of(built(&key("b", ":bioc-3.22")), 2),
+                &any,
+                false,
+            ),
+            (
+                "another source of that name and version",
+                of(bad(&a), 1),
+                of(built(&a.replace(":aa:", ":cc:")), 2),
                 &any,
                 false,
             ),

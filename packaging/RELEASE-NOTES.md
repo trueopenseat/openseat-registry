@@ -290,7 +290,7 @@
   or failed while a quarantined dependency holds the binary (`failed`). A
   package without a binary has two new reasons, `rebuild_refused` and `held`; a
   held one read `built_with_other_dependencies` before.
-  **A failed build that another build of the same version replaced is now
+  **A failed build that another build of the same source replaced is now
   `superseded: true`** and left out of the untriaged share and of the
   attempted builds, as those of older versions are; nor is it given as the
   reason of a missing package. So these can change at the upgrade with no new
