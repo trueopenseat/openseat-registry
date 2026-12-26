@@ -454,10 +454,11 @@ pub struct ProxyCfg {
     pub min_metadata_refresh: Dur,
     pub min_sync: Dur,
     /// How much a Julia registry a proxy reads may say, about: what the
-    /// entries of all its versions come to in the store. It does not limit
-    /// memory: a sync of a registry made to be costly can take about four
-    /// times as much. The registry's other limits grow with it
-    /// past the default. A larger registry fails the sync
+    /// entries of all its versions come to in the store, and five times the
+    /// text it is rendered to. It does not limit the process's memory: a
+    /// sync of a registry made to be costly can take twice as much. The
+    /// registry's other limits grow with it past the default. A larger
+    /// registry fails the sync
     /// (`julia.bad_registry`) and the proxy keeps the one it has.
     pub max_index: Size,
 }
@@ -918,6 +919,12 @@ pub struct LimitsCfg {
     /// by an upload (its largest stored variant, the new file's facts and
     /// 1 KiB); more is `413 request.too_large`, nothing staged.
     pub max_package_doc: Size,
+    /// The memory a document from outside may take once it is parsed,
+    /// about, besides 16 times its own size: npm packuments and publish
+    /// documents, Python simple pages, SBOMs, and R indexes and HTML
+    /// listings (24 times).
+    /// One that would take more is refused before it is parsed.
+    pub max_parsed_doc: Size,
     /// Story 8.3 code review F183: npm's bulk advisory request (`npm
     /// audit`): the largest body read as sent; more is `413
     /// request.too_large`.
@@ -942,6 +949,7 @@ impl Default for LimitsCfg {
             max_upload: Size(1 << 30),
             max_concurrent_uploads: 4,
             max_package_doc: Size(registry_repo::DEFAULT_MAX_PACKAGE_DOC),
+            max_parsed_doc: Size(registry_repo::weight::DEFAULT_ALWAYS),
             max_audit_body: Size(registry_repo::advisories::DEFAULT_MAX_BODY as u64),
             max_audit_decoded: Size(registry_repo::advisories::DEFAULT_MAX_DECODED as u64),
             max_audit_versions: registry_repo::advisories::DEFAULT_MAX_VERSIONS as u32,
@@ -1601,6 +1609,9 @@ impl Config {
         if self.proxy.max_index.0 == 0 {
             return Err(invalid("proxy.max_index", "must be larger than 0B"));
         }
+        if self.limits.max_parsed_doc.0 == 0 {
+            return Err(invalid("limits.max_parsed_doc", "must be larger than 0B"));
+        }
         if self.limits.max_package_doc.0 == 0 {
             return Err(invalid("limits.max_package_doc", "must be larger than 0B"));
         }
@@ -2035,6 +2046,7 @@ mod tests {
         assert_eq!(c.limits.max_upload, Size(1 << 30));
         assert_eq!(c.proxy.max_index, Size(2 << 30));
         assert_eq!(c.limits.max_package_doc, Size(64 << 20));
+        assert_eq!(c.limits.max_parsed_doc, Size(64 << 20));
         assert_eq!(c.limits.max_concurrent_uploads, 4);
         // Story 8.3 code review F183: the audit limits as 8.3 shipped them.
         assert_eq!(c.limits.max_audit_body, Size(4 << 20));

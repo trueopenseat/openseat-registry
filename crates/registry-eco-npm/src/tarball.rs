@@ -2,9 +2,10 @@
 //! (`package/` from every current npm) holds `package.json`. Read without
 //! extracting or running anything (INV-2); every read is bounded.
 
-use flate2::read::MultiGzDecoder;
+use openseat_archive::{Go, Refused};
 use registry_repo::types::{ArchiveReader, TypeError};
 use serde_json::{Map, Value};
+use std::hash::BuildHasher as _;
 use std::io::Read;
 
 /// The largest `package.json` read: the upstream codec's limit on a
@@ -56,74 +57,78 @@ pub fn read(a: &ArchiveReader) -> Result<Package, TypeError> {
         .size()
         .saturating_mul(MAX_RATIO)
         .clamp(MIN_UNPACKED, MAX_UNPACKED);
-    let gz = MultiGzDecoder::new(a.stream()).take(limit + 1);
-    let mut tar = tar::Archive::new(gz);
-    // (top directory, bytes) of each `<top>/package.json`.
+    // (top directory, bytes) of each `<top>/package.json`, as many as it
+    // takes to see that there are too many: two under `package/`, and two
+    // elsewhere.
     let mut manifests: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut gyp_tops: Vec<String> = Vec::new();
+    // The top directories with a `binding.gyp`, by hash: a name can be
+    // thousands of bytes, and there can be as many as members.
+    let mut gyp_tops: std::collections::HashSet<u64> = Default::default();
+    let hash = std::hash::RandomState::new();
     let (mut file_count, mut unpacked_size) = (0u64, 0u64);
-    {
-        let entries = tar.entries().map_err(unreadable)?;
-        for (i, entry) in entries.enumerate() {
-            if i >= MAX_ENTRIES {
-                return Err(unreadable("the tarball has too many entries"));
+    // The type's own refusal, when it is one.
+    let mut refusal: Option<TypeError> = None;
+    let mut refuse = |code: &str, why: String| {
+        refusal = Some(TypeError::new(code, why));
+        Refused::from(String::new())
+    };
+    let unread = |e: std::io::Error| Refused::from(e.to_string());
+    let walked = openseat_archive::members(a.stream(), MAX_ENTRIES, limit, |entry| {
+        let is_file = entry.header().entry_type().is_file();
+        if is_file {
+            file_count += 1;
+            unpacked_size = unpacked_size.saturating_add(entry.size());
+        }
+        let path = entry.path().map_err(unread)?.to_string_lossy().into_owned();
+        // npm never packs such a path; a scanner that unpacks the
+        // tarball would write it outside its directory.
+        if path.starts_with(['/', '\\'])
+            || path.split(['/', '\\']).any(|c| c == "..")
+            || path.as_bytes().get(1) == Some(&b':')
+        {
+            let shown: String = path.chars().take(200).collect();
+            return Err(refuse(
+                "npm.unsafe_path",
+                format!("the tarball holds the path `{shown}`, outside its directory"),
+            ));
+        }
+        let Some((top, rest)) = split_top(&path) else {
+            return Ok(Go::On);
+        };
+        match rest {
+            "binding.gyp" if is_file => {
+                gyp_tops.insert(hash.hash_one(top));
             }
-            let entry = entry.map_err(unreadable)?;
-            let is_file = entry.header().entry_type().is_file();
-            if is_file {
-                file_count += 1;
-                unpacked_size = unpacked_size.saturating_add(entry.size());
-            }
-            let path = entry
-                .path()
-                .map_err(unreadable)?
-                .to_string_lossy()
-                .into_owned();
-            // npm never packs such a path; a scanner that unpacks the
-            // tarball would write it outside its directory.
-            if path.starts_with(['/', '\\'])
-                || path.split(['/', '\\']).any(|c| c == "..")
-                || path.as_bytes().get(1) == Some(&b':')
-            {
-                return Err(TypeError::new(
-                    "npm.unsafe_path",
-                    format!("the tarball holds the path `{path}`, outside its directory"),
-                ));
-            }
-            let Some((top, rest)) = split_top(&path) else {
-                continue;
-            };
-            match rest {
-                "binding.gyp" if is_file => gyp_tops.push(top.to_owned()),
-                "package.json" => {
-                    if !is_file {
-                        return Err(TypeError::new(
-                            "npm.bad_manifest",
-                            "package.json is not a regular file",
-                        ));
-                    }
-                    if entry.size() > MAX_MANIFEST {
-                        return Err(TypeError::new(
-                            "npm.manifest_too_large",
-                            format!("package.json is larger than {MAX_MANIFEST} bytes"),
-                        ));
-                    }
-                    let top = top.to_owned();
+            "package.json" => {
+                if !is_file {
+                    return Err(refuse(
+                        "npm.bad_manifest",
+                        "package.json is not a regular file".to_owned(),
+                    ));
+                }
+                if entry.size() > MAX_MANIFEST {
+                    return Err(refuse(
+                        "npm.manifest_too_large",
+                        format!("package.json is larger than {MAX_MANIFEST} bytes"),
+                    ));
+                }
+                let under = |t: &str| t == "package";
+                let like = manifests.iter().filter(|(t, _)| under(t) == under(top));
+                if like.count() < 2 {
                     let mut out = Vec::new();
                     entry
                         .take(MAX_MANIFEST)
                         .read_to_end(&mut out)
-                        .map_err(unreadable)?;
-                    manifests.push((top, out));
+                        .map_err(unread)?;
+                    manifests.push((top.to_owned(), out));
                 }
-                _ => {}
             }
+            _ => {}
         }
-    }
-    if tar.into_inner().limit() == 0 {
-        return Err(unreadable(format!(
-            "the tarball inflates to more than {limit} bytes"
-        )));
+        Ok(Go::On)
+    });
+    if let Err(e) = walked {
+        return Err(refusal.unwrap_or_else(|| unreadable(e.why)));
     }
     // `package/` wins (every npm since 2012 packs there); else the one
     // top-level package.json there is. Two elsewhere are ambiguous, as is
@@ -167,7 +172,7 @@ pub fn read(a: &ArchiveReader) -> Result<Package, TypeError> {
         manifest,
         file_count,
         unpacked_size,
-        binding_gyp: gyp_tops.contains(&top),
+        binding_gyp: gyp_tops.contains(&hash.hash_one(top.as_str())),
     })
 }
 

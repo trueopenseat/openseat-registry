@@ -68,8 +68,7 @@ pub struct ProxyConfig {
     pub max_doc: u64,
     /// How much an upstream index may say, for a type that bounds it, in
     /// bytes: what its entries come to in the store (`[proxy]
-    /// max_index`; Julia). Its sync may take several times as much memory,
-    /// for the root's render.
+    /// max_index`; Julia).
     pub max_index: u64,
     /// The shortest metadata refresh and sync cadence a repository may
     /// set (`[proxy]`; F22): shorter ones are refused, never clamped.
@@ -162,17 +161,51 @@ async fn listed_files_of(index: &Arc<Indexes>, name: &str) -> Result<Vec<Upstrea
 
 /// An index sync reads what is known, and makes what the index lists, for
 /// this many packages at once, or as many as take about this many bytes
-/// together; a larger package is alone. (The packages are as many as one
-/// transaction writes.)
+/// together ([`group_weight`]); a larger package is alone. (The packages
+/// are as many as one transaction writes.)
 const GROUP_PACKAGES: usize = NEW_PACKAGES;
-const GROUP_WEIGHT: u64 = 32 << 20;
 
-/// The packages of `weights` in groups, in name order.
-fn groups(weights: &std::collections::BTreeMap<String, u64>) -> Vec<Vec<String>> {
+/// 32 MiB by default: what a group takes is a multiple of it, and is to
+/// fit in the memory an index may take.
+fn group_weight(max_index: u64) -> u64 {
+    (max_index / 64).clamp(1 << 20, 32 << 20)
+}
+
+/// The proxies whose first sync waits here for another process's, or for a
+/// lease one left ([`crate::turn`]).
+#[derive(Clone, Default)]
+pub(crate) struct Elsewhere(Arc<Mutex<std::collections::HashSet<RepoId>>>);
+
+/// Until it is dropped, `repo` is one of them.
+struct Waits(Elsewhere, RepoId);
+
+impl Elsewhere {
+    fn set(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<RepoId>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn waits(&self, repo: RepoId) -> Waits {
+        self.set().insert(repo);
+        Waits(self.clone(), repo)
+    }
+
+    fn has(&self, repo: RepoId) -> bool {
+        self.set().contains(&repo)
+    }
+}
+
+impl Drop for Waits {
+    fn drop(&mut self) {
+        self.0.set().remove(&self.1);
+    }
+}
+
+/// The packages of `weights` in groups of at most `most`, in name order.
+fn groups(weights: &std::collections::BTreeMap<String, u64>, most: u64) -> Vec<Vec<String>> {
     let mut out: Vec<Vec<String>> = Vec::new();
     let mut held = 0u64;
     for (name, weight) in weights {
-        let full = held.saturating_add(*weight) > GROUP_WEIGHT;
+        let full = held.saturating_add(*weight) > most;
         match out.last_mut() {
             Some(group) if !full && group.len() < GROUP_PACKAGES => {
                 group.push(name.clone());
@@ -859,12 +892,15 @@ impl<S: Store + Send + Sync> Repos<S> {
         }
         // The first sync is one for every node (E09 story 3): another waits
         // for it, and finds it done or takes it up where it was left.
-        let turn = crate::turn::Turn::take(
-            &self.store,
-            &self.clock,
-            format!("proxy.first_sync:{}", repo.id),
-        )
-        .await?;
+        let turn = {
+            let _waits = self.elsewhere.waits(repo.id);
+            crate::turn::Turn::take(
+                &self.store,
+                &self.clock,
+                format!("proxy.first_sync:{}", repo.id),
+            )
+            .await?
+        };
         let done = match self.synced(repo).await {
             Ok(false) => self.sync_index_as(repo, true, wait).await,
             Ok(true) => Ok((true, true)),
@@ -915,8 +951,9 @@ impl<S: Store + Send + Sync> Repos<S> {
                 continue;
             };
             let mut shared = std::collections::BTreeSet::new();
+            let by_name = !crate::from_members_roots(&over, self.repo_type(&over)?.as_ref());
             for m in self.members(&over).await? {
-                if m.repo.id != repo.id {
+                if by_name && m.repo.id != repo.id {
                     let theirs = self.package_names(&m.repo).await?;
                     shared.extend(theirs.into_iter().filter(|n| listed.contains(n)));
                 }
@@ -955,6 +992,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         // a Bioconductor release has one per tree). An index the upstream
         // does not have adds nothing, unless it has none of them.
         let alone = codec.one_index_at_a_time();
+        let group_weight = group_weight(self.proxy.max_index);
         if alone && !wait && self.index_turns.anothers(repo.id) {
             // Its place among those who wait.
             let _ = self.index_turns.try_take(repo.id, MAX_TURN);
@@ -1178,7 +1216,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         let (mut new_files, mut new_weight) = (0, 0);
         // The packages with one, written one by one.
         let mut again: Vec<String> = Vec::new();
-        let mut groups = groups(&weights).into_iter().peekable();
+        let mut groups = groups(&weights, group_weight).into_iter().peekable();
         while let Some(group) = groups.next() {
             // What is known of the group's packages, read at once.
             let mut known: std::collections::BTreeMap<String, Vec<UpstreamEntry>> =
@@ -1218,7 +1256,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 if last
                     || new_files >= NEW_FILES
                     || new.len() >= NEW_PACKAGES
-                    || new_weight >= GROUP_WEIGHT
+                    || new_weight >= group_weight
                 {
                     (new_files, new_weight) = (0, 0);
                     let there = self
@@ -1266,8 +1304,11 @@ impl<S: Store + Send + Sync> Repos<S> {
         // Not read again: its memory is the root render's to use.
         let listed: std::collections::BTreeSet<String> = index.keys().cloned().collect();
         drop(index);
-        // Another sync may hold an index now.
-        drop(turn);
+        if !first {
+            // Another sync may hold an index now. After a first one the
+            // root's render takes as much, so the turn goes on.
+            drop(turn.take());
+        }
         phases.end("observe", &self.blobs);
         // The first sync renders the root before it counts as done (story
         // 9.2): a read that finds the proxy synced finds what the sync
@@ -1343,7 +1384,11 @@ impl<S: Store + Send + Sync> Repos<S> {
                 match Self::await_refresh(read.clone(), Some(soon)).await {
                     Some(Ok(_)) => return Ok(Outbox::new()),
                     Some(Err(e)) => return Err(e),
-                    None if alone && self.index_turns.anothers(repo.id) => {
+                    // Another index has the turn, or another node syncs
+                    // this proxy, which may be waiting for its own turn.
+                    None if (alone && self.index_turns.anothers(repo.id))
+                        || self.elsewhere.has(repo.id) =>
+                    {
                         return Ok(self.sync_later(&repo));
                     }
                     None => {}
@@ -2918,12 +2963,15 @@ mod tests {
         let of = |weights: &[u64]| -> Vec<usize> {
             let named = weights.iter().enumerate();
             let named = named.map(|(i, w)| (format!("p{i:05}"), *w)).collect();
-            groups(&named).iter().map(Vec::len).collect()
+            groups(&named, 32 << 20).iter().map(Vec::len).collect()
         };
         assert_eq!(of(&[]), Vec::<usize>::new());
         assert_eq!(of(&[1; 1_201]), [500, 500, 201]);
-        let half = GROUP_WEIGHT / 2;
-        assert_eq!(of(&[half, half, 1, 10 * GROUP_WEIGHT, 1, 1]), [2, 1, 1, 2]);
+        assert_eq!(group_weight(DEFAULT_MAX_INDEX), 32 << 20);
+        assert_eq!(group_weight(512 << 20), 8 << 20);
+        let most = 32 << 20;
+        let half = most / 2;
+        assert_eq!(of(&[half, half, 1, 10 * most, 1, 1]), [2, 1, 1, 2]);
         assert_eq!(of(&[u64::MAX, u64::MAX]), [1, 1]);
     }
 }

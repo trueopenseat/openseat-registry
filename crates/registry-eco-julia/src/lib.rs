@@ -582,8 +582,8 @@ impl RepoType for JuliaType {
         None
     }
 
-    fn derive_root(&self, ctx: &RenderCtx, assembled: &[Doc]) -> Result<Vec<Doc>, TypeError> {
-        render::derive(ctx, assembled).map_err(|m| refuse("julia.render", m))
+    fn derive_root(&self, ctx: &RenderCtx, parts: &PartTexts) -> Result<Vec<Doc>, TypeError> {
+        render::derive(ctx, parts).map_err(|m| refuse("julia.render", m))
     }
 
     fn derive_virtual_root(

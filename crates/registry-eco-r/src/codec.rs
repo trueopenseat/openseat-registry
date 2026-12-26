@@ -7,7 +7,9 @@ use crate::{compare_r_versions, is_name, is_version, source_filename};
 use registry_repo::types::{
     FetchCheck, FetchRefusal, TypeError, UpstreamCodec, UpstreamEntry, UpstreamIndex,
 };
+use registry_repo::weight;
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 use std::io::Read;
 
 /// The largest index read once inflated: CRAN's own is about 15 MiB. The
@@ -59,12 +61,10 @@ impl CranCodec {
     ) -> Result<UpstreamIndex, TypeError> {
         let text = index_text_within(body, limit)?;
         let mut out = UpstreamIndex::new();
-        for p in index_paragraphs(&text)? {
-            if let Some((name, e)) = entry(&p) {
-                let files = out.entry(name).or_default();
-                if !files.iter().any(|f| f.filename == e.filename) {
-                    files.push(e);
-                }
+        let mut seen = HashSet::new();
+        for (name, e) in index_entries(&text)? {
+            if seen.insert(e.filename.clone()) {
+                out.entry(name).or_default().push(e);
             }
         }
         Ok(out)
@@ -91,15 +91,39 @@ fn is_relative_path(path: &str) -> bool {
         })
 }
 
-/// The paragraphs of an upstream index. A paragraph that is not a control
+/// What a stanza and one of its lines take besides their text, about.
+const STANZA: u64 = 1400;
+const LINE: u64 = 130;
+/// How many times its length an index may take, besides what any may:
+/// CRAN's takes ten (December 2026).
+const INDEX_TIMES: u64 = 24;
+
+/// The entries of an upstream index. A paragraph that is not a control
 /// file paragraph is skipped, so one bad stanza does not hide
 /// every package; a document with a bad paragraph and no package paragraph
 /// that parses, or an HTML page, is refused.
-fn index_paragraphs(text: &str) -> Result<Vec<dcf::Paragraph>, TypeError> {
+///
+/// Each paragraph is made an entry before the next is read, and an index of
+/// very many and very short ones is refused: a stanza of 26 bytes takes
+/// well over a thousand once it is read.
+fn index_entries(text: &str) -> Result<Vec<(String, UpstreamEntry)>, TypeError> {
     if text.trim_start().starts_with('<') {
         return Err(bad("the index is an HTML page, not PACKAGES"));
     }
+    let (mut lines, mut stanzas, mut blank) = (0u64, 0u64, true);
+    for line in text.lines() {
+        let was = std::mem::replace(&mut blank, line.trim().is_empty());
+        lines += 1;
+        stanzas += u64::from(was && !blank);
+    }
+    let takes = stanzas * STANZA + lines * LINE + text.len() as u64;
+    if !weight::fits(takes, text.len(), INDEX_TIMES) {
+        return Err(bad(
+            "the index has too many paragraphs for its size (`[limits] max_parsed_doc`)",
+        ));
+    }
     let mut out = Vec::new();
+    let mut any = false;
     let mut first_error = None;
     let mut chunk = String::new();
     let mut flush = |chunk: &mut String| {
@@ -108,7 +132,10 @@ fn index_paragraphs(text: &str) -> Result<Vec<dcf::Paragraph>, TypeError> {
             return;
         }
         match dcf::parse(chunk) {
-            Ok(ps) => out.extend(ps),
+            Ok(ps) => {
+                any |= ps.iter().any(|p| p.contains_key("Package"));
+                out.extend(ps.iter().filter_map(entry));
+            }
             Err(e) => {
                 first_error.get_or_insert(e);
             }
@@ -125,9 +152,7 @@ fn index_paragraphs(text: &str) -> Result<Vec<dcf::Paragraph>, TypeError> {
     }
     flush(&mut chunk);
     match first_error {
-        Some(e) if !out.iter().any(|p| p.contains_key("Package")) => {
-            Err(bad(format!("index paragraph: {}", e.problem)))
-        }
+        Some(e) if !any => Err(bad(format!("index paragraph: {}", e.problem))),
         _ => Ok(out),
     }
 }
@@ -232,6 +257,7 @@ pub(crate) fn archived_meta(meta: Value) -> Value {
 fn archive_links(package: &str, html: &str) -> Vec<UpstreamEntry> {
     let prefix = format!("{package}_");
     let mut out: Vec<UpstreamEntry> = Vec::new();
+    let mut seen = HashSet::new();
     for chunk in html.split("href=").skip(1) {
         let chunk = chunk.trim_start();
         let quote = match chunk.chars().next() {
@@ -253,7 +279,7 @@ fn archive_links(package: &str, html: &str) -> Vec<UpstreamEntry> {
         else {
             continue;
         };
-        if !is_version(version) || out.iter().any(|e| e.version == version) {
+        if !is_version(version) || !seen.insert(version.to_owned()) {
             continue;
         }
         out.push(UpstreamEntry {
@@ -314,11 +340,15 @@ impl UpstreamCodec for CranCodec {
     fn parse_package(&self, package: &str, body: &[u8]) -> Result<Vec<UpstreamEntry>, TypeError> {
         let text = index_text(body)?;
         let mut out: Vec<UpstreamEntry> = if text.trim_start().starts_with('<') {
+            if !weight::html_fits(&text, text.matches("href=").count()) {
+                return Err(bad(
+                    "the listing has too many links for its size (`[limits] max_parsed_doc`)",
+                ));
+            }
             archive_links(package, &text)
         } else {
-            index_paragraphs(&text)?
-                .iter()
-                .filter_map(entry)
+            index_entries(&text)?
+                .into_iter()
                 .filter(|(n, _)| n == package)
                 .map(|(_, e)| e)
                 .collect()

@@ -81,6 +81,24 @@ pub async fn report_blobs_and_decisions_of_a_digest<S: Store>(s: &S) {
     assert!(all.iter().all(|(_, a)| a.digest == d));
     assert!(s.scanning_for_digest(d).await.unwrap().is_empty());
     assert!(s.current_for_digest(digest(93)).await.unwrap().is_empty());
+    // The same bytes under another name, and other bytes, wait for a scan.
+    for (package, of) in [("same", d), ("other", digest(94))] {
+        let w = stage_write(&r1, package, "1.0", of);
+        let StageOutcome::Created(new) = s.stage(&w, Outbox::new(), T0).await.unwrap() else {
+            panic!("expected a new decision");
+        };
+        let scan = step(
+            &new,
+            DecisionState::Staged,
+            DecisionState::Scanning,
+            MembershipOp::None,
+        );
+        s.transition(&[scan], Outbox::new(), T0 + 1).await.unwrap();
+        let waiting = s.scanning_for_digest(of).await.unwrap();
+        let ids: Vec<_> = waiting.iter().map(|(d, a)| (d.id, a.digest)).collect();
+        assert_eq!(ids, [(new.id, of)], "of this digest alone");
+    }
+    assert_eq!(s.current_for_digest(d).await.unwrap().len(), 3);
 }
 
 pub async fn a_leased_job_can_be_killed<S: Store>(s: &S) {

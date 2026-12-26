@@ -24,6 +24,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
     // E07 story 7.2: Sigstore verification, a leaf with no workspace
     // dependencies (E08 reuses it for npm provenance).
     ("openseat-sigstore", &[]),
+    // Bounded tar reading, for every reader of a tarball from outside.
+    ("openseat-archive", &[]),
     ("registry-types", &["openseat-error"]),
     (
         "registry-store",
@@ -92,7 +94,12 @@ const ALLOWED: &[(&str, &[&str])] = &[
     // worker kit; never in the server's graph (only its tests run it).
     (
         "registry-runner",
-        &["registry-worker-kit", "registry-types", "openseat-error"],
+        &[
+            "registry-worker-kit",
+            "registry-types",
+            "openseat-archive",
+            "openseat-error",
+        ],
     ),
     ("registry-cli", &["registry-types", "openseat-error"]),
     (
@@ -138,7 +145,12 @@ const ALLOWED: &[(&str, &[&str])] = &[
     // server only through the lease API.
     (
         "registry-adapter-osv",
-        &["registry-worker-kit", "registry-types", "openseat-error"],
+        &[
+            "registry-worker-kit",
+            "registry-types",
+            "openseat-archive",
+            "openseat-error",
+        ],
     ),
     (
         "registry-adapter-kit",
@@ -148,7 +160,12 @@ const ALLOWED: &[(&str, &[&str])] = &[
     // host only through the RepoType contract.
     (
         "registry-eco-pypi",
-        &["registry-repo", "registry-types", "openseat-error"],
+        &[
+            "registry-repo",
+            "registry-types",
+            "openseat-archive",
+            "openseat-error",
+        ],
     ),
     // Story 3.4 (AD-70, AD-71): GuardDog, SkillSpector and the push bridge
     // are separate binaries on the worker kit, never linked by the server.
@@ -158,7 +175,12 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ),
     (
         "registry-adapter-skillspector",
-        &["registry-worker-kit", "registry-types", "openseat-error"],
+        &[
+            "registry-worker-kit",
+            "registry-types",
+            "openseat-archive",
+            "openseat-error",
+        ],
     ),
     (
         "registry-adapter-push-bridge",
@@ -166,18 +188,28 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ),
     // E05 story 5.1: native ecosystem types sit on the RepoType contract
     // alone (ADR-003), as the stub does.
-    ("registry-eco-r", &["registry-repo", "registry-types"]),
+    (
+        "registry-eco-r",
+        &["registry-repo", "registry-types", "openseat-archive"],
+    ),
     // E08 story 8.1: the native `npm` type, on the RepoType contract alone.
-    ("registry-eco-npm", &["registry-repo", "registry-types"]),
+    (
+        "registry-eco-npm",
+        &["registry-repo", "registry-types", "openseat-archive"],
+    ),
     // E10 story 10.1: the bundled agent types are script text only; the
     // host loads them through registry-ext like an operator's (ADR-003).
     ("registry-eco-agent", &[]),
     // E09 story 9.1: the native `julia` type, on the RepoType contract alone.
-    ("registry-eco-julia", &["registry-repo", "registry-types"]),
+    (
+        "registry-eco-julia",
+        &["registry-repo", "registry-types", "openseat-archive"],
+    ),
     ("openseat-starlark-host", &[]),
     (
         "registry-ext",
         &[
+            "openseat-archive",
             "openseat-starlark-host",
             "openseat-telemetry",
             "registry-repo",
