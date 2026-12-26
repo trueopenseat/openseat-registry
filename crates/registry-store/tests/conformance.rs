@@ -810,8 +810,18 @@ async fn a_digests_decisions_are_looked_up(s: SqlStore) {
                 .iter()
                 .map(|r| r.try_get(r.len() - 1).unwrap())
                 .collect();
-            let by_both = |l: &String| l.contains("repo_id") && l.contains("artifact_id");
-            assert!(plan.iter().any(by_both), "{plan:#?}");
+            // The condition the index is searched by, not its name, which
+            // a walk of the whole index would show too.
+            let by_artifact = match s.backend() {
+                Backend::Sqlite => plan
+                    .iter()
+                    .any(|l| l.contains("SEARCH d USING INDEX decisions_artifact (artifact_id=?)")),
+                Backend::Postgres => plan.windows(2).any(|l| {
+                    l[0].contains("using decisions_artifact on decisions")
+                        && l[1].trim() == "Index Cond: (artifact_id = a.id)"
+                }),
+            };
+            assert!(by_artifact, "{plan:#?}");
             let reads_all =
                 |l: &String| l.contains("Seq Scan on decisions") || l.contains("SCAN d");
             assert!(!plan.iter().any(reads_all), "{plan:#?}");

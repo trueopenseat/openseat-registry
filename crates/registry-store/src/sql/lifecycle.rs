@@ -415,26 +415,26 @@ async fn insert_decision(
     Ok(())
 }
 
-/// Of a digest's decisions, those that a verdict on it may have to do with:
-/// current, or superseded and still served by dated views.
-const SERVED: &str = "d.current IN (1, 2)";
+/// Of a digest's decisions that count, all: current, or superseded and still
+/// served by dated views.
+const SERVED: &str = "";
 
-/// Those that wait for a verdict. `state` is written so that no index has
-/// it: by its own, SQLite goes through every decision that waits.
-const SCANNING: &str = "d.current = 1 AND d.state || '' = 'scanning'";
+/// Those that wait for a verdict.
+const SCANNING: &str = "AND d.current = 1 AND d.state = 'scanning'";
 
-/// The decisions of the digest `$1` in every repository, each with its
-/// artifact, of which `which` holds.
+/// The decisions of the digest `$1` that count, in every repository, each
+/// with its artifact, and of those the ones `which` adds a condition for:
+/// from the digest's artifacts by `decisions_artifact`. That index's own
+/// condition is spelled out: SQLite does not see that a narrower one on
+/// `current` implies it.
 ///
-/// No index of `decisions` begins with the artifact; its unique key begins
-/// with the repository and then has it. So each repository is asked for the
-/// artifact, which costs a lookup for each, and not a read of every decision
-/// of the store. A decision has a repository (a foreign key), so none is
-/// left out. The order is not the planner's to choose: SQLite keeps that of
-/// a `CROSS JOIN`, and Postgres joins nothing into a subquery with an
-/// `OFFSET`, also while it has no statistics.
+/// The order is not the planner's to choose. SQLite would begin with every
+/// decision that waits, and keeps the order of a `CROSS JOIN`. Postgres,
+/// without statistics, takes thousands of artifacts to have the digest and
+/// would read all decisions once instead; it joins nothing into a subquery
+/// with an `OFFSET`.
 fn of_digest_sql(backend: Backend, which: &str) -> String {
-    let of = "d.repo_id = r.id AND d.artifact_id = a.id";
+    let of = "d.artifact_id = a.id AND d.current IN (1, 2)";
     let decisions = match backend {
         Backend::Sqlite => format!("decisions d WHERE {of} AND"),
         Backend::Postgres => {
@@ -450,8 +450,7 @@ fn of_digest_sql(backend: Backend, which: &str) -> String {
             a.repo_type AS a_repo_type, a.package AS a_package, a.version AS a_version,
             a.filename AS a_filename, a.media_type AS a_media_type, a.size AS a_size,
             a.purl AS a_purl, a.facts AS a_facts, a.script_digest AS a_script_digest
-         FROM artifacts a CROSS JOIN repositories r CROSS JOIN {decisions}
-            a.digest = $1 AND {which}
+         FROM artifacts a CROSS JOIN {decisions} a.digest = $1 {which}
          ORDER BY d.id"
     )
 }
