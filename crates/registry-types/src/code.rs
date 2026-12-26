@@ -61,6 +61,9 @@ openseat_error::codes! {
         BlobUnavailable => "blob.unavailable", Some(503), Operator;
         BlobNoSpace => "blob.no_space", Some(503), Operator;
         StoreUnavailable => "store.unavailable", Some(503), Operator;
+        // E09 story 3: the data directory cannot take a temporary file now.
+        // The log names it, the message does not: a client can be anyone.
+        DataUnavailable => "data.unavailable", Some(503), Operator;
         StoreNoSpace => "store.no_space", Some(503), Operator;
         // E06 story 6.7: a running node answers it too, once the fleet
         // floor rose past it.
@@ -136,7 +139,7 @@ mod tests {
 
     #[test]
     fn codes_are_unique_well_formed_and_round_trip() {
-        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(95));
+        assert_eq!(openseat_error::check_table::<RegistryCode>(), Ok(96));
     }
 
     #[test]

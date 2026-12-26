@@ -819,6 +819,17 @@ async fn crit4_a_dated_view_serves_the_registries_as_of_the_day() {
         .await;
         assert_eq!(own[0].uuid, live[0].uuid);
         assert!(!own[0].lists("AcmeUtils", "0.4.0"));
+        // The virtual's day is made of its members' registries alone.
+        let mut db = common::writable_db(&reg).await;
+        let joined: Vec<String> = sqlx::query_scalar(
+            "SELECT r.name FROM view_cache d JOIN repositories r ON r.id = d.repo_id
+             WHERE d.doc_key = '-/julia/registry-parts'",
+        )
+        .fetch_all(&mut db)
+        .await
+        .unwrap();
+        assert!(joined.contains(&"internal-jl".to_owned()), "{joined:?}");
+        assert!(!joined.contains(&"julia".to_owned()), "{joined:?}");
         assert_eq!(
             reg.get(&format!(
                 "/default/julia@{DAY}/package/{EX}/{}",

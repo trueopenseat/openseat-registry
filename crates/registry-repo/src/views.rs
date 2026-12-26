@@ -32,7 +32,7 @@
 //! editing a virtual never changes what its past days show.
 
 use crate::settings::{IndexMode, RepoSettings};
-use crate::types::{Doc, MemberFileView, MemberRoot, RenderCtx, RepoType, RouteKind};
+use crate::types::{Doc, MemberFileView, MemberRoot, PartTexts, RenderCtx, RepoType, RouteKind};
 use crate::{IndexResponse, Repos, Served};
 use bytes::Bytes;
 use registry_blob::ByteRange;
@@ -100,7 +100,46 @@ enum Input {
     Package(String, Vec<MemberFileView>),
     /// The names, and the parts of the type's aggregate docs (story 5.1);
     /// for a virtual, its members' roots (story 9.2).
-    Root(Vec<String>, crate::Parts, Option<Vec<MemberRoot>>),
+    Root(Vec<String>, RootParts, Option<Vec<MemberRoot>>),
+}
+
+/// The parts of a view's root: on disk for a type deriving its root from
+/// them, else by the aggregate's concrete key.
+enum RootParts {
+    OnDisk(PartTexts),
+    ByKey(crate::Parts),
+    /// A virtual made of its members' roots has none of its own.
+    Members,
+}
+
+impl RootParts {
+    fn of(repo: &Repository, t: &dyn RepoType, scratch: &std::path::Path) -> Self {
+        if crate::from_members_roots(repo, t) {
+            Self::Members
+        } else if crate::derived_from(t).is_some() {
+            Self::OnDisk(PartTexts::new(scratch))
+        } else {
+            Self::ByKey(crate::Parts::new())
+        }
+    }
+
+    /// Takes the parts among `package`'s documents.
+    async fn take(&mut self, package: &str, docs: Vec<Doc>) -> Result<()> {
+        for d in docs {
+            if d.variant != crate::types::PART_VARIANT {
+                continue;
+            }
+            let package = package.to_owned();
+            match self {
+                Self::OnDisk(all) => all.keep(package, d.bytes).await.map_err(crate::on_disk)?,
+                Self::ByKey(all) => {
+                    all.entry(d.key).or_default().insert(package, d.bytes);
+                }
+                Self::Members => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A short hash of the render context, for dated view keys: a document
@@ -175,7 +214,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             ctx_tag(&ctx)
         );
         let mut names = Vec::new();
-        let mut parts = crate::Parts::new();
+        let mut parts = RootParts::of(&repo, t.as_ref(), &self.scratch);
         for package in self.import_packages(&import).await? {
             let files = self.imported_files(&repo, &import, &package).await?;
             if files.is_empty() {
@@ -188,14 +227,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                     .with_type(&t, move |t| t.render_package(&c, &pkg, &fs))
                     .await
                     .map_err(crate::types::TypeError::into_render_error)?;
-                for d in docs {
-                    if d.variant == crate::types::PART_VARIANT {
-                        parts
-                            .entry(d.key)
-                            .or_default()
-                            .insert(package.clone(), d.bytes);
-                    }
-                }
+                parts.take(&package, docs).await?;
             }
             self.render_view(&repo, &t, &ctx, &key, Input::Package(package, files))
                 .await?;
@@ -540,14 +572,21 @@ impl<S: Store + Send + Sync> Repos<S> {
         let Ok(day) = self.dated_day(repo, date).await else {
             return Ok(ob);
         };
+        let t = self.repo_type(repo)?;
+        // No document of its own of any package: its root is its members'.
+        let root_alone = crate::from_members_roots(repo, t.as_ref());
+        if root_alone && package.is_some() {
+            return Ok(ob);
+        }
         if all {
-            for p in self.dated_names(repo, day.last_seq).await? {
-                ob.job(kinds::dated_render_job(repo.id, date, Some(&p)));
+            if !root_alone {
+                for p in self.dated_names(repo, day.last_seq).await? {
+                    ob.job(kinds::dated_render_job(repo.id, date, Some(&p)));
+                }
             }
             ob.job(kinds::dated_render_job(repo.id, date, None));
             return Ok(ob);
         }
-        let t = self.repo_type(repo)?;
         let view = View::Dated(day.clone());
         let ctx = self.view_ctx(repo, &view).await?;
         let key = self.dated_key(repo, &day, &ctx).await?;
@@ -562,7 +601,7 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .into_iter()
                 .collect(),
         };
-        if package.is_none() {
+        if package.is_none() && !root_alone {
             // The root's fixed aggregates too (a search corpus): one lost
             // is rendered again with the root (code review 8.1 F47; docs
             // already stored are kept).
@@ -599,8 +638,8 @@ impl<S: Store + Send + Sync> Repos<S> {
                 let names = self.dated_names(repo, day.last_seq).await?;
                 // A day's aggregate docs are rendered once: every listed
                 // package's parts, from the day's files (story 5.1).
-                let mut parts = crate::Parts::new();
-                if !t.manifest().aggregates.is_empty() {
+                let mut parts = RootParts::of(repo, t.as_ref(), &self.scratch);
+                if !t.manifest().aggregates.is_empty() && !matches!(parts, RootParts::Members) {
                     for p in &names {
                         let files = self.dated_files(repo, p, day.last_seq).await?;
                         if files.is_empty() {
@@ -611,15 +650,10 @@ impl<S: Store + Send + Sync> Repos<S> {
                             .with_type(&t, move |t| t.render_package(&c, &pkg, &files))
                             .await
                             .map_err(crate::types::TypeError::into_render_error)?;
-                        for d in docs {
-                            if d.variant == crate::types::PART_VARIANT {
-                                parts.entry(d.key).or_default().insert(p.clone(), d.bytes);
-                            }
-                        }
+                        parts.take(p, docs).await?;
                     }
                 }
-                let members = if repo.kind == RepoKind::Virtual && !t.derived_doc_keys().is_empty()
-                {
+                let members = if matches!(parts, RootParts::Members) {
                     Some(self.dated_member_roots(repo, &t, day.last_seq).await?)
                 } else {
                     None
@@ -642,10 +676,10 @@ impl<S: Store + Send + Sync> Repos<S> {
         input: Input,
     ) -> Result<()> {
         let call_ctx = ctx.clone();
-        let (call, parts, members) = match input {
+        let (call, mut parts, members) = match input {
             Input::Package(p, files) => (Input::Package(p, files), None, None),
             Input::Root(names, parts, members) => (
-                Input::Root(names, crate::Parts::new(), None),
+                Input::Root(names, RootParts::ByKey(crate::Parts::new()), None),
                 Some(parts),
                 members,
             ),
@@ -664,7 +698,36 @@ impl<S: Store + Send + Sync> Repos<S> {
         if let Some(p) = &package {
             docs = crate::qualify_parts(t.as_ref(), p, docs)?;
         }
-        if let Some(parts) = parts {
+        self.view_renders.fetch_add(1, Ordering::Relaxed);
+        // Story 9.2: documents the type derives from the view's parts (Julia's
+        // registry tarball and `registries`), or a virtual's from its members'
+        // as of the view. A view's documents never change, so nothing is
+        // superseded.
+        if let Some(members) = members {
+            let c = ctx.clone();
+            let derived = self.derive_from(t, crate::texts_of(&members), move |t| {
+                t.derive_virtual_root(&c, &members)
+            });
+            docs.extend(derived.await?);
+        }
+        if let (Some(a), Some(RootParts::OnDisk(parts))) =
+            (crate::derived_from(t.as_ref()), &mut parts)
+        {
+            parts.sort();
+            let (c, p) = (ctx.clone(), parts.clone());
+            let derived =
+                self.derive_from(t, vec![parts.texts.clone()], move |t| t.derive_root(&c, &p));
+            docs.extend(derived.await?);
+            let all = crate::OnDisk::new(a, parts.clone(), Vec::new()).await?;
+            self.put_joined(&all).await?;
+            let of = (
+                a.key.clone(),
+                crate::DEFAULT_VARIANT.to_owned(),
+                a.media_type.clone(),
+            );
+            self.put_view_doc(repo, key, of, (all.digest, all.size))
+                .await?;
+        } else if let Some(RootParts::ByKey(parts)) = parts {
             let aggregates = crate::framed(&t.manifest().aggregates, ctx, repo);
             let over = crate::oversize(&aggregates, &parts);
             for (doc_key, (len, max)) in &over {
@@ -675,50 +738,43 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             let skip = over.into_keys().collect();
             let assembled = crate::assemble(&aggregates, &parts, &skip);
-            // Story 9.2: documents the type derives from the view's
-            // aggregates (Julia's registry tarball and `registries`), or a
-            // virtual's from its members' as of the view. A view's
-            // documents never change, so nothing is superseded.
-            if !t.derived_doc_keys().is_empty() {
-                let (c, a) = (ctx.clone(), assembled.clone());
-                let derived = self
-                    .with_type(t, move |t| match &members {
-                        Some(m) => t.derive_virtual_root(&c, m),
-                        None => t.derive_root(&c, &a),
-                    })
-                    .await
-                    .map_err(crate::types::TypeError::into_render_error)?;
-                docs.extend(derived);
-            }
             docs.extend(assembled);
         }
-        self.view_renders.fetch_add(1, Ordering::Relaxed);
         for doc in docs {
             let blob = self.blobs.put_doc(Bytes::from(doc.bytes)).await?;
-            let now = self.clock.now();
-            let row = ViewDoc {
-                id: RowId::new(),
-                repo_id: repo.id,
-                view_key: key.to_owned(),
-                doc_key: doc.key,
-                variant: doc.variant,
-                digest: blob.digest(),
-                media_type: doc.media_type,
-                created_at: now,
-                last_used_at: now,
-            };
-            self.store
-                .put_view_doc(
-                    &row,
-                    &Blob {
-                        digest: blob.digest(),
-                        size: i64::try_from(blob.size()).unwrap_or(i64::MAX),
-                        created_at: now,
-                    },
-                )
+            let of = (doc.key, doc.variant, doc.media_type);
+            self.put_view_doc(repo, key, of, (blob.digest(), blob.size()))
                 .await?;
         }
         Ok(())
+    }
+
+    /// The rows of a dated view's document `of` (key, variant, media type).
+    async fn put_view_doc(
+        &self,
+        repo: &Repository,
+        key: &str,
+        of: (String, String, String),
+        (digest, size): (Digest, u64),
+    ) -> Result<()> {
+        let now = self.clock.now();
+        let row = ViewDoc {
+            id: RowId::new(),
+            repo_id: repo.id,
+            view_key: key.to_owned(),
+            doc_key: of.0,
+            variant: of.1,
+            digest,
+            media_type: of.2,
+            created_at: now,
+            last_used_at: now,
+        };
+        let blob = Blob {
+            digest,
+            size: i64::try_from(size).unwrap_or(i64::MAX),
+            created_at: now,
+        };
+        Ok(self.store.put_view_doc(&row, &blob).await?)
     }
 
     /// Records a hit on a cached view doc, at most once per
@@ -1355,41 +1411,40 @@ impl<S: Store + Send + Sync> Repos<S> {
         let mut out = Vec::new();
         for m in self.members(repo).await? {
             let allows = |n: &str| v.allows(n) && m.settings.allows(n);
-            let mut parts = crate::Parts::new();
-            let mut listed: Option<BTreeSet<String>> = None;
-            for a in &t.manifest().aggregates {
-                if a.key.contains('{') {
-                    continue;
-                }
-                let mut kept = BTreeMap::new();
-                match self.previous_layout(&m.repo, &a.key).await?.parts {
-                    Some((layout, body)) => {
-                        for (pkg, at) in &layout {
-                            if allows(pkg)
-                                && let Some(b) = crate::part_bytes(&body, at)
+            let mut parts = PartTexts::new(&self.scratch);
+            if let Some(a) = crate::derived_from(t.as_ref()) {
+                match self.previous_rows(&m.repo, &a.key).await?.0 {
+                    Some((rows, doc)) => {
+                        let whole = self.doc_on_disk(doc, &parts.texts).await?;
+                        for (pkg, at) in rows {
+                            if allows(&pkg)
+                                && let Some(place) = crate::texts::within(whole, at.offset, at.len)
                             {
-                                kept.insert(pkg.clone(), b);
+                                parts.push(pkg, place);
                             }
                         }
                     }
                     None => {
                         // No layout (never rendered with one): the stored
                         // parts of the packages the member lists now.
-                        if listed.is_none() {
-                            listed = Some(self.package_names(&m.repo).await?.into_iter().collect());
-                        }
-                        let names = listed.as_ref().map_or_else(BTreeSet::new, Clone::clone);
+                        let listed = self.package_names(&m.repo).await?;
+                        let names: BTreeSet<String> = listed.into_iter().collect();
+                        let mut stored = BTreeMap::new();
                         for d in self.store.index_doc_parts(m.repo.id).await? {
-                            let Some(pkg) = d.variant.strip_prefix("part:") else {
-                                continue;
-                            };
-                            if d.doc_key == a.key && names.contains(pkg) && allows(pkg) {
-                                kept.insert(pkg.to_owned(), self.doc_bytes(d.digest).await?);
+                            if let Some(pkg) = d.variant.strip_prefix("part:")
+                                && d.doc_key == a.key
+                                && names.contains(pkg)
+                                && allows(pkg)
+                            {
+                                stored.insert(pkg.to_owned(), d.digest);
                             }
+                        }
+                        for (pkg, digest) in stored {
+                            let at = self.doc_on_disk(digest, &parts.texts).await?;
+                            parts.push(pkg, at);
                         }
                     }
                 }
-                parts.insert(a.key.clone(), kept);
             }
             let claimed = self
                 .store
@@ -1412,7 +1467,7 @@ impl<S: Store + Send + Sync> Repos<S> {
             }
             out.push(MemberRoot {
                 ctx,
-                assembled: member_assembled(&t.manifest().aggregates, &parts),
+                parts,
                 claimed,
                 proxy: m.repo.kind == RepoKind::Proxy,
             });
@@ -1435,7 +1490,7 @@ impl<S: Store + Send + Sync> Repos<S> {
         for m in at.members {
             let allows = |n: &str| at.settings.allows(n) && m.settings.allows(n);
             let ctx = self.view_ctx(&m.repo, &View::Live).await?;
-            let mut parts = crate::Parts::new();
+            let mut parts = PartTexts::new(&self.scratch);
             let mut after: Option<String> = None;
             loop {
                 let page = self
@@ -1461,7 +1516,10 @@ impl<S: Store + Send + Sync> Repos<S> {
                         .map_err(crate::types::TypeError::into_render_error)?;
                     for d in docs {
                         if d.variant == crate::types::PART_VARIANT {
-                            parts.entry(d.key).or_default().insert(p.clone(), d.bytes);
+                            parts
+                                .keep(p.clone(), d.bytes)
+                                .await
+                                .map_err(crate::on_disk)?;
                         }
                     }
                 }
@@ -1480,10 +1538,9 @@ impl<S: Store + Send + Sync> Repos<S> {
                 .into_iter()
                 .filter(|(n, _)| names.contains(n))
                 .collect();
-            let assembled: Vec<Doc> = member_assembled(&t.manifest().aggregates, &parts);
             out.push(MemberRoot {
                 ctx,
-                assembled,
+                parts,
                 claimed,
                 proxy: m.repo.kind == RepoKind::Proxy,
             });
@@ -1675,14 +1732,4 @@ fn root_doc_key(t: &dyn RepoType) -> Option<String> {
         RouteKind::IndexDoc { key } if !key.contains('{') => Some(key.clone()),
         _ => None,
     })
-}
-
-/// A member's aggregate documents as a virtual's derived root documents
-/// see them (story 9.2): assembled as the member's view would be, so a
-/// document past its type's `max_bytes` is left out, as a dated or
-/// virtual view over its bound answers missing (story 10.3), never an
-/// unbounded document.
-fn member_assembled(aggregates: &[crate::types::Aggregate], parts: &crate::Parts) -> Vec<Doc> {
-    let skip = crate::oversize(aggregates, parts).into_keys().collect();
-    crate::assemble(aggregates, parts, &skip)
 }

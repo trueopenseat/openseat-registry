@@ -27,13 +27,13 @@ const LATE: Duration = Duration::from_secs(15);
 /// And one that has not for this long has given up its place.
 const FORGOTTEN: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct IndexTurns {
     state: Arc<Mutex<State>>,
     freed: Arc<Notify>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct State {
     by: Option<RepoId>,
     /// Since when it is free, if anybody ever had it.
@@ -43,6 +43,7 @@ struct State {
 }
 
 /// The turn, until it is dropped.
+#[derive(Debug)]
 pub(crate) struct Turn(IndexTurns);
 
 impl Turn {

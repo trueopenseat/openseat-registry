@@ -17,12 +17,22 @@ use registry_types::id::RepoId;
 use registry_types::time::{OffsetClock, now_ms};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const DAY_MS: i64 = 86_400_000;
 
 /// A registry; `jobs`: its scheduler and workers run.
 async fn start(b: Backend, jobs: bool, extra: &str) -> (Reg, Arc<OffsetClock>) {
+    start_with(b, jobs, extra, registry_server::app::type_registry()).await
+}
+
+async fn start_with(
+    b: Backend,
+    jobs: bool,
+    extra: &str,
+    types: registry_repo::TypeRegistry,
+) -> (Reg, Arc<OffsetClock>) {
     let dir = tempfile::tempdir().unwrap();
     let extra = format!("{extra}\n{}", julia::scanner());
     let mut text = common::config_text_timed(b, dir.path(), &extra, common::TIMINGS).await;
@@ -32,7 +42,6 @@ async fn start(b: Backend, jobs: bool, extra: &str) -> (Reg, Arc<OffsetClock>) {
         text = text.replacen(listen, &format!("{listen}\nroles = [\"serve\"]"), 1);
     }
     let clock = Arc::new(OffsetClock::at(now_ms()));
-    let types = registry_server::app::type_registry();
     let reg = common::start_text_clocked(b, dir, &text, types, clock.clone()).await;
     (reg, clock)
 }
@@ -395,6 +404,190 @@ async fn a_proxy_of_this_process_that_never_synced_is_no_deadlock() {
         assert!(repos.sync_index(&outer).await.is_err(), "{b:?}");
         all_sync(b, &reg, &[&inner], None, Duration::from_secs(60)).await;
         assert!(repos.sync_index(&outer).await.unwrap(), "{b:?}");
+        reg.stop().await;
+        g.up.stop();
+    }
+}
+
+/// `julia`, whose renders of `Dep` go on while they are `held`.
+struct Held {
+    julia: registry_eco_julia::JuliaType,
+    held: Arc<AtomicBool>,
+    began: Arc<AtomicBool>,
+}
+
+mod held {
+    use registry_repo::types::*;
+    use registry_types::Error;
+    use serde_json::Value;
+    use std::sync::atomic::Ordering;
+
+    impl RepoType for super::Held {
+        fn manifest(&self) -> &Manifest {
+            self.julia.manifest()
+        }
+        fn routes(&self) -> &[Route] {
+            self.julia.routes()
+        }
+        fn normalise_name(&self, raw: &str) -> Result<String, TypeError> {
+            self.julia.normalise_name(raw)
+        }
+        fn validate(
+            &self,
+            up: &UploadInput,
+            archive: &ArchiveReader,
+        ) -> Result<ValidatedArtifact, TypeError> {
+            self.julia.validate(up, archive)
+        }
+        fn facts(&self, a: &ValidatedArtifact, ar: &ArchiveReader) -> Result<Value, TypeError> {
+            self.julia.facts(a, ar)
+        }
+        fn render_package(
+            &self,
+            ctx: &RenderCtx,
+            package: &str,
+            files: &[MemberFileView],
+        ) -> Result<Vec<Doc>, TypeError> {
+            while package == "Dep" && self.held.load(Ordering::SeqCst) {
+                self.began.store(true, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            self.julia.render_package(ctx, package, files)
+        }
+        fn render_root(&self, ctx: &RenderCtx, names: &[String]) -> Result<Vec<Doc>, TypeError> {
+            self.julia.render_root(ctx, names)
+        }
+        fn package_doc_keys(&self, package: &str) -> Vec<(String, String)> {
+            self.julia.package_doc_keys(package)
+        }
+        fn shape_error(&self, e: &Error) -> ShapedError {
+            self.julia.shape_error(e)
+        }
+        fn upstream(&self) -> Option<&dyn UpstreamCodec> {
+            self.julia.upstream()
+        }
+        fn derive_root(&self, ctx: &RenderCtx, parts: &PartTexts) -> Result<Vec<Doc>, TypeError> {
+            self.julia.derive_root(ctx, parts)
+        }
+        fn derived_doc_keys(&self) -> Vec<DerivedKeys> {
+            self.julia.derived_doc_keys()
+        }
+    }
+}
+
+/// A decision about a file of `Dep`: its render reads it, so no group has
+/// the package.
+async fn decide(reg: &Reg, repo: &registry_store::Repository) {
+    let now = now_ms();
+    let digest = registry_blob::digest_of(b"Dep");
+    let artifact = registry_store::Artifact {
+        id: registry_types::id::ArtifactId::new(),
+        created_at: now,
+        digest,
+        repo_type: repo.repo_type.clone(),
+        package: "Dep".to_owned(),
+        version: "9.0.0".to_owned(),
+        filename: "Dep-9.0.0.tar.gz".to_owned(),
+        media_type: "application/gzip".to_owned(),
+        size: 3,
+        purl: "pkg:julia/Dep@9.0.0".to_owned(),
+        facts: json!({}),
+        script_digest: None,
+    };
+    let write = registry_store::StageWrite {
+        blob: registry_store::Blob {
+            digest,
+            size: 3,
+            created_at: now,
+        },
+        decision: registry_store::Decision {
+            id: registry_types::id::DecisionId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            repo_id: repo.id,
+            artifact_id: artifact.id,
+            policy_revision: "builtin:required-clean@1".to_owned(),
+            current: true,
+            state: registry_types::DecisionState::Quarantined,
+            reason: None,
+            flagged: false,
+            package: artifact.package.clone(),
+            version: artifact.version.clone(),
+            filename: artifact.filename.clone(),
+            not_before: None,
+            publish_basis: None,
+            published_required: None,
+            derived_from: None,
+            superseded_by: None,
+        },
+        artifact,
+        hold: None,
+    };
+    let store = &reg.state().store;
+    registry_store::LifecycleRepo::stage(store, &write, registry_store::Outbox::new(), now)
+        .await
+        .unwrap();
+}
+
+/// A first sync renders its packages while it has the turn. What still
+/// renders when it is stopped keeps the turn, in a group or by itself, and
+/// no longer than it renders; the next sync goes on from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn packages_being_rendered_keep_the_turn() {
+    for b in backends() {
+        let g = general().await;
+        let (held, began) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+        let types = registry_server::app::type_registry();
+        types.replace(Arc::new(Held {
+            julia: registry_eco_julia::JuliaType::new(),
+            held: held.clone(),
+            began: began.clone(),
+        }));
+        let (reg, _clock) = start_with(b, false, "", types).await;
+        let repos = reg.state().repos.clone();
+        for (name, alone, given_up) in [
+            ("group", false, true),
+            ("group-too-long", false, false),
+            ("alone", true, true),
+        ] {
+            let repo = proxy(&reg, name, &g.up.url).await;
+            if alone {
+                decide(&reg, &repo).await;
+            }
+            held.store(true, Ordering::SeqCst);
+            began.store(false, Ordering::SeqCst);
+            let most = Duration::from_secs(if given_up { 600 } else { 5 });
+            let sync = tokio::spawn({
+                let (repos, repo) = (repos.clone().with_max_turn(most), repo.clone());
+                async move { repos.sync_index(&repo).await }
+            });
+            let started = Instant::now();
+            while !began.load(Ordering::SeqCst) {
+                assert!(started.elapsed() < Duration::from_secs(60), "{b:?} {name}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if given_up {
+                sync.abort();
+                assert!(sync.await.unwrap_err().is_cancelled());
+            } else {
+                let e = sync.await.unwrap().unwrap_err();
+                assert!(e.message.contains("was stopped"), "{b:?} {name}: {e}");
+            }
+            // What was only waiting is gone by now.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let next = RepoId::new();
+            assert!(repos.hold_index_turn(next).is_none(), "{b:?} {name}");
+            held.store(false, Ordering::SeqCst);
+            let started = Instant::now();
+            while repos.hold_index_turn(next).is_none() {
+                assert!(started.elapsed() < Duration::from_secs(60), "{b:?} {name}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(synced(&reg, &repo).await, None, "{b:?} {name}");
+            repos.sync_index(&repo).await.unwrap();
+            assert!(synced(&reg, &repo).await.is_some(), "{b:?} {name}");
+        }
         reg.stop().await;
         g.up.stop();
     }
