@@ -2438,9 +2438,14 @@ impl<S: Store + Send + Sync> Builds<S> {
         };
         let current = self.current_minor();
         let closure = c.snapshot.closure(c.top);
+        let unsettled = if whole {
+            None
+        } else {
+            Some(self.not_settled().await?)
+        };
         let mut targets = Vec::new();
         for t in &self.cfg.targets {
-            let subjects = self.counted_subjects(&t.name, whole).await?;
+            let subjects = self.counted_subjects(&t.name, unsettled.as_ref()).await?;
             let triages = self.store.build_triages(Some(&t.name)).await?;
             let binaries = self.store.published_binaries(&t.name).await?;
             targets.push(coverage::target_report(
@@ -2559,8 +2564,9 @@ impl<S: Store + Send + Sync> Builds<S> {
                 .collect());
         }
         let mut out = Vec::new();
+        let unsettled = Some(self.not_settled().await?);
         for t in &self.cfg.targets {
-            let subjects = self.counted_subjects(&t.name, false).await?;
+            let subjects = self.counted_subjects(&t.name, unsettled.as_ref()).await?;
             let triages = self.store.build_triages(Some(&t.name)).await?;
             let f = failure::failures(&subjects, &triages);
             out.push(TargetMetrics {
@@ -2608,7 +2614,7 @@ impl<S: Store + Send + Sync> Builds<S> {
             ),
             Err(e) => tracing::warn!(error = %e, "writing missing build subjects failed"),
         }
-        let subjects = self.store.unsettled_builds(None).await?;
+        let subjects = self.store.unsettled_builds().await?;
         let mut retried: HashSet<String> = HashSet::new();
         for s in &subjects {
             if retried.len() >= MAX_RETRIES_PER_SWEEP {
@@ -3079,19 +3085,32 @@ impl<S: Store + Send + Sync> Builds<S> {
         out
     }
 
+    /// The builds that failed, are dead or were retried, by key.
+    async fn not_settled(&self) -> Result<HashMap<String, registry_store::BuildSubject>> {
+        let all = self.store.unsettled_builds().await?;
+        Ok(all.into_iter().map(|s| (s.cache_key.clone(), s)).collect())
+    }
+
     /// The build subjects of `target` that are counted: not those of
     /// Bioconductor releases while they are switched off (story 6.5, scope
     /// section 6.3).
-    /// `whole`: with all that is known of each, not what counting needs.
+    /// With `unsettled` ([`Self::not_settled`]) only what counting needs is
+    /// read of the others, else all that is known of each.
     async fn counted_subjects(
         &self,
         target: &str,
-        whole: bool,
+        unsettled: Option<&HashMap<String, registry_store::BuildSubject>>,
     ) -> Result<Vec<registry_store::BuildSubject>> {
-        let mut out = if whole {
-            self.store.build_subjects(Some(target)).await?
+        let mut out = if let Some(unsettled) = unsettled {
+            let mut out = self.store.build_subjects_counted(target).await?;
+            for s in &mut out {
+                if let Some(whole) = unsettled.get(&s.cache_key) {
+                    s.clone_from(whole);
+                }
+            }
+            out
         } else {
-            self.store.build_subjects_counted(target).await?
+            self.store.build_subjects(Some(target)).await?
         };
         out.retain(|s| self.cfg.builds_for(Family::of_key(&s.cache_key)));
         Ok(out)

@@ -776,9 +776,9 @@ pub trait BuildRepo: Send + Sync {
         target: Option<&str>,
     ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildSubject>>> + Send;
     /// E06 story 6.5: [`Self::build_subjects`] of `target` for counting, in
-    /// no order: whole where a build failed, is dead or was retried, and of
-    /// the others only what they build, whether they are built, and how
-    /// often they were tried while they are not.
+    /// no order and only in part: what each builds, whether it has a key
+    /// (then shown as built), and how often it was tried while it has none.
+    /// Those of [`Self::unsettled_builds`] are to be taken from there.
     fn build_subjects_counted(
         &self,
         target: &str,
@@ -786,10 +786,9 @@ pub trait BuildRepo: Send + Sync {
     /// E06 story 6.5: those of [`Self::build_subjects`] that a sweep may
     /// have to do something about: the key failed, the job is dead, or a
     /// sweep queued it again before. The rest, most of an installation's
-    /// builds, are built or on their way. Of `target`, or of every target.
+    /// builds, are built or on their way.
     fn unsettled_builds(
         &self,
-        target: Option<&str>,
     ) -> impl Future<Output = StoreResult<Vec<crate::model::BuildSubject>>> + Send;
     /// E06 story 6.3 review: writes the build subject of every build key and
     /// build job that has none, as migration 0025's backfill does (a node of

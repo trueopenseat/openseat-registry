@@ -1757,30 +1757,18 @@ impl BuildRepo for SqlStore {
                 attempts: tries.max(0),
             })
         };
-        let mut out: Vec<BuildSubject> = rows.iter().map(brief).collect::<StoreResult<_>>()?;
-        let whole = self.unsettled_builds(Some(target)).await?;
-        let mut whole: HashMap<String, BuildSubject> = whole
-            .into_iter()
-            .map(|s| (s.cache_key.clone(), s))
-            .collect();
-        for s in &mut out {
-            if let Some(w) = whole.remove(&s.cache_key) {
-                *s = w;
-            }
-        }
-        Ok(out)
+        rows.iter().map(brief).collect()
     }
 
-    async fn unsettled_builds(&self, target: Option<&str>) -> StoreResult<Vec<BuildSubject>> {
+    async fn unsettled_builds(&self) -> StoreResult<Vec<BuildSubject>> {
         let sql = format!(
-            "{SUBJECT_SQL} WHERE ($1 = '' OR s.target = $1) AND s.cache_key IN (
+            "{SUBJECT_SQL} WHERE s.cache_key IN (
                 SELECT cache_key FROM build_keys WHERE state = 'failed'
                 UNION SELECT idempotency_key FROM jobs WHERE kind = 'build' AND state = 'dead'
                 UNION SELECT cache_key FROM build_retries)
              ORDER BY s.cache_key"
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(target.unwrap_or_default().to_owned())
             .fetch_all(&self.readers)
             .await
             .map_err(map_error)?;
